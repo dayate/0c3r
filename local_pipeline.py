@@ -53,6 +53,8 @@ import urllib.request
 import wave
 from concurrent.futures import ThreadPoolExecutor
 
+from tqdm.auto import tqdm
+
 sys.stdout.reconfigure(encoding="utf-8")
 
 # Unduh model HF berkinerja tinggi via Xet (pengganti hf_transfer yang
@@ -459,11 +461,30 @@ def has_nvenc():
 _engine = None
 
 
+def _silence_rapidocr():
+    """Bungkam logger RapidOCR ke ERROR (2026-11-30, log bersih).
+    Logger rapidocr bernama "RapidOCR" (utils/log.py, 1.2.3 dan 3.x sama),
+    dibuat saat rapidocr di-import dengan level INFO + handler colorlog.
+    WAJIB dipanggil SETELAH konstruksi engine: RapidOCR 3.x __init__
+    (main.py:46) memanggil logger.setLevel() dari config.yaml (log_level
+    "info") sehingga silence sebelum konstruksi ditimpa. 1.2.3 lokal tidak
+    memakai logger ini (pakai print_verbose, default off), jadi panggilan
+    di sini no-op yang aman. ERROR asli tetap tampil."""
+    _lg = logging.getLogger("RapidOCR")
+    _lg.setLevel(logging.ERROR)
+    for _h in _lg.handlers:
+        try:
+            _h.setLevel(logging.ERROR)
+        except Exception:
+            pass
+
+
 def get_engine():
     global _engine
     if _engine is None:
         from rapidocr_onnxruntime import RapidOCR
         _engine = RapidOCR()
+        _silence_rapidocr()  # setelah konstruksi (konstruktor 3.x me-reset level)
     return _engine
 
 
@@ -1815,6 +1836,13 @@ def process_episode(vid_path, render):
     need_ocr = segs is None
     need_whisper = not (payload and payload.get("whisper_applied")
                         and payload.get("whisper_fingerprint") == _whisper_fingerprint())
+    if not need_ocr and not need_whisper:
+        # Skip extract metode A (2026-11-30): OCR json + fusi Whisper sudah
+        # ada dengan fingerprint cocok -> tidak ada stage yang butuh frame,
+        # jadi decode ffmpeg (extract) dilewati. Perilaku ini sudah ada
+        # (parallel_ocr_whisper tidak dipanggil di bawah); baris ini
+        # membuatnya eksplisit di log, sejajar dengan skip extract notebook.
+        log.info("[extract] %s: skip (ocr+whisper ada, config sama)", stem)
     dirty = False
     if need_ocr or need_whisper:
         ocr_segs, totals, whisper_segs, t_wh = parallel_ocr_whisper(
@@ -1985,7 +2013,12 @@ def main():
     results = []
     t_all = time.time()
     done_video_sec, done_wall = 0.0, 0.0
-    for i, vid in enumerate(videos, 1):
+    # Bar episode (tqdm.auto: terminal lokal -> tqdm standar ke stderr,
+    # tidak masuk file log; Colab tidak pakai jalur ini). Postfix menunjukkan
+    # episode yang sedang diproses.
+    _ep_bar = tqdm(enumerate(videos, 1), desc="[episode]", total=len(videos))
+    for i, vid in _ep_bar:
+        _ep_bar.set_postfix(ep=os.path.basename(vid))
         log.info("--- [%d/%d] %s", i, len(videos), os.path.basename(vid))
         try:
             r = process_episode(vid, render=not args.no_render)

@@ -70,6 +70,61 @@ _lv, _d, _w, _h = g["extract_episode"](vid)
 assert _lv == _loc and _d == _dur and (_w, _h) == (640, 360)
 print("CELL EXTRACT OK", _tot)
 
+# Skip extract metode A (2026-11-30): OCR json + fusi Whisper sudah ada
+# dengan fingerprint cocok -> extract_episode dilewati (tidak buat frame).
+# Fingerprint duplikat cell extract harus sama persis dengan aslinya:
+# versi OCR dicek di sini, versi Whisper dicek juga setelah cell Whisper
+# dieksekusi di bawah (CELL WHISPER FINGERPRINT OK).
+_per_ep = g["PER_EP_DIR"]
+os.makedirs(_per_ep, exist_ok=True)
+_ocr_fp = {"profile": g["PROFILE"], "ocr": g["OCR_ENGINE"], "fps": g["FPS"],
+           "roi": list(g["ROI"]), "min_conf": g["MIN_CONF"], "upscale": g["UPSCALE"],
+           "max_width": g["MAX_WIDTH"], "gate": g["TEXT_GATE"],
+           "gate_min": g["TEXT_GATE_MIN_BRIGHT"]}
+_skip_json = os.path.join(_per_ep, stem + "_ocr.json")
+_extract_whisper_fp_fn = g["_whisper_fingerprint"]  # tangkap SEBELUM cell Whisper menimpa nama yang sama
+_fp_ext = g["_whisper_fingerprint"]()
+assert _fp_ext == {"profile": g["PROFILE"], "model": g["WHISPER_MODEL"], "lang": g["WHISPER_LANG"],
+                   "vad_mode": "per-chunk", "condition_on_previous_text": False,
+                   "temperature": [0.0, 0.2, 0.4], "beam_size": g["WHISPER_BEAM"],
+                   "word_timestamps": True, "no_speech_max": 0.5, "drop_repeat_asr": 3,
+                   "drop_failed_asr": 1, "chunk_seconds": g["CHUNK_SECONDS"],
+                   "rescan_step": g["RESCAN_STEP"], "rescan_pad": g["RESCAN_PAD"],
+                   "rescan_upscale": g["RESCAN_UPSCALE"], "rescan_min_dur": g["RESCAN_MIN_DUR"],
+                   "credit_filter": 1}, _fp_ext
+assert g["_extract_skip"](stem) is False, "belum ada ocr json -> tidak boleh skip"
+# (a) hanya OCR cocok, tanpa whisper_applied -> tidak skip
+with open(_skip_json, "w", encoding="utf-8") as _f:
+    json.dump({"fingerprint": _ocr_fp, "segments": []}, _f)
+assert g["_extract_skip"](stem) is False, "tanpa fusi Whisper -> tidak boleh skip"
+# (b) OCR cocok + whisper_applied + whisper fp cocok -> skip
+with open(_skip_json, "w", encoding="utf-8") as _f:
+    json.dump({"fingerprint": _ocr_fp, "whisper_applied": True,
+               "whisper_fingerprint": g["_whisper_fingerprint"](), "segments": []}, _f)
+assert g["_extract_skip"](stem) is True, "ocr+whisper cocok -> harus skip"
+# (c) OCR fingerprint tidak cocok -> tidak skip
+with open(_skip_json, "w", encoding="utf-8") as _f:
+    _bad = dict(_ocr_fp); _bad["fps"] = 0.5
+    json.dump({"fingerprint": _bad, "whisper_applied": True,
+               "whisper_fingerprint": g["_whisper_fingerprint"](), "segments": []}, _f)
+assert g["_extract_skip"](stem) is False, "fingerprint OCR beda -> tidak boleh skip"
+# (d) json rusak -> tidak skip
+open(_skip_json, "w", encoding="utf-8").write("{bukan json")
+assert g["_extract_skip"](stem) is False, "json rusak -> tidak boleh skip"
+# extract_episode skip: frame dihapus dulu, harus tetap kembali tanpa buat frame
+with open(_skip_json, "w", encoding="utf-8") as _f:
+    json.dump({"fingerprint": _ocr_fp, "whisper_applied": True,
+               "whisper_fingerprint": g["_whisper_fingerprint"](), "segments": []}, _f)
+import shutil as _sh_skip
+_fdir = g["frame_dir_for"](stem, 0)
+_sh_skip.rmtree(os.path.dirname(_fdir), ignore_errors=True)
+assert not os.path.exists(_fdir), "frame harus sudah dihapus untuk tes skip"
+_lv2, _d2, _w2, _h2 = g["extract_episode"](vid)
+assert (_lv2, _d2, _w2, _h2) == (vid, _dur, 640, 360), (_lv2, _d2, _w2, _h2)
+assert not os.path.exists(_fdir), "skip extract tidak boleh membuat frame"
+os.remove(_skip_json)  # bersihkan: tes OCR/translate di bawah tidak boleh mengira episode selesai
+print("CELL EXTRACT SKIP OK")
+
 # OCR cell: MAX_EPISODES=0 -> loop kosong, fungsi tetap terdefinisi
 g["MAX_EPISODES"] = 0
 exec(compile(open(os.path.join(SRC, "nb_new_ocr.py"), encoding="utf-8").read(), "ocr", "exec"), g)
@@ -119,6 +174,13 @@ if _ilu3.find_spec("rapidocr") is not None:
     _blank = g["ocr_batch"](_eng3, [(_np.zeros((200, 300, 3), dtype=_np.uint8), 300, 200)])
     assert _blank == [("", None)], _blank
     print("CELL OCR V3 OK", _txt3, _box3)
+    # Bungkam RapidOCR (2026-11-30, log bersih): logger "RapidOCR" harus
+    # level ERROR (INFO + WARNING "text detection result is empty" hilang,
+    # error asli tetap tampil).
+    import logging as _lg
+    assert _lg.getLogger("RapidOCR").level == _lg.ERROR, _lg.getLogger("RapidOCR").level
+    assert not _lg.getLogger("RapidOCR").isEnabledFor(_lg.WARNING), "logger RapidOCR masih menerima WARNING"
+    print("CELL OCR SILENCE OK")
 else:
     print("CELL OCR V3 SKIP (rapidocr 3.x tidak terpasang)")
 
@@ -195,6 +257,12 @@ assert _fp["drop_repeat_asr"] == g["DROP_REPEAT_ASR"] == 3, _fp
 assert _fp["drop_failed_asr"] == 1, _fp
 assert _fp["model"] == "small" and _fp["beam_size"] == 1, _fp
 print("CELL WHISPER FINGERPRINT OK")
+
+# Fingerprint duplikat cell extract (2026-11-30, skip extract) harus sama
+# persis dengan fingerprint cell Whisper — kalau salah satu berubah, tes
+# ini gagal dan skip extract ikut salah.
+assert _extract_whisper_fp_fn() == _fp, (_extract_whisper_fp_fn(), _fp)
+print("CELL EXTRACT WHISPER FP OK")
 
 # Filter ulang: teks ASR sama 3x+ berturut-turut -> simpan pertama saja.
 _rep = [{"start": float(i), "end": float(i) + 0.9, "text": t} for i, t in enumerate(
@@ -773,6 +841,15 @@ for _prof, _out in (("colab", "colab-suba-hardsub-v2.ipynb"),
     _val_i = next(i for i, s in enumerate(_srcs) if "def validate_segments" in s)
     _ext_i = next(i for i, s in enumerate(_srcs) if "def extract_episode" in s)
     assert _val_i < _dbg_i < _ext_i, (_val_i, _dbg_i, _ext_i)
+    # Loading bar tqdm + strip ANSI + skip extract (2026-11-30): tiap stage
+    # cell memakai tqdm.auto (5 cell: extract/ocr/whisper/translate/render);
+    # install cell memasang tqdm; cell debug log men-strip ANSI.
+    assert sum(1 for s in _srcs if "from tqdm.auto import tqdm" in s) == 5, \
+        "harus 5 cell stage pakai tqdm"
+    assert "tqdm" in _install_src, "tqdm hilang di install cell"
+    assert any("_strip_ansi" in s for s in _srcs), "strip ANSI hilang di cell debug log"
+    assert any("def _extract_skip" in s for s in _srcs), "skip extract hilang"
+    assert any("_silence_rapidocr" in s for s in _srcs), "silence RapidOCR hilang"
     if _prof == "colab":
         assert "nvidia-cudnn-cu13" in _install_src and "nvidia-cublas-cu12" in _install_src
         # cudnn-cu12 tidak boleh ada di BARIS pip (komentar boleh menyebutnya
@@ -856,6 +933,14 @@ try:
     assert "sesi debug-log" in _log_txt, _log_txt
     assert "[debug-log] aktif" in _log_txt and "log-colab.txt" in _log_txt
     assert "baris tes debug log" in _log_txt, _log_txt
+    # Strip ANSI (2026-11-30, log bersih): kode warna colorlog masuk log
+    # sebagai teks polos; tampilkan juga ke stdout untuk cek tampilan asli.
+    print("\x1b[32m[INFO] hijau\x1b[0m dan \x1b[33mkuning\x1b[0m", flush=True)
+    _log_txt_ansi = open(_log_path, encoding="utf-8").read()
+    assert "[INFO] hijau dan kuning" in _log_txt_ansi, _log_txt_ansi
+    assert "\x1b[" not in _log_txt_ansi, "log masih berisi kode ANSI"
+    assert callable(_dbg_ns["_strip_ansi"]) and _dbg_ns["_strip_ansi"]("\x1b[31mX\x1b[0m") == "X"
+    print("CELL DEBUG LOG ANSI OK")
     # Re-run cell: idempotent, tidak menumpuk tee (log tidak ganda).
     exec(compile(_dbg_src, "debug_log", "exec"), _dbg_ns)
     _log_txt2 = open(_log_path, encoding="utf-8").read()

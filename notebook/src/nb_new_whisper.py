@@ -42,6 +42,8 @@ import subprocess
 import time
 import wave
 
+from tqdm.auto import tqdm
+
 import numpy as np
 
 # Nilai dari cell config kalau ada; default di sini supaya cell ini tetap
@@ -622,7 +624,7 @@ videos = sorted([p for p in glob.glob(os.path.join(EPISODES_DIR, "*")) if p.lowe
                 key=natural_key)[:MAX_EPISODES]
 print(f"[whisper] {len(videos)} episode (maks {MAX_EPISODES}) | model {WHISPER_MODEL}", flush=True)
 
-for i, vid_path in enumerate(videos, 1):
+for i, vid_path in enumerate(tqdm(videos, desc="[whisper]", total=len(videos)), 1):
     whisper_episode(vid_path, i, len(videos))
 
 print("[whisper] selesai", flush=True)

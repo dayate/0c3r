@@ -1,5 +1,7 @@
 import glob, json, os, re, time, urllib.error, urllib.request
 
+from tqdm.auto import tqdm
+
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 
 
@@ -556,7 +558,7 @@ videos = sorted([p for p in glob.glob(os.path.join(EPISODES_DIR, "*")) if p.lowe
                 key=natural_key)[:MAX_EPISODES]
 print(f"[tr] {len(videos)} episode (maks {MAX_EPISODES}) | cache {len(_cache)} entri", flush=True)
 
-for i, vid_path in enumerate(videos, 1):
+for i, vid_path in enumerate(tqdm(videos, desc="[tr]", total=len(videos)), 1):
     translate_episode(vid_path, i, len(videos))
 
 print(f"[tr] selesai {time.time() - t_tr0:.1f} dtk", flush=True)

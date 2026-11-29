@@ -2,6 +2,52 @@
 
 Semua perubahan penting proyek ini, terbaru dulu. Tanggal WIB.
 
+## 2026-11-30
+
+- **Loading bar tqdm + log bersih + skip extract (disetujui Taufik
+  \"Oke kerjakan pakai tqdm dan skip extract juga sekalian\", 00:35 WIB;
+  tanpa VM run — Taufik tes sendiri di Colab)**:
+  1. **Loading bar tqdm** (notebook + lokal, paritas): satu bar per stage
+     (extract, OCR, Whisper, translate, render) membungkus loop episode,
+     `desc` + `total` = jumlah episode, via `from tqdm.auto import tqdm`
+     — di Colab memilih widget notebook (tidak menulis ke stdout, tidak
+     mengotori log), di terminal memilih tqdm standar (stderr). `tqdm`
+     ditambah ke install cell (colab + kaggle) dan
+     `requirements-local.txt`; lokal juga memakai bar `[episode]` di loop
+     utama. `print()` log detail tetap apa adanya.
+  2. **Log bersih**: (a) logger RapidOCR (`"RapidOCR"`) di-set level
+     ERROR di `get_engine()` notebook (`nb_new_ocr.py`) dan lokal — INFO
+     + WARNING `"text detection result is empty"` hilang (594 dari 973
+     baris log 10 episode), error asli tetap tampil. **Jebakan yang
+     ditemukan saat tes**: silence HARUS dipanggil SETELAH konstruksi
+     engine — `RapidOCR.__init__` 3.x (main.py:46) memanggil
+     `logger.setLevel()` dari `config.yaml` (`log_level: "info"`)
+     sehingga silence sebelum konstruksi ditimpa. 1.2.3 lokal tidak
+     memakai logger ini (pakai `print_verbose`, default off). (b) tee
+     debug log (`nb_new_debug_log.py`) men-strip kode ANSI (regex CSI)
+     sebelum menulis ke file — log plain text murni; tampilan notebook
+     tetap menerima teks asli.
+  3. **Skip extract metode A** (notebook + lokal, paritas): per episode,
+     kalau `*_ocr.json` ADA dan fusi Whisper ADA dan fingerprint keduanya
+     cocok → extract dilewati (`[extract] N/M <ep>: skip (ocr+whisper
+     ada, config sama)`); kalau hanya satu yang ada / fingerprint tidak
+     cocok / json rusak → extract seperti biasa. Memakai ulang mesin cek
+     fingerprint skip OCR dan skip Whisper. Cell extract membawa duplikat
+     kedua fingerprint (cell jalan sebelum OCR/Whisper); tes suite
+     memeriksa duplikat tetap sama persis dengan aslinya. Lokal:
+     `process_episode` melog baris yang sama saat `need_ocr` dan
+     `need_whisper` sama-sama False. Hapus file hasil → extract normal
+     (force/re-run tetap jalan).
+  - Tes: `tests/test_render.py` + `tests/test_notebook_cells.py` exit 0
+    (marker baru: CELL EXTRACT SKIP OK, CELL OCR SILENCE OK, CELL
+    EXTRACT WHISPER FP OK, CELL DEBUG LOG ANSI OK, LOCAL EXTRACT SKIP
+    OK; coverage build: 5 cell stage pakai tqdm, tqdm di install cell,
+    strip ANSI, skip extract). Notebook tetap Colab 28 cell, Kaggle 27
+    cell (bar masuk ke dalam cell stage yang sudah ada, tanpa cell baru).
+    **Belum teruji di Colab**: bar per stage, log tanpa warning RapidOCR
+    dan tanpa ANSI, extract ter-skip untuk episode yang sudah lengkap —
+    verifikasi di Colab (Taufik).
+
 ## 2026-11-29
 
 - **Batch 4 perubahan + cell debug log (disetujui Taufik "Kerjakan sekarang",

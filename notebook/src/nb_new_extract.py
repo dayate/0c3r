@@ -18,6 +18,8 @@ OCR bisa diulang tanpa extract ulang.
 """
 import glob, json, os, re, shutil, subprocess, time
 
+from tqdm.auto import tqdm
+
 LOCAL_DIR = globals().get("LOCAL_DIR", "/content/suba_local")
 LOCAL_EPISODES_DIR = os.path.join(LOCAL_DIR, "episodes")
 LOCAL_FRAMES_DIR = os.path.join(LOCAL_DIR, "frames")
@@ -119,12 +121,79 @@ def extract_frames(vid_path, dur):
     return local_vid, totals
 
 
+def _ocr_fingerprint():
+    """Duplikat fingerprint() cell OCR (2026-11-30, skip extract metode A).
+    Cell ini jalan SEBELUM cell OCR, jadi fungsi aslinya belum ada di
+    namespace saat extract berjalan — duplikasi disengaja, mengikuti pola
+    util yang diduplikasi antar cell supaya tiap cell bisa jalan sendiri.
+    WAJIB sama persis dengan fingerprint() di nb_new_ocr.py; kalau cell
+    OCR berubah, ubah juga di sini (tes CELL EXTRACT SKIP memeriksa)."""
+    return {"profile": globals().get("PROFILE", "colab"),
+            "ocr": globals().get("OCR_ENGINE", "rapidocr3-gpu"),
+            "fps": FPS, "roi": list(ROI), "min_conf": MIN_CONF, "upscale": UPSCALE,
+            "max_width": MAX_WIDTH, "gate": TEXT_GATE, "gate_min": TEXT_GATE_MIN_BRIGHT}
+
+
+def _whisper_fingerprint():
+    """Duplikat _whisper_fingerprint() cell Whisper (alasan sama seperti
+    _ocr_fingerprint di atas). WAJIB sama persis dengan nb_new_whisper.py.
+    Tiga konstanta (WHISPER_TEMPERATURES/NO_SPEECH_MAX/DROP_REPEAT_ASR)
+    didefinisikan di cell Whisper, bukan cell config — di sini dibaca dari
+    globals() kalau sudah ada (mis. alur Gradio, cell Whisper sudah jalan),
+    kalau belum pakai nilai kanonis yang sama dengan definisi cell Whisper."""
+    return {
+        "profile": globals().get("PROFILE", "colab"),
+        "model": WHISPER_MODEL,
+        "lang": WHISPER_LANG,
+        "vad_mode": "per-chunk",
+        "condition_on_previous_text": False,
+        "temperature": globals().get("WHISPER_TEMPERATURES", [0.0, 0.2, 0.4]),
+        "beam_size": WHISPER_BEAM,
+        "word_timestamps": True,
+        "no_speech_max": globals().get("NO_SPEECH_MAX", 0.5),
+        "drop_repeat_asr": globals().get("DROP_REPEAT_ASR", 3),
+        "drop_failed_asr": 1,
+        "chunk_seconds": CHUNK_SECONDS,
+        "rescan_step": RESCAN_STEP,
+        "rescan_pad": RESCAN_PAD,
+        "rescan_upscale": RESCAN_UPSCALE,
+        "rescan_min_dur": RESCAN_MIN_DUR,
+        "credit_filter": 1,
+    }
+
+
+def _extract_skip(stem):
+    """True kalau OCR json + fusi Whisper sudah ada dengan fingerprint cocok
+    (skip extract metode A, 2026-11-30): dalam kondisi itu tidak ada stage
+    yang butuh frame, jadi extract boleh dilewati. Kalau hanya satu yang
+    ada, fingerprint tidak cocok, atau json rusak -> False (extract seperti
+    biasa). Tidak bergantung pada keberadaan frame (frame di disk lokal
+    Colab bersifat ephemeral)."""
+    ep_json = os.path.join(PER_EP_DIR, f"{stem}_ocr.json")
+    if not os.path.exists(ep_json):
+        return False
+    try:
+        with open(ep_json, encoding="utf-8") as f:
+            payload = json.load(f)
+    except Exception:
+        return False
+    if payload.get("fingerprint") != _ocr_fingerprint():
+        return False
+    return bool(payload.get("whisper_applied")) and \
+        payload.get("whisper_fingerprint") == _whisper_fingerprint()
+
+
 def extract_episode(vid_path, i=None, total=None):
     """Extract satu episode (dipakai cell ini + cell GUI Gradio).
-    Return (local_vid, dur, vw, vh)."""
+    Return (local_vid, dur, vw, vh). Kalau hasil OCR + fusi Whisper sudah
+    ada (fingerprint cocok), extract dilewati dan local_vid = path asli
+    (downstream tidak memakainya karena OCR/Whisper ikut skip)."""
     stem = os.path.splitext(os.path.basename(vid_path))[0]
     tag = f"{i}/{total} " if i is not None else ""
     dur, vw, vh = probe(vid_path)
+    if _extract_skip(stem):
+        print(f"[extract] {tag}{stem}: skip (ocr+whisper ada, config sama)", flush=True)
+        return vid_path, dur, vw, vh
     print(f"[extract] {tag}{stem} | {dur:.1f}s {vw}x{vh}", flush=True)
     local_vid, totals = extract_frames(vid_path, dur)
     print(f"[extract] {tag}{stem}: {totals['frames']} frame | "
@@ -138,7 +207,7 @@ videos = sorted([p for p in glob.glob(os.path.join(EPISODES_DIR, "*")) if p.lowe
                 key=natural_key)[:MAX_EPISODES]
 print(f"[extract] {len(videos)} episode (maks {MAX_EPISODES})", flush=True)
 
-for i, vid_path in enumerate(videos, 1):
+for i, vid_path in enumerate(tqdm(videos, desc="[extract]", total=len(videos)), 1):
     extract_episode(vid_path, i, len(videos))
 
 print("[extract] selesai", flush=True)

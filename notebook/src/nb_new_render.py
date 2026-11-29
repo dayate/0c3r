@@ -1,6 +1,8 @@
 import glob, json, os, subprocess, time
 import re as _re
 
+from tqdm.auto import tqdm
+
 
 def is_name_card(text, bbox):
     """True kalau segmen ini kartu nama/peran, bukan dialog (lihat OCR)."""
@@ -455,7 +457,7 @@ videos = sorted([p for p in glob.glob(os.path.join(EPISODES_DIR, "*")) if p.lowe
 print(f"[render] {len(videos)} episode (maks {MAX_EPISODES})", flush=True)
 
 t_all = time.time()
-for i, vid_path in enumerate(videos, 1):
+for i, vid_path in enumerate(tqdm(videos, desc="[render]", total=len(videos)), 1):
     render_episode(vid_path, i, len(videos))
 
 print(f"[render] selesai dalam {(time.time() - t_all) / 60:.1f} menit", flush=True)

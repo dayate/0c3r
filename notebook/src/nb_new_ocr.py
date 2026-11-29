@@ -11,6 +11,8 @@ rusak, OCR diulang.
 """
 import glob, json, os, re, shutil, subprocess, time
 
+from tqdm.auto import tqdm
+
 import numpy as np
 from PIL import Image
 
@@ -80,6 +82,25 @@ def _assert_cuda():
         "CUDA EP terdaftar tapi session jatuh ke CPU — cek install cell (ORT vs CUDA)"
 
 
+def _silence_rapidocr():
+    """Bungkam logger RapidOCR ke ERROR (2026-11-30, log bersih).
+    Logger rapidocr bernama "RapidOCR" (utils/log.py, 1.2.3 dan 3.x sama),
+    dibuat saat rapidocr di-import dengan level INFO + handler colorlog
+    (sumber kode ANSI di log). WAJIB dipanggil SETELAH konstruksi engine:
+    RapidOCR.__init__ (main.py:46) memanggil logger.setLevel() dari
+    config.yaml (log_level "info") sehingga silence sebelum konstruksi
+    ditimpa. Level logger saja cukup (handler ikut tertahan), tapi handler
+    juga di-set untuk pertahanan. ERROR asli tetap tampil."""
+    import logging
+    _lg = logging.getLogger("RapidOCR")
+    _lg.setLevel(logging.ERROR)
+    for _h in _lg.handlers:
+        try:
+            _h.setLevel(logging.ERROR)
+        except Exception:
+            pass
+
+
 def get_engine():
     """RapidOCR 3.x (model default PP-OCRv6). use_cuda ikut profil:
     colab/kaggle GPU, pc/vm CPU. Di GPU, engine WAJIB lolos _assert_cuda."""
@@ -91,6 +112,7 @@ def get_engine():
             _assert_cuda()
         from rapidocr import RapidOCR
         _engine = RapidOCR(params={"EngineConfig.onnxruntime.use_cuda": use_cuda})
+        _silence_rapidocr()  # setelah konstruksi (konstruktor me-reset level)
     return _engine
 
 
@@ -422,7 +444,7 @@ videos = sorted([p for p in glob.glob(os.path.join(EPISODES_DIR, "*")) if p.lowe
                 key=natural_key)[:MAX_EPISODES]
 print(f"[ocr] {len(videos)} episode (maks {MAX_EPISODES})", flush=True)
 
-for i, vid_path in enumerate(videos, 1):
+for i, vid_path in enumerate(tqdm(videos, desc="[ocr]", total=len(videos)), 1):
     ocr_episode(vid_path, i, len(videos))
 
 print("[ocr] selesai", flush=True)

@@ -615,3 +615,42 @@ _demo_lp = _gapp.build_app()
 assert type(_demo_lp).__name__ == "Blocks", type(_demo_lp)
 assert callable(_gapp._run_job) and callable(_gapp._start_run)
 print("GRADIO APP OK")
+
+# --- skip extract lokal (2026-11-30, metode A): OCR json + fusi Whisper
+# sudah ada dengan fingerprint cocok -> process_episode tidak decode
+# (extract=0.0, ocr=0.0, whisper=0.0) dan tidak render ulang kalau hardsub
+# sudah ada. Mekanisme force/re-run tetap jalan: hapus file hasil, lalu
+# process_episode harus kembali bekerja penuh (tidak diuji di sini, cukup
+# ditegaskan oleh tidak adanya cache lama di pengujian di bawah). ---
+import shutil as _sh_lp
+_lp_td = tempfile.mkdtemp()
+_lp_per_ep = os.path.join(_lp_td, "per_episode")
+_lp_hard = os.path.join(_lp_td, "hardsub")
+_lp_merged = os.path.join(_lp_td, "merged")
+for _d in (_lp_per_ep, _lp_hard, _lp_merged):
+    os.makedirs(_d, exist_ok=True)
+_lp_old = {k: getattr(lp, k) for k in ("PER_EP_DIR", "HARDSUB_DIR", "MERGED_DIR")}
+lp.PER_EP_DIR, lp.HARDSUB_DIR, lp.MERGED_DIR = _lp_per_ep, _lp_hard, _lp_merged
+try:
+    _stem = "skip_test"
+    _skip_vid = os.path.join(_lp_td, _stem + ".mp4")
+    _sh_lp.copyfile(src, _skip_vid)
+    _segs_skip = [{"start": 0.5, "end": 1.5, "text_zh": "你好", "text_id": "Halo",
+                   "bbox": [0.2, 0.66, 0.8, 0.72]}]
+    with open(os.path.join(_lp_per_ep, _stem + "_ocr.json"), "w", encoding="utf-8") as _f:
+        json.dump({"episode": _stem, "video_file": _stem + ".mp4", "duration": 4.0,
+                   "width": 640, "height": 360, "fingerprint": lp.fingerprint(),
+                   "whisper_applied": True, "whisper_fingerprint": lp._whisper_fingerprint(),
+                   "segments": _segs_skip}, _f, ensure_ascii=False)
+    lp.write_srt(_segs_skip, os.path.join(_lp_per_ep, _stem + "_zh.srt"), "text_zh")
+    lp.write_srt(_segs_skip, os.path.join(_lp_per_ep, _stem + "_id.srt"), "text_id")
+    _hard_mp4 = os.path.join(_lp_hard, _stem + "_id_hardsub.mp4")
+    _sh_lp.copyfile(out, _hard_mp4)  # hardsub sudah ada dan valid -> render ikut skip
+    _r = lp.process_episode(_skip_vid, render=True)
+    assert _r["segments"] == 1, _r
+    assert _r["extract"] == 0.0 and _r["ocr"] == 0.0 and _r["whisper"] == 0.0, _r
+    assert _r["translate"] == 0.0 and _r["render"] == 0.0, _r
+    print("LOCAL EXTRACT SKIP OK", _r["extract"], _r["ocr"], _r["whisper"])
+finally:
+    for _k, _v in _lp_old.items():
+        setattr(lp, _k, _v)

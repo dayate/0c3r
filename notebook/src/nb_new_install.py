@@ -29,7 +29,12 @@
 #   faster-whisper/huggingface_hub pertama kali — cell Whisper memasangnya
 #   lagi di _get_model sebagai pengaman. Kalau repo model belum Xet-backed,
 #   unduhan jatuh ke jalur biasa (tidak ada ruginya).
-!pip install -q rapidocr nvidia-cudnn-cu13 faster-whisper gradio==6.32.0 matplotlib nvidia-cublas-cu12 hf-xet
+# - tqdm: loading bar per stage (2026-11-30, log bersih). Dipakai lewat
+#   tqdm.auto: di Colab memilih widget notebook (tidak menulis ke stdout
+#   -> tidak mengotori file log), di terminal memilih tqdm standar
+#   (stderr). Sering sudah ter-install di Colab, dipasang eksplisit di
+#   sini sebagai pengaman (paket kecil, murni Python).
+!pip install -q rapidocr nvidia-cudnn-cu13 faster-whisper gradio==6.32.0 matplotlib nvidia-cublas-cu12 hf-xet tqdm
 !pip install -q --force-reinstall --no-deps "onnxruntime-gpu>=1.27"
 import os as _os
 _os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"

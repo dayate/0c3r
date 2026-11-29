@@ -15,7 +15,11 @@
 # faster-whisper/huggingface_hub pertama kali — cell Whisper memasangnya
 # lagi di _get_model sebagai pengaman. Kalau repo model belum Xet-backed,
 # unduhan jatuh ke jalur biasa (tidak ada ruginya).
-!pip install -q rapidocr faster-whisper gradio==6.32.0 matplotlib hf-xet
+# tqdm: loading bar per stage (2026-11-30, log bersih) — `tqdm.auto`
+# memilih widget notebook di Colab (tidak menulis ke stdout, tidak
+# mengotori file log) dan tqdm standar di terminal. Sering sudah
+# ter-install di Kaggle, dipasang eksplisit sebagai pengaman.
+!pip install -q rapidocr faster-whisper gradio==6.32.0 matplotlib hf-xet tqdm
 import os as _os
 _os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
 import glob
