@@ -7,9 +7,10 @@
 > Inggris / Jepang, softsub, dan Whisper-only ditunda. Notebook Colab adalah
 > jalur utama; pipeline lokal hanya untuk testing. OCR diimplementasi dengan
 > RapidOCR (bukan PaddleOCR seperti tertulis di versi awal dokumen ini).
-> Terjemahan: CipRouter API (step-3.7-flash → auto), bukan translator gratis
-> dan bukan rantai DeepL/Google/MyMemory seperti tertulis di versi awal;
-> D6 di bawah sudah dikoreksi (2026-11-29: pipeline lokal ikut CipRouter).
+> Terjemahan: rantai free-first llama (Cloudflare) → Gemini 3.5 → 3.1 →
+> flash-lite-latest (Google) → step-3.7-flash (CipRouter, berbayar), satu
+> request per episode cap 300 baris (verdict 2026-11-29, D6 di bawah);
+> bukan rantai DeepL/Google/MyMemory seperti tertulis di versi awal.
 
 ## 1. Tujuan
 
@@ -26,26 +27,31 @@ Colab, dengan komputasi di GPU remote (Colab T4).
 | D3 | Bahasa sumber | `zh` saja untuk saat ini (Mandarin dulu) |
 | D4 | Bahasa target | `id` |
 | D5 | Format output | **SRT saja** (ASS/VTT pasca-MVP) + video hardsub ID |
-| D6 | Terjemahan | CipRouter API: step-3.7-flash → auto (batch 8) → auto per baris; **tidak ada baris Mandarin yang dibiarkan di SRT ID**. Kartu nama/peran difilter, tanda kutip pembungkus dibersihkan |
+| D6 | Terjemahan | Rantai free-first (verdict 2026-11-29, teruji 300/300 di ketiga model): llama-3.3-70b (Cloudflare, gratis) → gemini-3.5-flash-lite → gemini-3.1-flash-lite → gemini-flash-lite-latest (Google, gratis) → step-3.7-flash (CipRouter, berbayar) → daftar review. Satu request per episode, cap 300 baris; retry sekali setelah 8 dtk (503/500/timeout); 429 = provider down sisa sesi; NAME_OVERRIDES diterapkan sebelum translate; mapping posisional + validasi jumlah; **tidak ada baris Mandarin yang dibiarkan di SRT ID**. Kartu nama/peran difilter, tanda kutip pembungkus dibersihkan, spasi aneh (U+202F) dinormalisasi |
 | D7 | Jalur pipeline | **Jalur 3 (hardsub/OCR + Whisper timing) saja**; Jalur 1 softsub dan Jalur 2 Whisper-only ditunda |
 | D8 | ASR model | Semua profil `small` beam 1 (greedy) sejak 2026-11-28 (tes ep 1) — hanya untuk timing/fusi, bukan transkrip utama. Bahasa `zh` dikunci, VAD mati, temperature 0,0, word timestamp nyala |
 | D9 | Chunk | 600 detik, idempoten, resumable |
 | D10 | Privasi | File sumber hanya untuk pemrosesan; tidak untuk training |
 | D11 | Mesin OCR | Tergantung profil: GPU (colab/kaggle) **RapidOCR 3.x + onnxruntime-gpu** (PP-OCRv6, `out = eng(arr)`, CUDA wajib lolos assert — tes 2026-11-27: 0,62 dtk/frame, 8,4x vs CPU, teks identik); CPU (pc/vm/instabox) **rapidocr-onnxruntime 1.2.3** (3.x di CPU malah lebih lambat, 5,25 vs 2,9 dtk/frame). Engine ikut fingerprint, jadi ganti engine = checkpoint OCR lama tidak dipakai ulang |
 | D12 | Blur | `none` (V0, tanpa blur), `static` dan `dynamic` tetap tersedia sebagai opsi; default `none` sejak 2026-11-28, keputusan Taufik setelah perbandingan V0/static/box (V0 tercepat, 32,3 dtk vs static 41,2 di T4) |
-| D13 | Profil per device | Satu kode, setting per device di `profiles.yaml` (colab, kaggle, pc, vm, instabox — Termux sengaja tidak ada, tidak direkomendasikan). Notebook: pilih PROFILE di cell config, atau `build_colab_nb.py --profile kaggle` (Colab 25 cell, Kaggle 24 cell; judul section jadi markdown cell, PROFILES di cell tersendiri yang pretty-print). Lokal: `local_pipeline.py --profile pc`. Ganti profil = fingerprint berubah = cache/checkpoint lama tidak dipakai |
+| D13 | Profil per device | Satu kode, setting per device di `profiles.yaml` (colab, kaggle, pc, vm, instabox — Termux sengaja tidak ada, tidak direkomendasikan). Notebook: pilih PROFILE di cell config, atau `build_colab_nb.py --profile kaggle` (Colab 27 cell, Kaggle 26 cell; judul section jadi markdown cell, PROFILES di cell tersendiri yang pretty-print). Lokal: `local_pipeline.py --profile pc`. Ganti profil = fingerprint berubah = cache/checkpoint lama tidak dipakai |
 | D14 | Re-scan baris hilang | Segmen Whisper-only di-OCR ulang dengan sampling rapat 0,25 dtk (interval ±0,2 dtk) + upscale 4; yang pulih jadi source=`ocr-rescan`, yang tidak pulih tetap `asr`. Parameter (`RESCAN_STEP/PAD/UPSCALE/MIN_DUR`) ikut fingerprint Whisper |
 | D15 | Batch per sesi | 20–30 episode per sesi Colab (pola pakai, bukan kode; `MAX_EPISODES` default 200 hanya batas atas). Sesi Colab gratis punya batas waktu/GPU, jadi bagi job besar jadi beberapa sesi; checkpoint per episode + fingerprint membuat resume aman |
 | D16 | Posisi sub Indo | Mode blur (static/dynamic): sub Indo di tengah band Mandarin (blur menutupi teks aslinya). Mode `none` (V0): sub Indo di bawah video (`margin_v = vh*0.06`, y ~0,92) — karena tanpa blur teks Mandarin tetap terlihat dan posisi tengah band menimpanya (ditemukan di ep 1, 2026-11-28: margin_v=602 menimpa band 0,63–0,718) |
 | D17 | Kredit + homofon nama | Kartu kredit (`字幕by...`) dibuang di `normalize_segments` (bukan dialog) dan ikut fingerprint Whisper (`credit_filter`), supaya episode yang sudah difusi ikut dibersihkan saat re-run. Homofon nama: `瘟疫` (Whisper salah dengar `温薏`) ikut di-override jadi `Wen Yi` di `NAME_OVERRIDES` |
+| D18 | Output video | Native 1080p (`OUTPUT_720P` False sejak 2026-11-29): Colab NVENC HEVC CQ 28, lokal H.264 CRF 26 (dari `profiles.yaml`). 720p lama (sisi panjang 1280) digantikan output ukuran asli |
+| D19 | Extract cell | Episode di-copy ke disk lokal dulu (`/content/suba_local`, Drive FUSE lambat) baru frame PNG diekstrak per chunk + manifest resume; cell OCR tinggal baca frame. Cell Tuning OCR (ipywidgets) dihapus 2026-11-29 — nilai tuning tetap di `profiles.yaml` |
+| D20 | GUI Gradio | Cell 10 notebook (`nb_new_gradio.py`) + `gradio_app.py` standalone PC lokal; panggil fungsi inti yang sudah ada (bukan pipeline kedua); `share=False`; job panjang di background + queue; tanpa pilihan translate (rantai fixed D6); profil + blur bisa dipilih; preview + unduh SRT ID dan MP4 hardsub |
 
 ## 3. Ruang lingkup MVP
 
 ### 3.1 Masuk MVP
 
+- [ ] Cell Extract — copy episode ke disk lokal + frame PNG (manifest resume)
 - [ ] Cell OCR — Jalur 3 bagian OCR, RapidOCR di T4, ROI subtitle Mandarin
 - [ ] Cell Whisper (terpisah) — timing + fusi OCR-Whisper, faster-whisper di T4
-- [ ] Cell translate — CipRouter step → auto, **jaminan 0 baris Mandarin di SRT ID**, daftar review untuk baris yang masih gagal
+- [ ] Cell translate — rantai free-first llama → Gemini → step (D6), **jaminan 0 baris Mandarin di SRT ID**, daftar review untuk baris yang masih gagal
+- [ ] Cell GUI Gradio — lapisan depan, panggil fungsi inti, `share=False` (D20)
 - [ ] Cell blur + burn — mode `none`, `static` dan `dynamic` sebagai opsi
 - [ ] Resume per episode dengan cek fingerprint konfigurasi
 - [ ] Validator SRT: timestamp monoton, tidak overlap, ≤2 baris, ≤42 char/baris, durasi 1,0–7,0 detik, 0 baris Mandarin di SRT ID
@@ -55,7 +61,7 @@ Colab, dengan komputasi di GPU remote (Colab T4).
 
 ### 3.2 Ditunda (pasca-MVP)
 
-- Web UI / desktop app / CLI `suba` (probe, fetch-subs, transcribe, run, resume sebagai perintah CLI)
+- Desktop app / CLI `suba` (probe, fetch-subs, transcribe, run, resume sebagai perintah CLI)
 - Jalur 1 softsub dan Jalur 2 Whisper-only
 - Bahasa Korea, Inggris, dan Jepang sebagai sumber
 - Format ASS/VTT/plain text
@@ -75,14 +81,17 @@ Cell dijalankan berurutan, masing-masing resumable dan boleh diulang sendiri:
 
 ```
 Cell 1 — Mount Drive
-Cell 2 — Install (RapidOCR, deep-translator, font)
+Cell 2 — Install (RapidOCR, faster-whisper, Gradio, font)
 Cell 3 — Konfigurasi (path Drive, API key, ROI, blur, dsb.)
-Cell 4 — OCR (Mandarin, RapidOCR, checkpoint per chunk)
-Cell 4b — Whisper timing + fusi (cell terpisah, boleh dilewati)
-Cell 5 — Translate (CipRouter step → auto)
-Cell 6 — Blur + Burn (none / static / dynamic)
-Cell 7 — Merge SRT
-Cell 8 — Merge video (opsional)
+Cell 3b — Validator SRT
+Cell 4 — Extract (copy ke disk lokal + frame PNG, manifest resume)
+Cell 5 — OCR (Mandarin, RapidOCR, checkpoint per chunk)
+Cell 5b — Whisper timing + fusi (cell terpisah, boleh dilewati)
+Cell 6 — Translate (llama → Gemini → step, D6)
+Cell 7 — Blur + Burn (none / static / dynamic)
+Cell 8 — Merge SRT
+Cell 9 — Merge video (opsional)
+Cell 10 — GUI Gradio (opsional)
 ```
 
 Pipeline lokal (`local_pipeline.py`) hanya cermin untuk testing, bukan antarmuka
@@ -148,20 +157,29 @@ memberi timing kata yang jauh lebih rapat.
 
 ## 6. Alur terjemahan
 
-- Unit: per adegan = 10–20 baris berurutan (bukan per baris).
-- Temperature: 0–0,2.
-- Glosarium: diinjeksi ke prompt (pre) **dan** verifikasi pasca (post) — jika nama tidak muncul sesuai glosarium, baris ditandai.
-- Mode:
-  - `balanced` (default) — CipRouter step-3.7-flash → auto.
-  - `quality` — LLM dengan konteks adegan lebih lebar + instruksi gaya.
-- **Jaminan tidak ada baris gagal:** urutan fallback per baris unik adalah
-  step batch (8 baris) → auto batch (8 baris) → auto per baris. Baris yang masih gagal setelah semua
-  itu **tidak** ditulis Mandarin ke SRT ID — baris itu ditulis ke
+- Unit: satu request per episode, cap 300 baris per request (teruji 300/300
+  di llama, gemini-lite, dan step, 2026-11-29); episode lebih panjang
+  dipotong per 300, tiap chunk lewat rantai yang sama, hasil disambung urut.
+- Temperature: 0 semua provider. System prompt sama untuk ketiga provider
+  (`_CIPROUTER_SYSTEM`).
+- Glosarium: `NAME_OVERRIDES` diterapkan ke teks Mandarin SEBELUM translate,
+  di transport tiap provider — jika nama tidak muncul sesuai glosarium,
+  baris ditandai.
+- Rantai (free-first, verdict 2026-11-29): llama-3.3-70b (Cloudflare, gratis)
+  → gemini-3.5-flash-lite → gemini-3.1-flash-lite → gemini-flash-lite-latest
+  (Google, gratis) → step-3.7-flash (CipRouter, berbayar) → daftar review.
+  Retry sekali setelah 8 dtk (503/500/timeout); 429 = provider down untuk
+  sisa sesi (circuit breaker, kuota Google per model terpisah).
+- Mapping posisional + validasi jumlah baris (nomor yang dikembalikan model
+  tidak dipercaya); spasi aneh (U+202F) dinormalisasi ke spasi biasa.
+- **Jaminan tidak ada baris gagal:** baris yang masih gagal setelah semua
+  provider **tidak** ditulis Mandarin ke SRT ID — baris itu ditulis ke
   `*_review.json` (teks Mandarin + alasan gagal + provider terakhir) dan
   cell translate berhenti dengan status gagal yang jelas, bukan selesai
   diam-diam. Cell translate boleh dijalankan ulang; hanya baris di daftar
   review yang dicoba lagi, baris yang sudah sukses tidak diulang (cache).
-- Batas: CipRouter batch 8 segmen per request, timeout 120 detik.
+- Batas: cap 300 baris per request, timeout 120 detik per request;
+  max_tokens llama 4096.
 - Panjang baris: maksimum 42 karakter/baris, maksimum 2 baris, durasi tampil 1,0–7,0 detik, CPS ≤17.
 
 ## 7. Kriteria penerimaan MVP

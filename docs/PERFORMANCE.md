@@ -63,7 +63,7 @@ Referensi: openai/whisper large-v2 pada file 13 menit = 763 s di T4, 172 s denga
 ### 2.5 DeepL
 
 > Catatan 2026-11-29: DeepL tidak dipakai lagi di pipeline (semua jalur pakai
-> CipRouter `step-3.7-flash` → `auto`). Angka di bawah tinggal baseline riset.
+> rantai free-first llama → Gemini → step). Angka di bawah tinggal baseline riset.
 
 | Batas | Nilai |
 |---|---|

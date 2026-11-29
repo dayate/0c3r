@@ -1,4 +1,4 @@
-"""Cell 4b — Whisper timing + fusi (terpisah dari OCR).
+"""Cell 5b — Whisper timing + fusi (terpisah dari OCR).
 
 Tujuan: timing yang pas dan tidak miss timing.
 OCR 1 fps memberi timing +-1 detik dan bisa melewatkan baris pendek.
@@ -395,31 +395,33 @@ def rescan_misses(vid_path, fused):
     return out, stats
 
 
-# ========================= tahap 4b: Whisper =========================
-exts = (".mp4", ".mkv", ".webm", ".mov", ".avi")
-videos = sorted([p for p in glob.glob(os.path.join(EPISODES_DIR, "*")) if p.lower().endswith(exts)],
-                key=natural_key)[:MAX_EPISODES]
-print(f"[whisper] {len(videos)} episode (maks {MAX_EPISODES}) | model {WHISPER_MODEL}", flush=True)
+# ========================= tahap 5b: Whisper =========================
+_whisper_model = None  # cache model antar episode (load sekali per sesi)
 
-model = None
-for i, vid_path in enumerate(videos, 1):
+
+def whisper_episode(vid_path, i=None, total=None):
+    """Whisper + fusi satu episode (dipakai cell ini + cell GUI Gradio).
+    Return True kalau diproses, False kalau dilewati (belum OCR / sudah fusi)."""
+    global _whisper_model
     stem = os.path.splitext(os.path.basename(vid_path))[0]
     ep_json = os.path.join(PER_EP_DIR, f"{stem}_ocr.json")
     whisper_json = os.path.join(PER_EP_DIR, f"{stem}_whisper.json")
+    tag = f"{i}/{total} " if i is not None else ""
     if not os.path.exists(ep_json):
-        print(f"[whisper] {i}/{len(videos)} {stem}: skip (belum OCR)", flush=True)
-        continue
+        print(f"[whisper] {tag}{stem}: skip (belum OCR)", flush=True)
+        return False
     with open(ep_json, encoding="utf-8") as f:
         payload = json.load(f)
     if payload.get("whisper_applied") and payload.get("whisper_fingerprint") == _whisper_fingerprint():
-        print(f"[whisper] {i}/{len(videos)} {stem}: skip (fusi sudah ada)", flush=True)
-        continue
+        print(f"[whisper] {tag}{stem}: skip (fusi sudah ada)", flush=True)
+        return False
     ocr_segs = payload.get("segments", [])
     dur, vw, vh = probe(vid_path)
-    print(f"[whisper] {i}/{len(videos)} {stem} | {dur:.1f}s {len(ocr_segs)} segmen OCR", flush=True)
+    print(f"[whisper] {tag}{stem} | {dur:.1f}s {len(ocr_segs)} segmen OCR", flush=True)
 
-    if model is None:
-        model = _get_model()
+    if _whisper_model is None:
+        _whisper_model = _get_model()
+    model = _whisper_model
     wav_path = os.path.join(WORK_DIR, "audio", stem + ".wav")
     _extract_audio(vid_path, wav_path)
 
@@ -456,7 +458,7 @@ for i, vid_path in enumerate(videos, 1):
     fused, stats = fuse_segments(ocr_segs, whisper_segs)
     fused, rstats = rescan_misses(vid_path, fused)
     if rstats["rescanned"]:
-        print(f"[whisper] {i}/{len(videos)} {stem}: re-scan {rstats['rescanned']} "
+        print(f"[whisper] {tag}{stem}: re-scan {rstats['rescanned']} "
               f"segmen Whisper-only, pulih {rstats['recovered']}, "
               f"tetap hilang {rstats['still_missing']}", flush=True)
     # Fusi bisa menimbulkan overlap (timing OCR digeser ke timing kata
@@ -466,7 +468,7 @@ for i, vid_path in enumerate(videos, 1):
     # lagi sebelum menulis SRT ID, jadi ini bukan satu-satunya pengaman.
     if "normalize_segments" in globals():
         fused, _nstats = normalize_segments(fused)
-        print(f"[whisper] {i}/{len(videos)} {stem}: normalisasi "
+        print(f"[whisper] {tag}{stem}: normalisasi "
               f"dipotong={_nstats['trimmed']} dibuang={_nstats['dropped']} "
               f"dibungkus={_nstats['wrapped']} dipecah={_nstats['split']}", flush=True)
     else:
@@ -477,7 +479,7 @@ for i, vid_path in enumerate(videos, 1):
                 fused[_i]["end"] = round(float(fused[_i + 1]["start"]) - 0.04, 3)
                 _trimmed += 1
         if _trimmed:
-            print(f"[whisper] {i}/{len(videos)} {stem}: potong overlap sederhana {_trimmed}",
+            print(f"[whisper] {tag}{stem}: potong overlap sederhana {_trimmed}",
                   flush=True)
     payload["segments"] = fused
     payload["whisper_applied"] = True
@@ -486,8 +488,18 @@ for i, vid_path in enumerate(videos, 1):
     write_json_atomic(whisper_json, {"episode": stem, "model": WHISPER_MODEL,
                                      "segments": whisper_segs})
     write_srt(fused, os.path.join(PER_EP_DIR, f"{stem}_zh.srt"), "text_zh")
-    print(f"[whisper] {i}/{len(videos)} {stem}: timing diperbaiki {stats['timing_fixed']}, "
+    print(f"[whisper] {tag}{stem}: timing diperbaiki {stats['timing_fixed']}, "
           f"whisper-only {stats['whisper_only']}, konflik {stats['conflict']}, "
           f"ocr-only {stats['ocr_only']}", flush=True)
+    return True
+
+
+exts = (".mp4", ".mkv", ".webm", ".mov", ".avi")
+videos = sorted([p for p in glob.glob(os.path.join(EPISODES_DIR, "*")) if p.lower().endswith(exts)],
+                key=natural_key)[:MAX_EPISODES]
+print(f"[whisper] {len(videos)} episode (maks {MAX_EPISODES}) | model {WHISPER_MODEL}", flush=True)
+
+for i, vid_path in enumerate(videos, 1):
+    whisper_episode(vid_path, i, len(videos))
 
 print("[whisper] selesai", flush=True)

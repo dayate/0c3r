@@ -2,7 +2,7 @@
 
 ## Status dan batas desain
 
-Dokumen ini menerapkan keputusan MVP terbaru: Notebook Colab, Colab T4 sebagai runner GPU default, source `zh`, target `id`, SRT + hardsub, translate CipRouter (`step-3.7-flash` → `auto`). **Hardsub/OCR + Whisper timing masuk MVP; softsub dan Whisper-only ditunda.**
+Dokumen ini menerapkan keputusan MVP terbaru: Notebook Colab, Colab T4 sebagai runner GPU default, source `zh`, target `id`, SRT + hardsub, translate rantai free-first (llama → Gemini → step-3.7-flash). **Hardsub/OCR + Whisper timing masuk MVP; softsub dan Whisper-only ditunda.**
 
 Logika produk tinggal di paket Python `suba/`; notebook (jika disediakan) hanya menjadi antarmuka opsional, bukan tempat implementasi pipeline. Colab T4 adalah target yang diminta, tetapi ketersediaan GPU bergantung pada akun dan kapasitas Colab. Tidak ada asumsi bahwa T4 selalu dialokasikan.
 
@@ -64,7 +64,7 @@ Ambang confidence, overlap, dan similarity adalah parameter yang perlu dituning 
 
 1. Susun segmen berurutan ke kelompok kontekstual (awal 10–20 segmen, diputus dengan batas adegan/ukuran request).
 2. Kirim ke LLM utama dengan instruksi target Indonesia, konteks dan glossary; validasi jumlah/ID keluaran agar timing tidak bergeser.
-3. Jika provider gagal, ulangi lewat model fallback (`step-3.7-flash` → `auto`) lalu per baris; baris yang tetap gagal masuk daftar review, bukan diterjemahkan dengan provider lain. Laporkan provider yang menghasilkan teks. Jangan menelan error atau membocorkan secret.
+3. Jika provider gagal, ulangi lewat provider berikut (llama → Gemini 3.5 → 3.1 → latest → step); baris yang tetap gagal masuk daftar review, bukan diterjemahkan dengan provider lain. Laporkan provider yang menghasilkan teks. Jangan menelan error atau membocorkan secret.
 4. Render SRT UTF-8 dengan nomor urut, timestamp valid/monoton, tanpa overlap yang tidak disengaja. SRT adalah satu-satunya format MVP.
 
 ## 7. Job dan ketahanan

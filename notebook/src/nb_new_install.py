@@ -15,7 +15,12 @@
 #   paket 1.32.0 terpasang tapi CUDA EP tidak terdaftar (tes manual
 #   Taufik di T4). Pasang ulang paksa di akhir memastikan file GPU
 #   yang menang; assert di bawah gagal cepat kalau masih CPU.
-!pip install -q rapidocr nvidia-cudnn-cu13 faster-whisper ipywidgets matplotlib nvidia-cublas-cu12
+# - gradio==6.32.0: GUI cell 10 (bukan ipywidgets lagi — cell Tuning
+#   dihapus 2026-11-29). Dipasang di baris pertama supaya
+#   onnxruntime-gpu tetap TERAKHIR (lihat di bawah); Gradio sendiri
+#   tidak depend on onnxruntime (dicek di VM: ORT tetap 1.32.0 CPU
+#   setelah install gradio).
+!pip install -q rapidocr nvidia-cudnn-cu13 faster-whisper gradio==6.32.0 matplotlib nvidia-cublas-cu12
 !pip install -q --force-reinstall --no-deps "onnxruntime-gpu>=1.27"
 import onnxruntime as _ort
 assert "CUDAExecutionProvider" in _ort.get_available_providers(), \

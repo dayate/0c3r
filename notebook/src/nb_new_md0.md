@@ -1,11 +1,12 @@
 # Suba Hardsub Mandarin -> Indonesia (Colab GPU)
 
-Versi notebook dari pipeline lokal (`local_pipeline.py`). Pipeline dipisah tiga tahap
-yang bisa dijalankan ulang sendiri-sendiri:
+Versi notebook dari pipeline lokal (`local_pipeline.py`). Pipeline dipisah
+beberapa tahap yang bisa dijalankan ulang sendiri-sendiri:
 
-1. **OCR** — RapidOCR (gratis) sampling `FPS=1` di ROI subtitle, checkpoint per chunk.
-2. **Whisper (cell terpisah)** — faster-whisper large-v3-turbo, bahasa Mandarin dikunci, merapikan timing OCR dari ±1 detik ke ~0,1–0,2 detik dan mengisi baris yang kelewat OCR.
-3. **Translate** — CipRouter API: step-3.7-flash dulu, gagal → auto, gagal → daftar review. Cache per baris, jadi baris yang sudah diterjemah tidak diulang. **Tidak ada baris Mandarin yang dibiarkan di SRT Indonesia.**
+1. **Extract + OCR** — episode di-copy ke disk lokal lalu frame diekstrak;
+   RapidOCR (gratis) sampling `FPS=0.5` di ROI subtitle, checkpoint per chunk.
+2. **Whisper (cell terpisah)** — faster-whisper small (beam 1), bahasa Mandarin dikunci, merapikan timing OCR dari ±1 detik ke ~0,1–0,2 detik dan mengisi baris yang kelewat OCR.
+3. **Translate** — rantai free-first: llama dulu, gagal → Gemini (3.5 → 3.1 → latest), gagal → step, gagal → daftar review. Cache per baris, jadi baris yang sudah diterjemah tidak diulang. **Tidak ada baris Mandarin yang dibiarkan di SRT Indonesia.**
 4. **Blur + Burn** — band blur dihitung dari bbox teks, lalu blur + subtitle ID dibakar dalam satu pass ffmpeg.
 
 Catatan blur (default `BLUR_MODE="none"` / V0 sejak 2026-11-28):

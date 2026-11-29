@@ -13,6 +13,10 @@ PROFILES = {}  # __PROFILES_JSON__
 # ================= EDIT BAGIAN INI (default profil colab) =================
 EPISODES_DIR = "/content/drive/MyDrive/duanju/episodes"
 BASE_OUT_DIR = "/content/drive/MyDrive/duanju/suba_hardsub"
+# Scratch di disk lokal (BUKAN Drive): salinan episode + frame hasil
+# extract. Drive yang di-mount (FUSE) lambat untuk baca/tulis sekuensial
+# (extract ep 1: 35,1 dtk dari Drive vs 0,8 dtk dari disk lokal).
+LOCAL_DIR = "/content/suba_local"
 MAX_EPISODES = 200
 
 # --- Parameter OCR ---
@@ -61,7 +65,10 @@ RESCAN_MIN_DUR = 0.2    # segmen Whisper-only lebih pendek dari ini tidak di-res
 # yang bertabrakan dengan sub ID diterima sebagai trade-off.
 BLUR_MODE = "none"
 ALWAYS_BLUR = True      # True: band selalu blur (OCR miss tidak bikin Mandarin bocor)
-OUTPUT_720P = True      # output 720p (sisi panjang 1280), keputusan 2026-11-28
+OUTPUT_720P = False     # output ukuran asli (1080p), keputusan 2026-11-29:
+                        # Colab HEVC CQ 28, lokal H.264 CRF 26; 720p lama
+                        # (sisi panjang 1280) sudah digantikan output native
+CRF = 26                # fallback libx264 (Colab tanpa NVENC); dari profiles.yaml
 BLUR_RADIUS = 20        # 12 terlalu lemah: glyph putih di latar gelap masih
                         # kelihatan sebagai bercak; 20 + power 3 menghilangkannya
 BLUR_TIME_PAD = 0.4     # dynamic: jendela blur diperlebar ±0.4 detik supaya
@@ -71,15 +78,26 @@ BLUR_PAD_Y = 0.012
 PROGRESS_PCT = 10       # print progress ffmpeg tiap N persen
 FONT_NAME = "Noto Sans"
 
-# --- Parameter Translate (CipRouter, keputusan 2026-11-28: D1-D4) ---
-# Rantai: step-3.7-flash -> auto -> daftar review. Google DIHAPUS (D1:
-# 0/41 dan 0/44 di Colab) dan NLLB DIHAPUS total (D3). Key dari Colab
-# Secrets TIPROUTER_API_KEY — tidak pernah ditulis di notebook.
+# --- Parameter Translate (rantai free-first, verdict 2026-11-29) ---
+# Rantai: llama-3.3-70b (Cloudflare, gratis) -> Gemini 3.5-flash-lite ->
+# 3.1-flash-lite -> flash-lite-latest (Google, gratis) -> step-3.7-flash
+# (CipRouter, berbayar) -> daftar review. Satu request per episode, cap
+# 300 baris per request (teruji 300/300 di ketiga model; episode lebih
+# panjang dipotong per 300, tiap chunk lewat rantai yang sama). Retry
+# sekali setelah 8 dtk (503/500/timeout); 429 = provider down untuk sisa
+# sesi. Key dari Colab Secrets — tidak pernah ditulis di notebook:
+# CF_API_TOKEN (Cloudflare), GEMINI_API_KEY (Google), TIPROUTER_API_KEY
+# (CipRouter, sudah ada). Taufik yang menambahkan key yang belum ada.
+CF_API_URL = "https://api.cloudflare.com/client/v4/accounts/3f99d4c18e8d1ac8cee12b43dadec7f3/ai/v1/chat/completions"
+LLAMA_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+LLAMA_MAX_TOKENS = 4096
+GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-flash-lite-latest"]
 CIPROUTER_URL = "https://api.ciprouter.com/v1/chat/completions"
-CIPROUTER_MODEL_PRIMARY = "step-3.7-flash"
-CIPROUTER_MODEL_FALLBACK = "auto"
-CIPROUTER_BATCH = 8
-CIPROUTER_TIMEOUT = 120
+STEP_MODEL = "step-3.7-flash"
+TRANSLATE_CHUNK = 300    # baris per request (satu request per episode kalau <= 300)
+TRANSLATE_TIMEOUT = 120  # detik per request
+TRANSLATE_RETRY_DELAY = 8  # detik sebelum retry sekali (503/500/timeout)
 # Nama/istilah yang diganti di teks ZH SEBELUM dikirim ke translator
 # (bukan ke teks ZH yang disimpan): model sering salah menerjemah nama
 # orang dan 闺蜜 — kasus nyata 瘟疫 diterjemah jadi "Wabah".
@@ -91,35 +109,64 @@ TIPROUTER_API_KEY = ""   # <-- tempel di sini kalau tidak pakai Colab secret
 # ===================================================
 
 # --- Terapkan profil (menimpa nilai default di atas) ---
-_p = PROFILES.get(PROFILE, {}) if isinstance(PROFILES, dict) else {}
-if _p:
-    EPISODES_DIR = _p.get("episodes_dir", EPISODES_DIR)
-    BASE_OUT_DIR = _p.get("base_out_dir", BASE_OUT_DIR)
-    FPS = float(_p.get("fps", FPS))
-    OCR_ENGINE = _p.get("ocr_engine", OCR_ENGINE)
-    ROI = tuple(_p.get("roi", ROI))
-    MIN_CONF = float(_p.get("min_conf", MIN_CONF))
-    UPSCALE = int(_p.get("upscale", UPSCALE))
-    MAX_WIDTH = int(_p.get("max_width", MAX_WIDTH))
-    BATCH_SIZE = int(_p.get("batch_size", BATCH_SIZE))
-    MIN_DUR = float(_p.get("min_dur", MIN_DUR))
-    WHISPER_MODEL = _p.get("whisper_model", WHISPER_MODEL)
-    WHISPER_BEAM = int(_p.get("whisper_beam", WHISPER_BEAM))
-    BLUR_MODE = _p.get("blur_mode", BLUR_MODE)
-    BLUR_RADIUS = int(_p.get("blur_radius", BLUR_RADIUS))
-    BLUR_TIME_PAD = float(_p.get("blur_time_pad", BLUR_TIME_PAD))
-    ALWAYS_BLUR = bool(_p.get("always_blur", ALWAYS_BLUR))
-    print("Profil:", PROFILE, "|", _p.get("note", ""))
+# Fungsi supaya cell GUI Gradio bisa ganti profil dari dropdown tanpa
+# jalankan ulang cell config: set semua setting + hitung ulang dir +
+# muat ulang cache dari dir baru. Ganti profil = fingerprint berubah =
+# cache/checkpoint lama tidak dipakai.
+def apply_notebook_profile(name):
+    global PROFILE, EPISODES_DIR, BASE_OUT_DIR, LOCAL_DIR, FPS, OCR_ENGINE, ROI, \
+        MIN_CONF, UPSCALE, MAX_WIDTH, BATCH_SIZE, MIN_DUR, WHISPER_MODEL, WHISPER_BEAM, \
+        BLUR_MODE, BLUR_RADIUS, BLUR_TIME_PAD, ALWAYS_BLUR, CRF, PER_EP_DIR, \
+        HARDSUB_EP_DIR, MERGED_DIR, WORK_DIR, CACHE_PATH, CACHE_PROV_PATH, _cache, _cache_prov
+    PROFILE = name
+    _p = PROFILES.get(PROFILE, {}) if isinstance(PROFILES, dict) else {}
+    if _p:
+        EPISODES_DIR = _p.get("episodes_dir", EPISODES_DIR)
+        BASE_OUT_DIR = _p.get("base_out_dir", BASE_OUT_DIR)
+        LOCAL_DIR = _p.get("local_dir", LOCAL_DIR)
+        FPS = float(_p.get("fps", FPS))
+        OCR_ENGINE = _p.get("ocr_engine", OCR_ENGINE)
+        ROI = tuple(_p.get("roi", ROI))
+        MIN_CONF = float(_p.get("min_conf", MIN_CONF))
+        UPSCALE = int(_p.get("upscale", UPSCALE))
+        MAX_WIDTH = int(_p.get("max_width", MAX_WIDTH))
+        BATCH_SIZE = int(_p.get("batch_size", BATCH_SIZE))
+        MIN_DUR = float(_p.get("min_dur", MIN_DUR))
+        WHISPER_MODEL = _p.get("whisper_model", WHISPER_MODEL)
+        WHISPER_BEAM = int(_p.get("whisper_beam", WHISPER_BEAM))
+        BLUR_MODE = _p.get("blur_mode", BLUR_MODE)
+        BLUR_RADIUS = int(_p.get("blur_radius", BLUR_RADIUS))
+        BLUR_TIME_PAD = float(_p.get("blur_time_pad", BLUR_TIME_PAD))
+        ALWAYS_BLUR = bool(_p.get("always_blur", ALWAYS_BLUR))
+        CRF = int(_p.get("crf", CRF))
+        print("Profil:", PROFILE, "|", _p.get("note", ""))
+    PER_EP_DIR = os.path.join(BASE_OUT_DIR, "per_episode")
+    HARDSUB_EP_DIR = os.path.join(BASE_OUT_DIR, "episodes_hardsub_id")
+    MERGED_DIR = os.path.join(BASE_OUT_DIR, "merged")
+    WORK_DIR = os.path.join(BASE_OUT_DIR, "work")
+    CACHE_PATH = os.path.join(WORK_DIR, "translate_cache.json")
+    CACHE_PROV_PATH = os.path.join(WORK_DIR, "translate_cache_prov.json")
+    for d in (PER_EP_DIR, HARDSUB_EP_DIR, MERGED_DIR, WORK_DIR):
+        os.makedirs(d, exist_ok=True)
+    _cache = {}
+    if os.path.exists(CACHE_PATH):
+        try:
+            with open(CACHE_PATH, encoding="utf-8") as f:
+                _cache = json.load(f)
+        except Exception:
+            _cache = {}
+    # Provider per baris cache: "llama" / "gemini-*" / "step" / "passthrough" /
+    # tidak ada (= cache lama, provider tidak tercatat).
+    _cache_prov = {}
+    if os.path.exists(CACHE_PROV_PATH):
+        try:
+            with open(CACHE_PROV_PATH, encoding="utf-8") as f:
+                _cache_prov = json.load(f)
+        except Exception:
+            _cache_prov = {}
 
-PER_EP_DIR = os.path.join(BASE_OUT_DIR, "per_episode")
-HARDSUB_EP_DIR = os.path.join(BASE_OUT_DIR, "episodes_hardsub_id")
-MERGED_DIR = os.path.join(BASE_OUT_DIR, "merged")
-WORK_DIR = os.path.join(BASE_OUT_DIR, "work")
-CACHE_PATH = os.path.join(WORK_DIR, "translate_cache.json")
-CACHE_PROV_PATH = os.path.join(WORK_DIR, "translate_cache_prov.json")
 
-for d in (PER_EP_DIR, HARDSUB_EP_DIR, MERGED_DIR, WORK_DIR):
-    os.makedirs(d, exist_ok=True)
+apply_notebook_profile(PROFILE)
 
 
 # ---- API key: Colab Secret > env > cell konfigurasi ----
@@ -136,23 +183,7 @@ def _get_secret(name, fallback=""):
 
 TIPROUTER_API_KEY = _get_secret("TIPROUTER_API_KEY", TIPROUTER_API_KEY)
 
-_cache = {}
-if os.path.exists(CACHE_PATH):
-    try:
-        with open(CACHE_PATH, encoding="utf-8") as f:
-            _cache = json.load(f)
-    except Exception:
-        _cache = {}
-
-# Provider per baris cache: "step" / "auto" / "passthrough" /
-# tidak ada (= cache lama, provider tidak tercatat).
-_cache_prov = {}
-if os.path.exists(CACHE_PROV_PATH):
-    try:
-        with open(CACHE_PROV_PATH, encoding="utf-8") as f:
-            _cache_prov = json.load(f)
-    except Exception:
-        _cache_prov = {}
+# _cache / _cache_prov dimuat di apply_notebook_profile() di atas.
 
 
 def save_cache():

@@ -36,7 +36,7 @@ defaults:
   blur_radius: 20
   blur_time_pad: 0.4
   always_blur: true
-  crf: 23                 # 23 = kualitas lama; 26 = ~28% lebih kecil (diukur lokal)
+  crf: 26                 # 26 = ~28% lebih kecil dari 23 (diukur lokal); 23 = kualitas lama
 
 profiles:
   colab:
@@ -47,6 +47,8 @@ profiles:
     ocr_engine: rapidocr3-gpu
     episodes_dir: /content/drive/MyDrive/duanju/episodes
     base_out_dir: /content/drive/MyDrive/duanju/suba_hardsub
+    # Scratch di disk lokal (BUKAN Drive): salinan episode + frame extract.
+    local_dir: /content/suba_local
     # 0,5 fps + Whisper small sejak 2026-11-28 (tes ep 1: hemat ~60+15 dtk,
     # cek baris hilang vs run 1,0 fps).
     fps: 0.5
@@ -62,6 +64,8 @@ profiles:
     ocr_engine: rapidocr3-gpu
     episodes_dir: /kaggle/input/duanju-episodes
     base_out_dir: /kaggle/working/suba_hardsub
+    # Scratch di disk lokal (/kaggle/input juga mount): salinan episode + frame.
+    local_dir: /kaggle/working/suba_local
     # 0,5 fps + Whisper small sejak 2026-11-28 (sama seperti colab).
     fps: 0.5
     roi: [0.05, 0.55, 0.95, 0.93]

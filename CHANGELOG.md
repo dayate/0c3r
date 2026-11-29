@@ -4,6 +4,49 @@ Semua perubahan penting proyek ini, terbaru dulu. Tanggal WIB.
 
 ## 2026-11-29
 
+- **Verdict 5 paket (disetujui Taufik 08:52 WIB, dieksekusi + dites + push
+  hari yang sama)**:
+  1. **Rantai translate free-first** (notebook + lokal, paritas penuh):
+     llama-3.3-70b (Cloudflare, gratis) → gemini-3.5-flash-lite →
+     gemini-3.1-flash-lite → gemini-flash-lite-latest (Google, gratis) →
+     step-3.7-flash (CipRouter, berbayar) → daftar review. Satu request per
+     episode, cap 300 baris (teruji 300/300 di ketiga model); retry sekali
+     setelah 8 dtk (503/500/timeout); 429 = provider down sisa sesi;
+     NAME_OVERRIDES sebelum translate (juga memperbaiki bug lokal "Plague");
+     mapping posisional + validasi jumlah; max_tokens llama 4096. Key dari
+     Colab Secrets / env: CF_API_TOKEN, GEMINI_API_KEY, TIPROUTER_API_KEY.
+     `CIPROUTER_BATCH=8` / `auto` dihapus dari rantai.
+  2. **Render 1080p**: `OUTPUT_720P` False (notebook + lokal); NVENC
+     h264 → HEVC CQ 28; crf default 23 → 26 (`profiles.yaml`); CRF notebook
+     kini ikut `profiles.yaml`.
+  3. **Copy episode ke /content**: cell Extract baru — episode di-copy ke
+     disk lokal dulu (Drive FUSE lambat: 35,1 dtk vs 0,8 dtk), frame PNG
+     per chunk + manifest resume; cell OCR tinggal baca frame.
+  4. **Sederhanakan notebook**: cell 3c Tuning OCR (ipywidgets) dihapus
+     (`nb_new_tune.py` + entrinya di build script); urutan dirapikan
+     (mount → install → config → validator → extract → OCR → Whisper →
+     translate → render → merge SRT → merge video); fungsi per-episode
+     (`extract_episode`/`ocr_episode`/`whisper_episode`/`translate_episode`/
+     `render_episode`) + `apply_notebook_profile()` untuk ganti profil dari
+     GUI. Notebook: Colab 27 cell, Kaggle 26 cell.
+  5. **GUI Gradio**: cell 10 notebook (`nb_new_gradio.py`) + `gradio_app.py`
+     standalone PC lokal; panggil fungsi inti yang sudah ada (bukan
+     pipeline kedua); `share=False`; job panjang di thread background +
+     queue + progress per tahap; profil + blur bisa dipilih; tanpa pilihan
+     translate; preview + unduh SRT ID dan MP4 hardsub. `gradio==6.32.0`
+     di install cell (ganti `ipywidgets`). Smoke test VM: `gradio_app.py`
+     launch, GET / 200, API merespons; cell notebook membentuk `gr.Blocks`
+     tanpa launch. **Belum dites di Colab Python 3.13 + T4.**
+  - Tes: `tests/test_notebook_cells.py` (BLUR_MODE pc `static` → `none`,
+    tes extract/chain/chunk-300/429/retry/U+202F/Gradio baru) dan
+    `tests/test_render.py` (rantai baru, OUTPUT_720P default, HEVC)
+    **lolos semua**.
+  - Catatan: snapshot push tidak bisa menghapus file — `nb_new_tune.py`
+    masih ada di GitHub dan harus dihapus manual (web UI / push dari PC).
+    Entri cache basi `"瘟疫": "Plague"` di PC Taufik
+    (`work/cache/translate_cache.json`) harus dihapus manual. Render ulang
+    tidak terjadi kalau hardsub sudah ada (hapus MP4 lama dulu untuk
+    render ulang dengan blur baru).
 - **Translate lokal disamakan dengan Colab (CipRouter-only)**: jalur gratis
   DeepL → Google → MyMemory dan LLM lama dihapus dari `local_pipeline.py`.
   Sekarang `ciprouter_translate` → `step-3.7-flash` (batch 8) → `auto`

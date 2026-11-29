@@ -4,6 +4,8 @@ import json, os, subprocess, sys, tempfile
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import local_pipeline as lp
 _real_llm_translate = lp.ciprouter_translate  # simpan sebelum tes-tes di bawah men-stub-nya
+_real_llama_translate = lp.llama_translate
+_real_gemini_translate = lp.gemini_translate
 
 lp.setup_logging()
 td = tempfile.mkdtemp()
@@ -43,40 +45,65 @@ lp._cache.clear()
 lp._cache_prov.clear()
 calls = []
 
-def fake_step(lines, model):
-    calls.append((list(lines), model))
+def fake_llama(lines):
+    calls.append(list(lines))
     return [{"你好": "Halo", "再见": "Sampai jumpa"}.get(t, "Terjemahan") for t in lines]
 
-lp.ciprouter_translate = fake_step
+lp.llama_translate = fake_llama
 segs2 = [{"text_zh": "你好"}, {"text_zh": "再见"}, {"text_zh": "你好"}]
 segs2, failed2 = lp.translate_segments(segs2)
 assert failed2 == [], failed2
-assert calls == [(["你好", "再见"], lp.CIPROUTER_MODEL_PRIMARY)], calls
+assert calls == [["你好", "再见"]], calls
 assert segs2[0]["text_id"] == "Halo" and segs2[2]["text_id"] == "Halo"
-assert lp._cache_prov.get("你好") == "step", lp._cache_prov
+assert lp._cache_prov.get("你好") == "llama", lp._cache_prov
 print("TRANSLATE OK")
 
-# --- translate: step gagal -> auto batch ambil alih ---
+# --- translate: llama gagal -> Gemini 3.5-flash-lite ambil alih ---
 lp._cache.clear()
 lp._cache_prov.clear()
 calls2 = []
 
-def fake_fallback(lines, model):
-    calls2.append(model)
-    return ["Tes" for _ in lines] if model == lp.CIPROUTER_MODEL_FALLBACK else None
+def fake_llama_none(lines):
+    calls2.append("llama")
+    return None
 
-lp.ciprouter_translate = fake_fallback
+def fake_gemini(lines, model):
+    calls2.append(model)
+    return ["Tes" for _ in lines] if model == "gemini-3.5-flash-lite" else None
+
+lp.llama_translate = fake_llama_none
+lp.gemini_translate = fake_gemini
 segs3 = [{"text_zh": "测试"}]
 segs3, failed3 = lp.translate_segments(segs3)
 assert failed3 == [], failed3
 assert segs3[0]["text_id"] == "Tes", segs3
-assert calls2 == [lp.CIPROUTER_MODEL_PRIMARY, lp.CIPROUTER_MODEL_FALLBACK], calls2
-assert lp._cache_prov.get("测试") == "auto", lp._cache_prov
+assert calls2 == ["llama", "gemini-3.5-flash-lite"], calls2
+assert lp._cache_prov.get("测试") == "gemini-3.5-flash-lite", lp._cache_prov
 print("TRANSLATE FALLBACK OK")
+
+# --- translate: llama + Gemini gagal semua -> step (berbayar) ---
+lp._cache.clear()
+lp._cache_prov.clear()
+calls_s = []
+lp.llama_translate = lambda lines: None
+lp.gemini_translate = lambda lines, model: (calls_s.append(model), None)[1]
+def fake_step_last(lines, model):
+    calls_s.append("step")
+    return ["Tes" for _ in lines]
+lp.ciprouter_translate = fake_step_last
+segs_s = [{"text_zh": "测试"}]
+segs_s, failed_s = lp.translate_segments(segs_s)
+assert failed_s == [], failed_s
+assert segs_s[0]["text_id"] == "Tes", segs_s
+assert calls_s == list(lp.GEMINI_MODELS) + ["step"], calls_s
+assert lp._cache_prov.get("测试") == "step", lp._cache_prov
+print("TRANSLATE STEP LAST OK")
 
 # --- translate: gagal di semua rung -> masuk daftar gagal, text_id kosong ---
 lp._cache.clear()
 lp._cache_prov.clear()
+lp.llama_translate = lambda lines: None
+lp.gemini_translate = lambda lines, model: None
 lp.ciprouter_translate = lambda lines, model: None
 segs4 = [{"text_zh": "你好"}]
 segs4, failed4 = lp.translate_segments(segs4)
@@ -90,17 +117,29 @@ lp._cache.clear()
 lp._cache_prov.clear()
 calls_p = []
 
-def _step_rec(lines, model):
-    calls_p.append(list(lines))
+def _llama_rec(lines):
+    calls_p.append(("llama", list(lines)))
     return None
 
+def _gemini_rec(lines, model):
+    calls_p.append((model, list(lines)))
+    return None
+
+def _step_rec(lines, model):
+    calls_p.append(("step", list(lines)))
+    return None
+
+lp.llama_translate = _llama_rec
+lp.gemini_translate = _gemini_rec
 lp.ciprouter_translate = _step_rec
 segs_p = [{"text_zh": "ALSURR 120."}, {"text_zh": "你好"}]
 segs_p, failed_p = lp.translate_segments(segs_p)
 assert len(failed_p) == 1 and failed_p[0]["text_zh"] == "你好", failed_p
 assert segs_p[0]["text_id"] == "ALSURR 120.", segs_p
 assert lp._cache_prov.get("ALSURR 120.") == "passthrough"
-assert calls_p and calls_p[0] == ["你好"], calls_p
+assert calls_p == [("llama", ["你好"]), ("gemini-3.5-flash-lite", ["你好"]),
+                   ("gemini-3.1-flash-lite", ["你好"]), ("gemini-flash-lite-latest", ["你好"]),
+                   ("step", ["你好"])], calls_p
 print("TRANSLATE PASSTHROUGH OK")
 
 # --- validator SRT ---
@@ -193,15 +232,18 @@ _ass_mv = open(os.path.join(lp.WORK_DIR, "out_mv.ass"), encoding="utf-8").read()
 assert ",30,30,21,1" in _ass_mv, _ass_mv
 print("SUB MARGIN NONE OK")
 
-# --- output 720p (2026-11-28): video 1920x1080 -> 1280x720 ---
+# --- output 720p (2026-11-28): flag eksplisit True; default baru False = ukuran asli ---
 big = os.path.join(td, "big.mp4")
 subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=1920x1080:rate=24",
                 "-t", "2", "-c:v", "libx264", "-pix_fmt", "yuv420p", big], check=True)
+assert lp.OUTPUT_720P is False, lp.OUTPUT_720P  # default baru (2026-11-29)
+assert lp.output_size(1920, 1080) is None
+assert lp.output_size(1080, 1920) is None
+lp.OUTPUT_720P = True
 assert lp.output_size(1920, 1080) == (1280, 720), lp.output_size(1920, 1080)
 assert lp.output_size(1080, 1920) == (720, 1280), lp.output_size(1080, 1920)
 assert lp.output_size(640, 360) is None
 out_big = os.path.join(td, "out_big.mp4")
-lp.OUTPUT_720P = True
 enc_b, t_b = lp.render_hardsub(big, "", out_big, segs, 1920, 1080)
 assert lp.probe(out_big)[1:] == (1280, 720), lp.probe(out_big)
 lp.OUTPUT_720P = False
@@ -218,6 +260,7 @@ print("OUTPUT 720P OK", enc_b, round(t_b, 2), "s", os.path.getsize(out_big), "by
 # --- NVENC preset p5 (2026-11-28), bukan p6 ---
 _lp_src = open(lp.__file__, encoding="utf-8").read()
 assert '"-preset", "p5"' in _lp_src and '"p6"' not in _lp_src, "preset NVENC harus p5"
+assert '"hevc_nvenc", "-preset", "p5", "-cq", "28"' in _lp_src, "NVENC harus HEVC CQ 28"
 print("NVENC PRESET OK")
 
 # --- translate: override nama diterapkan sebelum request LLM ---
@@ -236,7 +279,7 @@ _rk2 = os.environ.get("TIPROUTER_API_KEY")
 os.environ["TIPROUTER_API_KEY"] = "test-key"
 try:
     _urlreq2.urlopen = _fake_urlopen2
-    _out2 = _real_llm_translate(["韩沐宸你好"], lp.CIPROUTER_MODEL_PRIMARY)
+    _out2 = _real_llm_translate(["韩沐宸你好"], lp.STEP_MODEL)
 finally:
     _urlreq2.urlopen = _real2
     if _rk2 is None:
@@ -247,7 +290,7 @@ assert _out2 == ["Halo Han Muchen"], _out2
 assert "Han Muchen" in _seen2["data"] and "韩沐宸" not in _seen2["data"], _seen2["data"]
 # payload = sama dengan Colab: model per panggilan, temperature 0, daftar bernomor
 _seen_payload = json.loads(_seen2["data"])
-assert _seen_payload["model"] == lp.CIPROUTER_MODEL_PRIMARY, _seen_payload
+assert _seen_payload["model"] == lp.STEP_MODEL, _seen_payload
 assert _seen_payload["temperature"] == 0, _seen_payload
 assert _seen_payload["messages"][0]["content"] == lp.CIPROUTER_SYSTEM, _seen_payload
 assert "1. 韩沐宸你好" not in _seen_payload["messages"][1]["content"], _seen_payload
@@ -256,9 +299,66 @@ assert lp.apply_name_overrides("温薏和闺蜜") == "Wen Yi和sahabat"
 assert lp.apply_name_overrides("瘟疫") == "Wen Yi"
 print("TRANSLATE NAME OVERRIDE OK")
 
+# --- translate: 429 -> provider down sisa sesi (circuit breaker) ---
+# Kembalikan provider asli (tes sebelumnya men-stub semuanya).
+lp.llama_translate, lp.gemini_translate, lp.ciprouter_translate = (
+    _real_llama_translate, _real_gemini_translate, _real_llm_translate)
+import urllib.error as _urlerr_lp
+_calls429 = {"n": 0}
+def _fake_urlopen429(req, timeout=None):
+    _calls429["n"] += 1
+    raise _urlerr_lp.HTTPError(req.full_url, 429, "Too Many Requests", {}, None)
+_rk_cf = os.environ.get("CF_API_TOKEN")
+os.environ["CF_API_TOKEN"] = "test-cf-key"
+try:
+    _urlreq2.urlopen = _fake_urlopen429
+    assert lp.llama_translate(["你好"]) is None
+    assert lp.llama_translate(["你好"]) is None
+finally:
+    _urlreq2.urlopen = _real2
+    if _rk_cf is None:
+        del os.environ["CF_API_TOKEN"]
+    else:
+        os.environ["CF_API_TOKEN"] = _rk_cf
+    lp._DOWN_PROVIDERS.clear()
+assert _calls429["n"] == 1, _calls429
+print("TRANSLATE 429 BREAKER OK")
+
+# --- translate: 503 -> retry sekali -> berhasil (jeda diset 0 di tes) ---
+_calls503 = {"n": 0}
+def _fake_urlopen503(req, timeout=None):
+    _calls503["n"] += 1
+    if _calls503["n"] == 1:
+        raise _urlerr_lp.HTTPError(req.full_url, 503, "Service Unavailable", {}, None)
+    return _FakeResp2()
+_old_delay = lp.TRANSLATE_RETRY_DELAY
+lp.TRANSLATE_RETRY_DELAY = 0
+_rk_cf2 = os.environ.get("CF_API_TOKEN")
+os.environ["CF_API_TOKEN"] = "test-cf-key"
+try:
+    _urlreq2.urlopen = _fake_urlopen503
+    _out503 = lp.llama_translate(["你好"])
+finally:
+    _urlreq2.urlopen = _real2
+    lp.TRANSLATE_RETRY_DELAY = _old_delay
+    if _rk_cf2 is None:
+        del os.environ["CF_API_TOKEN"]
+    else:
+        os.environ["CF_API_TOKEN"] = _rk_cf2
+assert _out503 == ["Halo Han Muchen"], _out503
+assert _calls503["n"] == 2, _calls503
+print("TRANSLATE RETRY 503 OK")
+
+# --- translate: spasi aneh (U+202F) dinormalisasi ---
+assert lp._clean_id("Halo\u202fDunia") == "Halo Dunia"
+assert lp._clean_id("a\u00a0b") == "a b"
+print("TRANSLATE SPACE NORMALIZE OK")
+
 # --- translate: kutip dibersihkan ---
 lp._cache.clear()
 lp._cache_prov.clear()
+lp.llama_translate = lambda lines: None
+lp.gemini_translate = lambda lines, model: None
 lp.ciprouter_translate = lambda lines, model: ['"Sudah dipikirkan dengan baik"']
 segs5 = [{"text_zh": "我想好了"}]
 segs5, failed5 = lp.translate_segments(segs5)
@@ -414,3 +514,14 @@ if _ilu2.find_spec("yaml") is not None:
     print("LOCAL PROFILES OK")
 else:
     print("LOCAL PROFILES SKIP (pyyaml tidak terpasang)")
+
+# --- GUI Gradio lokal (2026-11-29): build_app() membentuk Blocks tanpa launch ---
+import importlib.util as _ilu3
+_spec = _ilu3.spec_from_file_location(
+    "gradio_app", os.path.join(os.path.dirname(lp.__file__), "gradio_app.py"))
+_gapp = _ilu3.module_from_spec(_spec)
+_spec.loader.exec_module(_gapp)
+_demo_lp = _gapp.build_app()
+assert type(_demo_lp).__name__ == "Blocks", type(_demo_lp)
+assert callable(_gapp._run_job) and callable(_gapp._start_run)
+print("GRADIO APP OK")

@@ -330,6 +330,8 @@ def write_ass(segs, path, vw, vh, font_size, margin_v):
 def output_size(vw, vh):
     """Ukuran output render: 720p (sisi panjang 1280, proporsional, genap)
     kalau OUTPUT_720P dan input lebih besar; kalau tidak, None (= ukuran input).
+    Default sekarang False (1080p native, keputusan 2026-11-29) — 720p
+    hanya kalau flag diset True secara eksplisit.
     Subtitle dibakar di resolusi input dulu, baru di-scale — proporsi teks tetap."""
     if not OUTPUT_720P:
         return None
@@ -400,8 +402,8 @@ def render_hardsub(vid_path, out_mp4, segs, vw, vh, mode=None):
 
     variants = []
     if use_nvenc:
-        variants.append(["-c:v", "h264_nvenc", "-preset", "p5", "-cq", "24"])
-    variants.append(["-c:v", "libx264", "-preset", "veryfast", "-crf", "23"])
+        variants.append(["-c:v", "hevc_nvenc", "-preset", "p5", "-cq", "28"])
+    variants.append(["-c:v", "libx264", "-preset", "veryfast", "-crf", str(CRF)])
 
     for enc in variants:
         full = cmd + enc + ["-movflags", "+faststart", out_mp4]
@@ -417,22 +419,20 @@ def render_hardsub(vid_path, out_mp4, segs, vw, vh, mode=None):
     raise RuntimeError("semua encoder gagal")
 
 
-exts = (".mp4", ".mkv", ".webm", ".mov", ".avi")
-videos = sorted([p for p in glob.glob(os.path.join(EPISODES_DIR, "*")) if p.lower().endswith(exts)],
-                key=natural_key)[:MAX_EPISODES]
-print(f"[render] {len(videos)} episode (maks {MAX_EPISODES})", flush=True)
-
-t_all = time.time()
-for i, vid_path in enumerate(videos, 1):
+def render_episode(vid_path, i=None, total=None):
+    """Render hardsub satu episode (dipakai cell ini + cell GUI Gradio).
+    Return (encoder, detik) kalau dirender, None kalau dilewati
+    (belum OCR / hardsub sudah ada)."""
     stem = os.path.splitext(os.path.basename(vid_path))[0]
     ep_json = os.path.join(PER_EP_DIR, f"{stem}_ocr.json")
     out_hard_mp4 = os.path.join(HARDSUB_EP_DIR, f"{stem}_id_hardsub.mp4")
+    tag = f"{i}/{total} " if i is not None else ""
     if not os.path.exists(ep_json):
-        print(f"[render] {i}/{len(videos)} {stem}: skip (belum OCR)", flush=True)
-        continue
+        print(f"[render] {tag}{stem}: skip (belum OCR)", flush=True)
+        return None
     if os.path.exists(out_hard_mp4):
-        print(f"[render] {i}/{len(videos)} {stem}: skip (hardsub ada)", flush=True)
-        continue
+        print(f"[render] {tag}{stem}: skip (hardsub ada)", flush=True)
+        return None
     with open(ep_json, encoding="utf-8") as f:
         payload = json.load(f)
     segs = payload.get("segments", [])
@@ -443,8 +443,19 @@ for i, vid_path in enumerate(videos, 1):
     segs, _nstats = normalize_segments(segs)
     assert_valid_segments(segs, where=f"render {stem}")
     dur, vw, vh = probe(vid_path)
-    print(f"[render] {i}/{len(videos)} {stem} | {dur:.1f}s {vw}x{vh} {len(segs)} segmen", flush=True)
+    print(f"[render] {tag}{stem} | {dur:.1f}s {vw}x{vh} {len(segs)} segmen", flush=True)
     enc, t_render = render_hardsub(vid_path, out_hard_mp4, segs, vw, vh)
-    print(f"[render] {i}/{len(videos)} {stem}: OK enc={enc} {t_render:.1f}s", flush=True)
+    print(f"[render] {tag}{stem}: OK enc={enc} {t_render:.1f}s", flush=True)
+    return enc, t_render
+
+
+exts = (".mp4", ".mkv", ".webm", ".mov", ".avi")
+videos = sorted([p for p in glob.glob(os.path.join(EPISODES_DIR, "*")) if p.lower().endswith(exts)],
+                key=natural_key)[:MAX_EPISODES]
+print(f"[render] {len(videos)} episode (maks {MAX_EPISODES})", flush=True)
+
+t_all = time.time()
+for i, vid_path in enumerate(videos, 1):
+    render_episode(vid_path, i, len(videos))
 
 print(f"[render] selesai dalam {(time.time() - t_all) / 60:.1f} menit", flush=True)

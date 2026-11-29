@@ -1,0 +1,143 @@
+"""Cell 4 — Extract (copy ke disk lokal + frame PNG).
+
+Tujuan: frame untuk OCR dibaca dari disk lokal, bukan dari mount
+Drive/Kaggle (FUSE). Episode dibaca dari Drive itu lambat (extract ep 1:
+35,1 dtk dari Drive vs 0,8 dtk dari disk lokal) — jadi episode di-copy
+dulu ke LOCAL_DIR, baru frame diekstrak dari salinan lokal. Frame ditulis
+ke LOCAL_DIR/frames (disk lokal, BUKAN WORK_DIR yang ada di Drive) supaya
+tulis frame juga cepat.
+
+Cell ini jalan sebelum cell OCR. Output per episode:
+- LOCAL_DIR/episodes/<nama>.mp4 — salinan episode (di-skip kalau sudah ada
+  dengan ukuran sama).
+- LOCAL_DIR/frames/<stem>/chunk_000000/f_000001.png ... — frame per chunk.
+- LOCAL_DIR/frames/<stem>/chunk_000000/manifest.json — resume: chunk yang
+  manifest-nya sudah ada (fps sama) dilewati saat re-run.
+Frame tetap di disk lokal setelah cell selesai (tidak dihapus) supaya cell
+OCR bisa diulang tanpa extract ulang.
+"""
+import glob, json, os, re, shutil, subprocess, time
+
+LOCAL_DIR = globals().get("LOCAL_DIR", "/content/suba_local")
+LOCAL_EPISODES_DIR = os.path.join(LOCAL_DIR, "episodes")
+LOCAL_FRAMES_DIR = os.path.join(LOCAL_DIR, "frames")
+
+
+def natural_key(path):
+    name = os.path.basename(path).lower()
+    return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", name)]
+
+
+def write_json_atomic(path, payload):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
+def probe(path):
+    r = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "stream=width,height:format=duration", "-of", "json", path],
+        capture_output=True, text=True)
+    try:
+        info = json.loads(r.stdout)
+        st = info.get("streams") or [{}]
+        return (float(info.get("format", {}).get("duration", 0.0)),
+                int(st[0].get("width", 0)), int(st[0].get("height", 0)))
+    except Exception:
+        return 0.0, 0, 0
+
+
+def frame_dir_for(stem, start):
+    """Dir frame satu chunk. Dipakai juga cell OCR."""
+    return os.path.join(LOCAL_FRAMES_DIR, stem, f"chunk_{int(start):06d}")
+
+
+def copy_episode_to_local(vid_path):
+    """Copy episode ke disk lokal (sekali; skip kalau sudah ada dengan
+    ukuran sama). Return path lokal."""
+    os.makedirs(LOCAL_EPISODES_DIR, exist_ok=True)
+    dst = os.path.join(LOCAL_EPISODES_DIR, os.path.basename(vid_path))
+    try:
+        if os.path.exists(dst) and os.path.getsize(dst) == os.path.getsize(vid_path):
+            return dst
+    except OSError:
+        pass
+    shutil.copyfile(vid_path, dst)
+    return dst
+
+
+def extract_chunk(local_vid, start, dur, frame_dir):
+    """Extract frame satu chunk (ffmpeg fps) + tulis manifest.
+    Return (jumlah_frame, detik)."""
+    os.makedirs(frame_dir, exist_ok=True)
+    t0 = time.time()
+    subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-ss", f"{start:.3f}", "-t", f"{dur:.3f}", "-i", local_vid,
+         "-vf", f"fps={FPS}", "-start_number", "0", os.path.join(frame_dir, "f_%06d.png")],
+        check=True, capture_output=True)
+    frames = sorted(glob.glob(os.path.join(frame_dir, "f_*.png")))
+    write_json_atomic(os.path.join(frame_dir, "manifest.json"),
+                      {"start": start, "dur": dur, "fps": FPS, "frames": len(frames)})
+    return len(frames), time.time() - t0
+
+
+def extract_frames(vid_path, dur):
+    """Copy episode ke disk lokal + extract frame per chunk.
+    Chunk yang manifest-nya sudah ada (fps sama) dilewati saat re-run.
+    Return (local_vid, totals)."""
+    local_vid = copy_episode_to_local(vid_path)
+    stem = os.path.splitext(os.path.basename(vid_path))[0]
+    totals = {"frames": 0, "extract": 0.0}
+    starts, s = [], 0.0
+    while s < max(dur, 0.1):
+        starts.append(s)
+        s += CHUNK_SECONDS
+    for start in starts:
+        cend = min(start + CHUNK_SECONDS, dur if dur > 0 else start + CHUNK_SECONDS)
+        fdir = frame_dir_for(stem, start)
+        manifest = os.path.join(fdir, "manifest.json")
+        data = None
+        if os.path.exists(manifest):
+            try:
+                with open(manifest, encoding="utf-8") as f:
+                    data = json.load(f)
+                if data.get("fps") != FPS:
+                    data = None
+            except Exception:
+                data = None
+        if data is not None:
+            print(f"  [extract] chunk {start:.0f} sudah ada, dilewati", flush=True)
+            totals["frames"] += int(data.get("frames") or 0)
+            continue
+        n, te = extract_chunk(local_vid, start, cend - start, fdir)
+        totals["frames"] += n
+        totals["extract"] += te
+        print(f"  [extract] chunk {start:.0f}-{cend:.0f}s frames={n} {te:.1f}s", flush=True)
+    return local_vid, totals
+
+
+def extract_episode(vid_path, i=None, total=None):
+    """Extract satu episode (dipakai cell ini + cell GUI Gradio).
+    Return (local_vid, dur, vw, vh)."""
+    stem = os.path.splitext(os.path.basename(vid_path))[0]
+    tag = f"{i}/{total} " if i is not None else ""
+    dur, vw, vh = probe(vid_path)
+    print(f"[extract] {tag}{stem} | {dur:.1f}s {vw}x{vh}", flush=True)
+    local_vid, totals = extract_frames(vid_path, dur)
+    print(f"[extract] {tag}{stem}: {totals['frames']} frame | "
+          f"extract={totals['extract']:.1f}s", flush=True)
+    return local_vid, dur, vw, vh
+
+
+# ========================= tahap 1: Extract =========================
+exts = (".mp4", ".mkv", ".webm", ".mov", ".avi")
+videos = sorted([p for p in glob.glob(os.path.join(EPISODES_DIR, "*")) if p.lower().endswith(exts)],
+                key=natural_key)[:MAX_EPISODES]
+print(f"[extract] {len(videos)} episode (maks {MAX_EPISODES})", flush=True)
+
+for i, vid_path in enumerate(videos, 1):
+    extract_episode(vid_path, i, len(videos))
+
+print("[extract] selesai", flush=True)

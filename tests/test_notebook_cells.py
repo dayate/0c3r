@@ -28,6 +28,7 @@ for _n, _p in (_raw.get("profiles") or {}).items():
     _profiles[_n] = _m
 _profiles["pc"]["episodes_dir"] = eps
 _profiles["pc"]["base_out_dir"] = out
+_profiles["pc"]["local_dir"] = os.path.join(td, "local")
 cfg = cfg.replace('PROFILE = "colab"  # __PROFILE_NAME__', 'PROFILE = "pc"')
 cfg = cfg.replace("PROFILES = {}  # __PROFILES_JSON__",
                   "PROFILES = " + repr(_profiles))
@@ -44,6 +45,30 @@ vid = os.path.join(eps, stem + ".mp4")
 subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i",
                 "testsrc=size=640x360:rate=24", "-t", "3", "-c:v", "libx264",
                 "-pix_fmt", "yuv420p", vid], check=True)
+
+# Extract cell: copy episode ke disk lokal + frame PNG (MAX_EPISODES=0 ->
+# loop kosong, fungsi tetap terdefinisi). Harus dieksekusi SEBELUM cell OCR
+# karena ocr_segments memakai frame_dir_for dari cell ini.
+g["MAX_EPISODES"] = 0
+exec(compile(open(os.path.join(SRC, "nb_new_extract.py"), encoding="utf-8").read(), "extract", "exec"), g)
+assert callable(g["extract_episode"]) and callable(g["copy_episode_to_local"])
+assert callable(g["extract_frames"]) and callable(g["frame_dir_for"])
+_loc = g["copy_episode_to_local"](vid)
+assert _loc == os.path.join(g["LOCAL_DIR"], "episodes", stem + ".mp4"), _loc
+assert os.path.getsize(_loc) == os.path.getsize(vid)
+assert g["copy_episode_to_local"](vid) == _loc  # sudah ada -> skip copy
+_dur, _vw, _vh = g["probe"](vid)
+assert _dur > 0 and (_vw, _vh) == (640, 360), (_dur, _vw, _vh)
+_local_vid, _tot = g["extract_frames"](vid, _dur)
+assert _local_vid == _loc and _tot["frames"] == 2, _tot  # fps 0.5 x 3 dtk
+_manifest = os.path.join(g["frame_dir_for"](stem, 0), "manifest.json")
+assert json.load(open(_manifest, encoding="utf-8"))["frames"] == 2
+_local_vid2, _tot2 = g["extract_frames"](vid, _dur)  # resume: manifest sudah ada
+assert _tot2["frames"] == 2 and _tot2["extract"] == 0.0, _tot2
+assert g["frame_dir_for"](stem, 0).startswith(g["LOCAL_DIR"])
+_lv, _d, _w, _h = g["extract_episode"](vid)
+assert _lv == _loc and _d == _dur and (_w, _h) == (640, 360)
+print("CELL EXTRACT OK", _tot)
 
 # OCR cell: MAX_EPISODES=0 -> loop kosong, fungsi tetap terdefinisi
 g["MAX_EPISODES"] = 0
@@ -160,30 +185,6 @@ _arr = g["_load_wav_array"](_wav)
 assert _arr.dtype.name == "float32" and _arr.shape == (16000,), _arr.shape
 assert abs(float(_arr[0]) - 1000 / 32768.0) < 1e-6
 print("CELL WHISPER WAV OK")
-
-# Tuning cell: tanpa ipywidgets di VM, UI dilewati tapi fungsi tetap terdefinisi
-_exec_ep = g["EPISODES_DIR"]
-exec(compile(open(os.path.join(SRC, "nb_new_tune.py"), encoding="utf-8").read(), "tune", "exec"), g)
-g["EPISODES_DIR"] = _exec_ep
-assert callable(g["_prepare_crop"]) and callable(g["_ocr_frame"]) and callable(g["_draw_result"])
-_timg = Image.new("RGB", (540, 960), (20, 20, 20))
-_tarr, _w, _h, _cw, _ch = g["_prepare_crop"](_timg, (0.05, 0.62, 0.95, 0.93), 2, 1080)
-assert _tarr.shape == (594, 972, 3), _tarr.shape
-class _FakeOut:
-    # Format RapidOCR 3.x: RapidOCROutput (.txts/.scores/.boxes), bukan tuple.
-    txts = ("你好世界", "再见")
-    scores = (0.92, 0.40)
-    boxes = [[[0, 0], [100, 0], [100, 20], [0, 20]],
-             [[0, 30], [80, 30], [80, 50], [0, 50]]]
-class _FakeEngine:
-    def __call__(self, a):
-        return _FakeOut()
-_det = g["_ocr_frame"](_FakeEngine(), _tarr, 0.65)
-assert len(_det) == 1 and _det[0][0] == "你好世界", _det
-_drawn = g["_draw_result"](_timg, (0.05, 0.62, 0.95, 0.93), _det, 2, _cw, _ch,
-                           os.path.join(td, "tune_res.png"))
-assert _drawn and os.path.getsize(_drawn) > 1000
-print("CELL TUNE OK")
 
 # Whisper fallback: model GPU gagal libcublas -> ganti CPU, chunk tetap jadi
 import wave as _wave2, struct as _struct2
@@ -302,68 +303,114 @@ exec(compile(open(os.path.join(SRC, "nb_new_translate.py"), encoding="utf-8").re
 assert g["validate_segments"](json.load(open(ep_json, encoding="utf-8"))["segments"]) == []
 print("CELL TRANSLATE RENORMALIZE OK")
 
-# Rantai baru (2026-11-28): CipRouter step dulu, gagal -> auto. Stub
-# ciprouter_translate di namespace g, lalu panggil translate_segments langsung.
+# Rantai baru (2026-11-29): llama -> Gemini (3.5, 3.1, latest) -> step.
+# Stub ketiga provider di namespace g, panggil translate_segments langsung.
+_real_llama = g["llama_translate"]
+_real_gemini = g["gemini_translate"]
 _real_ciprouter = g["ciprouter_translate"]
+_calls_chain = {"llama": [], "gemini": [], "step": []}
+def _fake_llama_ok(lines):
+    _calls_chain["llama"].append(list(lines))
+    return ["Halo" if x == "你好" else "Sampai jumpa" for x in lines]
+def _fake_gemini_ok(lines, model):
+    _calls_chain["gemini"].append((model, list(lines)))
+    return ["Halo" if x == "你好" else "Sampai jumpa" for x in lines]
+def _fake_step_ok(lines, model):
+    _calls_chain["step"].append(list(lines))
+    return ["Halo" if x == "你好" else "Sampai jumpa" for x in lines]
+def _fake_none_lines(lines):
+    _calls_chain["llama"].append(list(lines))
+    return None
+def _fake_none_gemini(lines, model):
+    _calls_chain["gemini"].append((model, list(lines)))
+    return None
+# llama berhasil -> satu request untuk semua baris, Gemini/step tidak dipanggil.
 g["_cache"] = {}
 g["_cache_prov"] = {}
-_calls_c = {"step": [], "auto": []}
-def _fake_ciprouter(lines, model):
-    _calls_c["step" if model == "step-3.7-flash" else "auto"].append(list(lines))
-    if model == "step-3.7-flash":
-        return ["Halo" if x == "你好" else "Sampai jumpa" for x in lines]
-    return None
-g["ciprouter_translate"] = _fake_ciprouter
+_calls_chain = {"llama": [], "gemini": [], "step": []}
+g["llama_translate"] = _fake_llama_ok
+g["gemini_translate"] = _fake_gemini_ok
+g["ciprouter_translate"] = _fake_step_ok
 _segs_c = [{"start": 0.5, "end": 1.5, "text_zh": "你好"},
            {"start": 2.0, "end": 2.8, "text_zh": "再见"}]
 _segs_c, _failed_c = g["translate_segments"](_segs_c)
 assert _failed_c == [], _failed_c
 assert [_s["text_id"] for _s in _segs_c] == ["Halo", "Sampai jumpa"], _segs_c
-assert g["_cache_prov"].get("你好") == "step", g["_cache_prov"]
-assert _calls_c["step"] == [["你好", "再见"]], _calls_c
-assert _calls_c["auto"] == [], _calls_c
-# step gagal -> auto dipanggil (batch), per-line retry tidak jalan kalau
-# batch auto sudah berhasil.
+assert g["_cache_prov"].get("你好") == "llama", g["_cache_prov"]
+assert _calls_chain["llama"] == [["你好", "再见"]], _calls_chain
+assert _calls_chain["gemini"] == [] and _calls_chain["step"] == [], _calls_chain
+# llama gagal -> Gemini 3.5-flash-lite ambil alih (model pertama dari trio).
 g["_cache"] = {}
 g["_cache_prov"] = {}
-_calls_c["step"] = []
-_calls_c["auto"] = []
-def _fake_ciprouter_fail_step(lines, model):
-    _calls_c["step" if model == "step-3.7-flash" else "auto"].append(list(lines))
-    if model == "step-3.7-flash":
-        return None
-    return ["Halo" if x == "你好" else "Sampai jumpa" for x in lines]
-g["ciprouter_translate"] = _fake_ciprouter_fail_step
+_calls_chain = {"llama": [], "gemini": [], "step": []}
+g["llama_translate"] = _fake_none_lines
+g["gemini_translate"] = _fake_gemini_ok
+g["ciprouter_translate"] = _fake_step_ok
 _segs_c2, _failed_c2 = g["translate_segments"]([{"start": 0.5, "end": 1.5, "text_zh": "你好"}])
 assert _failed_c2 == [] and _segs_c2[0]["text_id"] == "Halo"
-assert g["_cache_prov"].get("你好") == "auto", g["_cache_prov"]
-assert _calls_c["step"] == [["你好"]], _calls_c
-assert _calls_c["auto"] == [["你好"]], _calls_c
-# Dua-duanya gagal -> baris masuk daftar gagal, text_id kosong.
+assert g["_cache_prov"].get("你好") == "gemini-3.5-flash-lite", g["_cache_prov"]
+assert _calls_chain["llama"] == [["你好"]] and _calls_chain["step"] == [], _calls_chain
+assert _calls_chain["gemini"] == [("gemini-3.5-flash-lite", ["你好"])], _calls_chain
+# llama + Gemini gagal semua -> step (berbayar) benteng terakhir.
 g["_cache"] = {}
 g["_cache_prov"] = {}
-g["ciprouter_translate"] = lambda lines, model: None
+_calls_chain = {"llama": [], "gemini": [], "step": []}
+g["llama_translate"] = _fake_none_lines
+g["gemini_translate"] = _fake_none_gemini
+g["ciprouter_translate"] = _fake_step_ok
 _segs_c3, _failed_c3 = g["translate_segments"]([{"start": 0.5, "end": 1.5, "text_zh": "你好"}])
-assert len(_failed_c3) == 1 and _failed_c3[0]["text_zh"] == "你好", _failed_c3
-assert _segs_c3[0]["text_id"] == "", _segs_c3
-# Jumlah baris tidak cocok dari step -> dianggap gagal, auto dipanggil.
+assert _failed_c3 == [] and _segs_c3[0]["text_id"] == "Halo"
+assert g["_cache_prov"].get("你好") == "step", g["_cache_prov"]
+assert [m for m, _ in _calls_chain["gemini"]] == list(g["GEMINI_MODELS"]), _calls_chain
+assert _calls_chain["step"] == [["你好"]], _calls_chain
+# Semua gagal -> baris masuk daftar gagal, text_id kosong.
 g["_cache"] = {}
 g["_cache_prov"] = {}
-_calls_c["step"] = []
-_calls_c["auto"] = []
-def _fake_ciprouter_mismatch(lines, model):
-    _calls_c["step" if model == "step-3.7-flash" else "auto"].append(list(lines))
-    if model == "step-3.7-flash":
-        return ["Halo"]  # 1 baris untuk 2 baris masuk -> tidak cocok
-    return ["Halo" if x == "你好" else "Sampai jumpa" for x in lines]
-g["ciprouter_translate"] = _fake_ciprouter_mismatch
-_segs_c4, _failed_c4 = g["translate_segments"]([{"start": 0.5, "end": 1.5, "text_zh": "你好"},
+g["llama_translate"] = lambda lines: None
+g["gemini_translate"] = lambda lines, model: None
+g["ciprouter_translate"] = lambda lines, model: None
+_segs_c4, _failed_c4 = g["translate_segments"]([{"start": 0.5, "end": 1.5, "text_zh": "你好"}])
+assert len(_failed_c4) == 1 and _failed_c4[0]["text_zh"] == "你好", _failed_c4
+assert _segs_c4[0]["text_id"] == "", _segs_c4
+# Jumlah baris tidak cocok dari llama -> dianggap gagal, Gemini dipanggil.
+g["_cache"] = {}
+g["_cache_prov"] = {}
+_calls_chain = {"llama": [], "gemini": [], "step": []}
+def _fake_llama_mismatch(lines):
+    _calls_chain["llama"].append(list(lines))
+    return ["Halo"]  # 1 baris untuk 2 baris masuk -> tidak cocok
+g["llama_translate"] = _fake_llama_mismatch
+g["gemini_translate"] = _fake_gemini_ok
+g["ciprouter_translate"] = _fake_step_ok
+_segs_c5, _failed_c5 = g["translate_segments"]([{"start": 0.5, "end": 1.5, "text_zh": "你好"},
                                                 {"start": 2.0, "end": 2.8, "text_zh": "再见"}])
-assert _failed_c4 == [], _failed_c4
-assert [_s["text_id"] for _s in _segs_c4] == ["Halo", "Sampai jumpa"], _segs_c4
-assert g["_cache_prov"].get("你好") == "auto", g["_cache_prov"]
-assert _calls_c["auto"] == [["你好", "再见"]], _calls_c
-print("CELL TRANSLATE CIPROUTER OK")
+assert _failed_c5 == [], _failed_c5
+assert [_s["text_id"] for _s in _segs_c5] == ["Halo", "Sampai jumpa"], _segs_c5
+assert g["_cache_prov"].get("你好") == "gemini-3.5-flash-lite", g["_cache_prov"]
+assert _calls_chain["gemini"] == [("gemini-3.5-flash-lite", ["你好", "再见"])], _calls_chain
+# Kembalikan provider asli supaya tes berikut memakai fungsi nyata.
+g["llama_translate"], g["gemini_translate"], g["ciprouter_translate"] = (
+    _real_llama, _real_gemini, _real_ciprouter)
+print("CELL TRANSLATE CHAIN OK")
+
+# Cap 300: episode 305 baris dipotong jadi 2 request (300 + 5), hasil disambung urut.
+g["_cache"] = {}
+g["_cache_prov"] = {}
+_calls_chain = {"llama": [], "gemini": [], "step": []}
+def _fake_llama_all(lines):
+    _calls_chain["llama"].append(list(lines))
+    return ["OK"] * len(lines)
+g["llama_translate"] = _fake_llama_all
+g["gemini_translate"] = _fake_gemini_ok
+g["ciprouter_translate"] = _fake_step_ok
+_segs_big = [{"start": float(i), "end": float(i) + 0.5, "text_zh": f"你好{i}"} for i in range(305)]
+_segs_big, _failed_big = g["translate_segments"](_segs_big)
+assert _failed_big == [], _failed_big
+assert [len(c) for c in _calls_chain["llama"]] == [300, 5], _calls_chain
+assert len(_segs_big) == 305 and all(s["text_id"] == "OK" for s in _segs_big)
+g["llama_translate"], g["gemini_translate"], g["ciprouter_translate"] = (
+    _real_llama, _real_gemini, _real_ciprouter)
+print("CELL TRANSLATE CHUNK 300 OK")
 
 # Override nama: teks ZH yang dikirim ke CipRouter sudah diganti
 # (韩沐宸 -> Han Muchen) sebelum request — cek payload-nya langsung
@@ -396,13 +443,91 @@ assert g["apply_name_overrides"]("温薏和闺蜜") == "Wen Yi和sahabat"
 assert g["apply_name_overrides"]("瘟疫") == "Wen Yi"
 print("CELL TRANSLATE NAME OVERRIDE OK")
 
+# Override yang sama jalan di transport llama (shared _translate_via_api),
+# plus max_tokens 4096 dan model llama yang benar di payload.
+_seen_cf = {}
+def _fake_urlopen_cf(req, timeout=None):
+    _seen_cf["data"] = req.data.decode("utf-8")
+    return _FakeResp()
+_real_key_cf = os.environ.get("CF_API_TOKEN")
+os.environ["CF_API_TOKEN"] = "test-cf-key"
+try:
+    _urlreq.urlopen = _fake_urlopen_cf
+    _out_cf = _real_llama(["瘟疫"])
+finally:
+    _urlreq.urlopen = _real_urlopen
+    if _real_key_cf is None:
+        del os.environ["CF_API_TOKEN"]
+    else:
+        os.environ["CF_API_TOKEN"] = _real_key_cf
+assert _out_cf == ["Halo Han Muchen"], _out_cf
+assert "Wen Yi" in _seen_cf["data"] and "瘟疫" not in _seen_cf["data"], _seen_cf["data"]
+_payload_cf = json.loads(_seen_cf["data"])
+assert _payload_cf["model"] == g["LLAMA_MODEL"], _payload_cf
+assert _payload_cf["max_tokens"] == 4096, _payload_cf
+assert _payload_cf["temperature"] == 0, _payload_cf
+print("CELL TRANSLATE LLAMA OVERRIDE OK")
+
+# Circuit breaker 429: llama kena 429 -> down sisa sesi, tidak dipanggil lagi.
+import urllib.error as _urlerr
+_calls_429 = {"n": 0}
+def _fake_urlopen_429(req, timeout=None):
+    _calls_429["n"] += 1
+    raise _urlerr.HTTPError(req.full_url, 429, "Too Many Requests", {}, None)
+_real_key_cf2 = os.environ.get("CF_API_TOKEN")
+os.environ["CF_API_TOKEN"] = "test-cf-key"
+try:
+    _urlreq.urlopen = _fake_urlopen_429
+    assert _real_llama(["你好"]) is None
+    assert _real_llama(["你好"]) is None  # panggilan ke-2 tanpa urlopen
+finally:
+    _urlreq.urlopen = _real_urlopen
+    if _real_key_cf2 is None:
+        del os.environ["CF_API_TOKEN"]
+    else:
+        os.environ["CF_API_TOKEN"] = _real_key_cf2
+    g["_DOWN_PROVIDERS"].clear()
+assert _calls_429["n"] == 1, _calls_429
+print("CELL TRANSLATE 429 BREAKER OK")
+
+# Retry 503: gagal sekali -> retry setelah jeda -> berhasil (jeda diset 0 di tes).
+_calls_503 = {"n": 0}
+def _fake_urlopen_503(req, timeout=None):
+    _calls_503["n"] += 1
+    if _calls_503["n"] == 1:
+        raise _urlerr.HTTPError(req.full_url, 503, "Service Unavailable", {}, None)
+    return _FakeResp()
+_old_delay = g["TRANSLATE_RETRY_DELAY"]
+g["TRANSLATE_RETRY_DELAY"] = 0
+_real_key_cf3 = os.environ.get("CF_API_TOKEN")
+os.environ["CF_API_TOKEN"] = "test-cf-key"
+try:
+    _urlreq.urlopen = _fake_urlopen_503
+    _out_503 = _real_llama(["你好"])
+finally:
+    _urlreq.urlopen = _real_urlopen
+    g["TRANSLATE_RETRY_DELAY"] = _old_delay
+    if _real_key_cf3 is None:
+        del os.environ["CF_API_TOKEN"]
+    else:
+        os.environ["CF_API_TOKEN"] = _real_key_cf3
+assert _out_503 == ["Halo Han Muchen"], _out_503
+assert _calls_503["n"] == 2, _calls_503
+print("CELL TRANSLATE RETRY 503 OK")
+
+# Spasi aneh (U+202F) dinormalisasi ke spasi biasa sebelum dipakai.
+assert g["_clean_id"]("Halo\u202fDunia") == "Halo Dunia"
+assert g["_clean_id"]("a\u00a0b") == "a b"
+print("CELL TRANSLATE SPACE NORMALIZE OK")
+
 exec(compile(open(os.path.join(SRC, "nb_new_render.py"), encoding="utf-8").read(), "rd", "exec"), g)
 hard = os.path.join(out, "episodes_hardsub_id", stem + "_id_hardsub.mp4")
 assert os.path.getsize(hard) > 0, "hardsub tidak dibuat"
 print("CELL RENDER OK", os.path.getsize(hard), "bytes")
 
-# Output 720p: video 1920x1080 -> 1280x720 (mode default profil pc = static,
-# jadi jalur filter_complex + scale ikut teruji).
+# Output 720p: flag eksplisit True (default baru False = ukuran asli).
+# Video 1920x1080 -> 1280x720; jalur filter_complex + scale diuji lewat mode static.
+g["OUTPUT_720P"] = True
 _big = os.path.join(eps, "big.mp4")
 subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=1920x1080:rate=24",
                 "-t", "2", "-c:v", "libx264", "-pix_fmt", "yuv420p", _big], check=True)
@@ -412,9 +537,13 @@ assert g["output_size"](640, 360) is None
 _segs_big = [{"start": 0.5, "end": 1.5, "text_zh": "你好", "text_id": "Halo", "bbox": [0.2, 0.66, 0.8, 0.72]},
              {"start": 2.0, "end": 3.0, "text_zh": "再见", "text_id": "Sampai jumpa", "bbox": [0.25, 0.67, 0.75, 0.73]}]
 _hard_big = os.path.join(out, "episodes_hardsub_id", "big_id_hardsub.mp4")
-g["render_hardsub"](_big, _hard_big, _segs_big, 1920, 1080)
+g["render_hardsub"](_big, _hard_big, _segs_big, 1920, 1080, mode="static")
 assert g["probe"](_hard_big)[1:] == (1280, 720), g["probe"](_hard_big)
 print("CELL OUTPUT 720P OK")
+# Default baru (2026-11-29): OUTPUT_720P False -> ukuran asli (1080p).
+g["OUTPUT_720P"] = False
+assert g["output_size"](1920, 1080) is None
+assert g["output_size"](1080, 1920) is None
 
 # Sub Indo mode=none (V0) harus di bawah video, bukan tengah band Mandarin
 # (2026-11-28: margin_v=602 menimpa band 0.63-0.718 di ep 1).
@@ -426,6 +555,7 @@ assert g["subtitle_margin_v"]("none", _band1, 1080, 1920, 45) == 115
 assert g["subtitle_margin_v"]("none", None, 1080, 1920, 45) == 115
 _hard_none = os.path.join(out, "episodes_hardsub_id", "big_none_id_hardsub.mp4")
 g["render_hardsub"](_big, _hard_none, _segs_big, 1920, 1080, mode="none")
+assert g["probe"](_hard_none)[1:] == (1920, 1080), g["probe"](_hard_none)  # default baru: ukuran asli
 _ass_none = open(os.path.join(g["WORK_DIR"], "big_none_id_hardsub.ass"), encoding="utf-8").read()
 assert ",30,30,64,1" in _ass_none, _ass_none
 print("CELL SUB MARGIN NONE OK")
@@ -448,7 +578,8 @@ print("CELL BLUR DYNAMIC OK")
 
 # Blur none (V0, default sejak 2026-11-28): build_blur mengembalikan (None, None)
 assert g["build_blur"](_bsegs, _band, 640, 360, "none") == (None, None)
-# Default config (tanpa override profil) = none; profil pc sengaja tetap static.
+# Default config (tanpa override profil) = none; profil pc juga none (V0,
+# sejak 8a59c8a — sebelumnya static).
 _cfg_none = open(os.path.join(SRC, "nb_new_config.py"), encoding="utf-8").read()
 _cfg_none = _cfg_none.replace('EPISODES_DIR = "/content/drive/MyDrive/duanju/episodes"',
                              f'EPISODES_DIR = r"{eps}"')
@@ -457,7 +588,7 @@ _cfg_none = _cfg_none.replace('BASE_OUT_DIR = "/content/drive/MyDrive/duanju/sub
 _gnone = {"__name__": "__main__"}
 exec(compile(_cfg_none, "config-none", "exec"), _gnone)
 assert _gnone["BLUR_MODE"] == "none", _gnone["BLUR_MODE"]
-assert g["BLUR_MODE"] == "static", g["BLUR_MODE"]  # override profil pc
+assert g["BLUR_MODE"] == "none", g["BLUR_MODE"]  # override profil pc (V0)
 print("CELL BLUR NONE OK")
 
 
@@ -490,8 +621,8 @@ for _prof, _out in (("colab", "colab-suba-hardsub-v2.ipynb"),
                  capture_output=True, text=True, cwd=BASE)
     assert _r.returncode == 0, _r.stderr
     _nb = json.load(open(os.path.join(BASE, "notebook", _out), encoding="utf-8"))
-    # colab 25 cell; kaggle 24 (langkah mount Drive jadi 1 cell markdown).
-    assert len(_nb["cells"]) == (25 if _prof == "colab" else 24), len(_nb["cells"])
+    # colab 27 cell; kaggle 26 (langkah mount Drive jadi 1 cell markdown).
+    assert len(_nb["cells"]) == (27 if _prof == "colab" else 26), len(_nb["cells"])
     # Judul section harus markdown cell, bukan code cell berisi komentar.
     _headers = [c for c in _nb["cells"]
                 if "".join(c.get("source", [])).startswith("## ")]
@@ -531,9 +662,18 @@ for _prof, _out in (("colab", "colab-suba-hardsub-v2.ipynb"),
     # menyebut model primer step-3.7-flash.
     assert "transformers" not in _install_src and "sentencepiece" not in _install_src, _install_src
     assert "step-3.7-flash" in _cfg_src, _cfg_src
+    # Gradio cell 10 (2026-11-29): gradio dipasang, ipywidgets sudah mati
+    # (cell Tuning dihapus) — tidak boleh ada lagi di BARIS pip install
+    # (komentar boleh menyebutnya sebagai paket yang diganti).
+    _pip_lines = [l for l in _install_src.split("\n") if l.startswith("!pip install")]
+    assert "gradio==6.32.0" in _install_src, _install_src
+    assert not any("ipywidgets" in l for l in _pip_lines), _pip_lines
     # NVENC preset p5 (2026-11-28), bukan p6.
     assert any('"-preset", "p5"' in s for s in _srcs), "preset NVENC harus p5"
     assert not any('"p6"' in s for s in _srcs), "preset p6 tidak boleh tersisa"
+    # HEVC 1080p (2026-11-29): NVENC hevc CQ 28, bukan h264 CQ 24.
+    assert any('"hevc_nvenc"' in s for s in _srcs), "NVENC harus HEVC"
+    assert any('"-cq", "28"' in s for s in _srcs), "CQ NVENC harus 28"
     if _prof == "colab":
         assert "nvidia-cudnn-cu13" in _install_src and "nvidia-cublas-cu12" in _install_src
         # cudnn-cu12 tidak boleh ada di BARIS pip (komentar boleh menyebutnya
@@ -547,3 +687,53 @@ for _prof, _out in (("colab", "colab-suba-hardsub-v2.ipynb"),
         assert "--force-reinstall" in _ort_lines[0] and "--no-deps" in _ort_lines[0], _ort_lines
         assert "CUDAExecutionProvider" in _install_src, _install_src
 print("CELL PROFILE OK")
+
+# apply_notebook_profile: ganti profil dari GUI tanpa re-run cell config.
+assert callable(g["apply_notebook_profile"])
+_old_blur = g["PROFILES"]["pc"]["blur_mode"]
+g["PROFILES"]["pc"]["blur_mode"] = "static"
+g["apply_notebook_profile"]("pc")
+assert g["BLUR_MODE"] == "static" and g["EPISODES_DIR"] == eps, (g["BLUR_MODE"], g["EPISODES_DIR"])
+g["PROFILES"]["pc"]["blur_mode"] = _old_blur
+g["apply_notebook_profile"]("pc")
+assert g["BLUR_MODE"] == "none", g["BLUR_MODE"]
+print("CELL APPLY PROFILE OK")
+
+# Cell Gradio: exec dengan GRADIO_AUTOLAUNCH=False + stub fungsi per-episode;
+# build_gradio_app() harus membentuk gr.Blocks tanpa launch; _run_job
+# memanggil kelima tahap berurutan.
+_gg = {"__name__": "__main__", "GRADIO_AUTOLAUNCH": False}
+_gg["EPISODES_DIR"] = eps
+_gg["PER_EP_DIR"] = os.path.join(out, "per_episode")
+_gg["HARDSUB_EP_DIR"] = os.path.join(out, "episodes_hardsub_id")
+_gg["BASE_OUT_DIR"] = out
+_gg["PROFILE"] = "colab"
+_gg["PROFILES"] = {"colab": {"note": "tes"}, "kaggle": {"note": "tes"}}
+_gg["BLUR_MODE"] = "none"
+_calls_gradio = []
+def _stub_profile(name):
+    _calls_gradio.append(("profile", name))
+_gg["apply_notebook_profile"] = _stub_profile
+for _fn in ("extract_episode", "ocr_episode", "whisper_episode",
+            "translate_episode", "render_episode"):
+    def _mk(fn):
+        def _stub(vid_path, i=None, total=None):
+            _calls_gradio.append((fn, os.path.basename(vid_path)))
+        return _stub
+    _gg[_fn] = _mk(_fn)
+exec(compile(open(os.path.join(SRC, "nb_new_gradio.py"), encoding="utf-8").read(), "gradio", "exec"), _gg)
+assert callable(_gg["build_gradio_app"])
+_demo = _gg["build_gradio_app"]()
+assert type(_demo).__name__ == "Blocks", type(_demo)
+# _run_job sinkron di thread pemanggil (stub instan): lima tahap berurutan.
+_calls_gradio.clear()
+_gg["_run_job"]("colab", "static", [stem + ".mp4"], None)
+assert _calls_gradio[0] == ("profile", "colab"), _calls_gradio
+assert [c[0] for c in _calls_gradio[1:]] == ["extract_episode", "ocr_episode", "whisper_episode",
+                                            "translate_episode", "render_episode"], _calls_gradio
+assert _gg["BLUR_MODE"] == "static", _gg["BLUR_MODE"]
+assert _gg["_job_snapshot"]()["done"] is True
+# Tanpa episode -> gagal bersih, bukan exception.
+_gg["_run_job"]("colab", "none", [], None)
+assert _gg["_job_snapshot"]()["error"] is not None
+print("CELL GRADIO OK")

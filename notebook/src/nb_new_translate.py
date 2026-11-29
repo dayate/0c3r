@@ -174,12 +174,24 @@ if "assert_valid_segments" not in globals() or "normalize_segments" not in globa
 
 
 # ========================= translate =========================
-# Rantai (keputusan 2026-11-28): CipRouter API — step-3.7-flash dulu,
-# gagal -> auto, gagal -> daftar review. Google DIHAPUS (D1: 0/41 dan
-# 0/44 di Colab) dan NLLB DIHAPUS total (D3: kualitas drama jelek,
-# load 291 dtk). Key dari Colab Secrets TIPROUTER_API_KEY — tidak pernah
-# ditulis di notebook. Benchmark 44 baris: step 44/44 dalam 31,3 dtk,
-# 0 reasoning token; auto 44/44 dalam 74,1 dtk (5.958 reasoning token).
+# Rantai free-first (verdict 2026-11-29, teruji 29 Nov 2026):
+#   llama-3.3-70b (Cloudflare, gratis) -> Gemini 3.5-flash-lite ->
+#   3.1-flash-lite -> flash-lite-latest (Google, gratis) ->
+#   step-3.7-flash (CipRouter, berbayar) -> daftar review.
+# Satu request per episode, cap 300 baris per request (TRANSLATE_CHUNK);
+# episode lebih panjang dipotong per 300, tiap chunk lewat rantai yang
+# sama, hasil disambung urut. Retry sekali setelah 8 dtk untuk
+# 503/500/timeout; 429 menandai provider down untuk sisa sesi (circuit
+# breaker). NAME_OVERRIDES diterapkan ke teks ZH SEBELUM dikirim ke
+# provider mana pun (di transport), bukan ke teks ZH yang disimpan.
+# Mapping posisional + validasi jumlah baris (jangan percaya nomor yang
+# dikembalikan model — llama selalu mulai dari 1 tiap request).
+# Benchmark: batch 44 tercepat + termurah di semua model; batch 8 malah
+# kehilangan 1 baris (llama 43/44). 150 baris lolos 150/150 di ketiga
+# model; 200/250/300 baris lolos 300/300 (llama 42 dtk, gemini-lite
+# 5,8 dtk, step 41,5 dtk — titik jebol tidak ketemu sampai 300).
+# Key dari Colab Secrets — tidak pernah ditulis di notebook:
+# CF_API_TOKEN, GEMINI_API_KEY, TIPROUTER_API_KEY.
 _CIPROUTER_SYSTEM = (
     "Kamu penerjemah subtitle drama Mandarin ke bahasa Indonesia. "
     "Terjemahkan tiap baris ke bahasa Indonesia natural untuk subtitle, "
@@ -187,7 +199,12 @@ _CIPROUTER_SYSTEM = (
     "Jawab HANYA dengan daftar bernomor, satu terjemahan per baris, "
     "tanpa penjelasan."
 )
+# Prompt sistem yang sama dipakai ketiga provider (terverifikasi di
+# benchmark 44/150/300 baris) — jangan bikin prompt baru per provider.
 _CIPROUTER_KEY_WARNED = False  # True sesudah peringatan key hilang dicetak sekali
+_CF_KEY_WARNED = False
+_GEMINI_KEY_WARNED = False
+_DOWN_PROVIDERS = set()  # model yang kena 429, jangan diulang sisa sesi
 
 
 
@@ -214,11 +231,119 @@ def apply_name_overrides(text):
     return text
 
 
-def ciprouter_translate(lines, model):
-    """Terjemah satu batch baris Mandarin -> Indonesia via CipRouter API.
+def _translate_via_api(url, key, model, lines, timeout, max_tokens=None, down_key=None):
+    """POST ke endpoint chat-completions OpenAI-compatible.
     Return list 1:1 (urutan sama) atau None kalau gagal. Gagal di sini
-    TIDAK menggagalkan episode — pemanggil mencoba model fallback, lalu
-    menulis barisnya ke review."""
+    TIDAK menggagalkan episode — pemanggil mencoba provider berikut,
+    lalu menulis barisnya ke review.
+    Retry sekali setelah TRANSLATE_RETRY_DELAY detik untuk 503/500/
+    timeout; 429 menandai down_key down untuk sisa sesi (circuit breaker,
+    jangan diulang di chunk berikut)."""
+    if down_key and down_key in _DOWN_PROVIDERS:
+        return None
+    if not key:
+        return None
+    lines = [apply_name_overrides(x) for x in lines]
+    user = "Terjemahkan baris-baris ini:\n" + "\n".join(
+        f"{n}. {s}" for n, s in enumerate(lines, 1))
+    payload = {"model": model,
+               "messages": [{"role": "system", "content": _CIPROUTER_SYSTEM},
+                            {"role": "user", "content": user}],
+               "temperature": 0}
+    if max_tokens:
+        payload["max_tokens"] = max_tokens
+    req = urllib.request.Request(
+        url, method="POST",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json",
+                 "Authorization": f"Bearer {key}"})
+    content = None
+    for attempt in (1, 2):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                resp = json.loads(r.read() or b"{}")
+            content = resp["choices"][0]["message"]["content"]
+            break
+        except urllib.error.HTTPError as e:
+            if e.code == 429:
+                if down_key:
+                    _DOWN_PROVIDERS.add(down_key)
+                print(f"  [tr] {model}: 429 (rate limit) -> down sisa sesi", flush=True)
+                return None
+            if e.code in (500, 502, 503, 504) and attempt == 1:
+                print(f"  [tr] {model}: HTTP {e.code}, retry {TRANSLATE_RETRY_DELAY} dtk",
+                      flush=True)
+                time.sleep(TRANSLATE_RETRY_DELAY)
+                continue
+            print(f"  [tr] {model} gagal: HTTP {e.code}", flush=True)
+            return None
+        except Exception as e:
+            if attempt == 1:
+                print(f"  [tr] {model}: {type(e).__name__}, retry {TRANSLATE_RETRY_DELAY} dtk",
+                      flush=True)
+                time.sleep(TRANSLATE_RETRY_DELAY)
+                continue
+            print(f"  [tr] {model} gagal: {type(e).__name__}: {str(e)[:100]}", flush=True)
+            return None
+    if content is None:
+        return None
+    # Parse daftar bernomor jadi list 1:1 (posisional). Nomor di depan
+    # dibuang; baris tanpa nomor tetap dihitung (model kadang
+    # menghilangkan nomor). Baris pengantar ("Here is the translation...")
+    # membuat jumlah tidak cocok -> return None -> provider berikut.
+    # Itu yang benar: jangan menebak. Spasi aneh (mis. U+202F) dinormalisasi
+    # ke spasi biasa sebelum dipakai.
+    out = []
+    for ln in content.strip().splitlines():
+        ln = ln.strip().replace("\u202f", " ").replace("\u00a0", " ")
+        if not ln:
+            continue
+        m = re.match(r"^\d+[.)]\s*(.*)$", ln)
+        out.append((m.group(1) if m else ln).strip())
+    if len(out) != len(lines):
+        print(f"  [tr] {model}: jumlah baris tidak cocok "
+              f"({len(out)} vs {len(lines)})", flush=True)
+        return None
+    return out
+
+
+def llama_translate(lines):
+    """Cloudflare Workers AI, llama-3.3-70b-instruct-fp8-fast (gratis).
+    Rung 1 rantai free-first. Key dari Colab Secrets CF_API_TOKEN —
+    kalau tidak ada, provider dilewati dengan pesan jelas (Taufik yang
+    menambahkan key-nya di Colab Secrets)."""
+    global _CF_KEY_WARNED
+    key = _get_secret("CF_API_TOKEN")
+    if not key:
+        if not _CF_KEY_WARNED:
+            print("  [tr] Llama: CF_API_TOKEN tidak ada di Colab Secrets "
+                  "(tambah di Colab Secrets, lalu jalankan lagi)", flush=True)
+            _CF_KEY_WARNED = True
+        return None
+    return _translate_via_api(CF_API_URL, key, LLAMA_MODEL, lines,
+                              TRANSLATE_TIMEOUT, max_tokens=LLAMA_MAX_TOKENS,
+                              down_key="llama")
+
+
+def gemini_translate(lines, model):
+    """Google Gemini, model flash-lite (gratis). Rung 2 rantai free-first.
+    Key dari Colab Secrets GEMINI_API_KEY — kalau tidak ada, provider
+    dilewati dengan pesan jelas (Taufik yang menambahkan key-nya)."""
+    global _GEMINI_KEY_WARNED
+    key = _get_secret("GEMINI_API_KEY")
+    if not key:
+        if not _GEMINI_KEY_WARNED:
+            print("  [tr] Gemini: GEMINI_API_KEY tidak ada di Colab Secrets "
+                  "(tambah di Colab Secrets, lalu jalankan lagi)", flush=True)
+            _GEMINI_KEY_WARNED = True
+        return None
+    return _translate_via_api(GEMINI_API_URL, key, model, lines,
+                              TRANSLATE_TIMEOUT, down_key=model)
+
+
+def ciprouter_translate(lines, model):
+    """CipRouter API (berbayar). Rung terakhir rantai free-first.
+    Key dari Colab Secrets TIPROUTER_API_KEY."""
     global _CIPROUTER_KEY_WARNED
     key = _get_secret("TIPROUTER_API_KEY")
     if not key:
@@ -226,43 +351,8 @@ def ciprouter_translate(lines, model):
             print("  [tr] CipRouter: TIPROUTER_API_KEY tidak ada di Colab Secrets", flush=True)
             _CIPROUTER_KEY_WARNED = True
         return None
-    lines = [apply_name_overrides(x) for x in lines]
-    import urllib.error
-    import urllib.request
-    user = "Terjemahkan baris-baris ini:\n" + "\n".join(
-        f"{n}. {s}" for n, s in enumerate(lines, 1))
-    payload = {"model": model,
-               "messages": [{"role": "system", "content": _CIPROUTER_SYSTEM},
-                            {"role": "user", "content": user}],
-               "temperature": 0}
-    req = urllib.request.Request(
-        CIPROUTER_URL, method="POST",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json",
-                 "Authorization": f"Bearer {key}"})
-    try:
-        with urllib.request.urlopen(req, timeout=CIPROUTER_TIMEOUT) as r:
-            resp = json.loads(r.read() or b"{}")
-        content = resp["choices"][0]["message"]["content"]
-    except Exception as e:
-        print(f"  [tr] CipRouter {model} gagal: {type(e).__name__}: {str(e)[:100]}", flush=True)
-        return None
-    # Parse daftar bernomor jadi list 1:1. Nomor di depan dibuang; baris
-    # tanpa nomor tetap dihitung (model kadang menghilangkan nomor).
-    # Baris pengantar ("Here is the translation...") membuat jumlah tidak
-    # cocok -> return None -> fallback. Itu yang benar: jangan menebak.
-    out = []
-    for ln in content.strip().splitlines():
-        ln = ln.strip()
-        if not ln:
-            continue
-        m = re.match(r"^\d+[.)]\s*(.*)$", ln)
-        out.append(m.group(1).strip() if m else ln)
-    if len(out) != len(lines):
-        print(f"  [tr] CipRouter {model}: jumlah baris tidak cocok "
-              f"({len(out)} vs {len(lines)})", flush=True)
-        return None
-    return [str(x).strip() for x in out]
+    return _translate_via_api(CIPROUTER_URL, key, model, lines,
+                              TRANSLATE_TIMEOUT, down_key="step")
 
 
 
@@ -270,20 +360,22 @@ def ciprouter_translate(lines, model):
 
 def _clean_id(text):
     """Bersihkan hasil terjemah: buang tanda kutip yang membungkus seluruh
-    baris (MyMemory sering mempertahankannya, mis. "Selamat ulang tahun")
+    baris (MyMemory sering mempertahankannya, mis. "Selamat ulang tahun"),
+    normalisasi spasi aneh (mis. U+202F dari GPT-OSS) ke spasi biasa,
     dan spasi ganda. Makna tidak diubah."""
-    text = (text or "").strip()
+    text = (text or "").strip().replace("\u202f", " ").replace("\u00a0", " ")
     if len(text) >= 2 and text[0] in "\"“”'" and text[-1] in "\"“”'":
         text = text[1:-1].strip()
     return " ".join(text.split())
 
 
 def translate_segments(segs):
-    """step dulu (batch), gagal -> auto (batch), gagal -> auto per baris.
-    Return (segs, failed_list).
+    """llama dulu (chunk 300), gagal -> Gemini 3.5-flash-lite ->
+    3.1-flash-lite -> flash-lite-latest, gagal -> step (chunk 300),
+    gagal -> daftar review. Return (segs, failed_list).
 
     Jaminan: tidak ada baris yang dibiarkan Mandarin di text_id.
-    Baris yang masih gagal setelah semua fallback dikembalikan di failed_list
+    Baris yang masih gagal setelah semua provider dikembalikan di failed_list
     dan TIDAK ditulis ke SRT ID — pemanggil wajib menulis daftar review dan
     berhenti dengan status gagal yang jelas.
     """
@@ -309,7 +401,8 @@ def translate_segments(segs):
         print(f"  [tr] {n_passthrough} baris non-Mandarin diteruskan apa adanya", flush=True)
 
     uniq = list(dict.fromkeys(todo))
-    stats = {"step": 0, "auto": 0}
+    stats = {"llama": 0, "gemini-3.5-flash-lite": 0, "gemini-3.1-flash-lite": 0,
+             "gemini-flash-lite-latest": 0, "step": 0}
 
     def _batch_ok(chunk, out):
         return isinstance(out, list) and len(out) == len(chunk)
@@ -329,38 +422,29 @@ def translate_segments(segs):
         return [zh for zh in uniq
                 if zh not in _cache or has_mandarin(_cache.get(zh, zh))]
 
-    # Rung 1: step, batch CIPROUTER_BATCH.
-    for i in range(0, len(uniq), CIPROUTER_BATCH):
-        chunk = uniq[i:i + CIPROUTER_BATCH]
-        out = ciprouter_translate(chunk, CIPROUTER_MODEL_PRIMARY)
-        if _batch_ok(chunk, out):
-            _simpan(chunk, out, "step")
-        print(f"  [tr] step {min(i + CIPROUTER_BATCH, len(uniq))}/{len(uniq)}", flush=True)
-        save_cache()
-
-    # Rung 2: auto, batch — hanya baris yang belum masuk cache.
-    still = _belum()
-    if still:
-        print(f"  [tr] {len(still)} baris -> auto (fallback)", flush=True)
-        for i in range(0, len(still), CIPROUTER_BATCH):
-            chunk = still[i:i + CIPROUTER_BATCH]
-            out = ciprouter_translate(chunk, CIPROUTER_MODEL_FALLBACK)
+    def _run_rung(fn, label):
+        """Satu rung rantai untuk baris yang belum masuk cache.
+        Chunk TRANSLATE_CHUNK baris (satu request per episode kalau <= 300)."""
+        still = _belum()
+        if not still:
+            return
+        print(f"  [tr] {len(still)} baris -> {label}", flush=True)
+        for i in range(0, len(still), TRANSLATE_CHUNK):
+            chunk = still[i:i + TRANSLATE_CHUNK]
+            out = fn(chunk)
             if _batch_ok(chunk, out):
-                _simpan(chunk, out, "auto")
-            print(f"  [tr] auto {min(i + CIPROUTER_BATCH, len(still))}/{len(still)}", flush=True)
+                _simpan(chunk, out, label)
+            print(f"  [tr] {label} {min(i + TRANSLATE_CHUNK, len(still))}/{len(still)}",
+                  flush=True)
             save_cache()
 
-    # Rung 3: retry per baris lewat auto.
-    still = _belum()
-    if still:
-        print(f"  [tr] {len(still)} baris -> auto per baris (retry terakhir)", flush=True)
-        for n, zh in enumerate(still, 1):
-            out = ciprouter_translate([zh], CIPROUTER_MODEL_FALLBACK)
-            if _batch_ok([zh], out):
-                _simpan([zh], out, "auto")
-            if n % 5 == 0:
-                save_cache()
-        save_cache()
+    # Rung 1: llama (Cloudflare, gratis).
+    _run_rung(llama_translate, "llama")
+    # Rung 2: Gemini, model per model (kuota per model terpisah).
+    for _m in GEMINI_MODELS:
+        _run_rung(lambda chunk, _m=_m: gemini_translate(chunk, _m), _m)
+    # Rung 3: step (CipRouter, berbayar) — benteng terakhir.
+    _run_rung(lambda chunk: ciprouter_translate(chunk, STEP_MODEL), "step")
 
     for s in segs:
         zh = (s.get("text_zh") or "").strip()
@@ -376,25 +460,26 @@ def translate_segments(segs):
         if zh and not s.get("text_id"):
             failed_final.append({"start": s.get("start"), "end": s.get("end"),
                                  "text_zh": zh, "reason": "all_providers_failed"})
-    print(f"  [tr] step={stats['step']} auto={stats['auto']} "
+    print(f"  [tr] llama={stats['llama']} gemini35={stats['gemini-3.5-flash-lite']} "
+          f"gemini31={stats['gemini-3.1-flash-lite']} "
+          f"gemini-latest={stats['gemini-flash-lite-latest']} step={stats['step']} "
           f"gagal={len(failed_final)} | {done}/{len(segs)} segmen", flush=True)
     return segs, failed_final
 
 
 # ========================= tahap 2: Translate =========================
-t_tr0 = time.time()
-exts = (".mp4", ".mkv", ".webm", ".mov", ".avi")
-videos = sorted([p for p in glob.glob(os.path.join(EPISODES_DIR, "*")) if p.lower().endswith(exts)],
-                key=natural_key)[:MAX_EPISODES]
-print(f"[tr] {len(videos)} episode (maks {MAX_EPISODES}) | cache {len(_cache)} entri", flush=True)
-
-for i, vid_path in enumerate(videos, 1):
+def translate_episode(vid_path, i=None, total=None):
+    """Translate satu episode (dipakai cell ini + cell GUI Gradio).
+    Return True kalau diproses, False kalau dilewati (belum OCR).
+    Raise RuntimeError kalau ada baris yang gagal setelah semua provider
+    (daftar review ditulis ke <stem>_review.json)."""
     stem = os.path.splitext(os.path.basename(vid_path))[0]
     ep_json = os.path.join(PER_EP_DIR, f"{stem}_ocr.json")
     out_id_srt = os.path.join(PER_EP_DIR, f"{stem}_id.srt")
+    tag = f"{i}/{total} " if i is not None else ""
     if not os.path.exists(ep_json):
-        print(f"[tr] {i}/{len(videos)} {stem}: skip (belum OCR)", flush=True)
-        continue
+        print(f"[tr] {tag}{stem}: skip (belum OCR)", flush=True)
+        return False
     with open(ep_json, encoding="utf-8") as f:
         payload = json.load(f)
     segs = payload.get("segments", [])
@@ -404,7 +489,7 @@ for i, vid_path in enumerate(videos, 1):
     segs, _n_cards = drop_name_cards(segs)
     if _n_cards:
         payload["segments"] = segs
-        print(f"[tr] {i}/{len(videos)} {stem}: kartu nama dibuang: {_n_cards}", flush=True)
+        print(f"[tr] {tag}{stem}: kartu nama dibuang: {_n_cards}", flush=True)
     missing = sum(1 for s in segs if (s.get("text_zh") or "").strip()
                   and not (s.get("text_id") or "").strip())
     if not missing and os.path.exists(out_id_srt):
@@ -416,7 +501,7 @@ for i, vid_path in enumerate(videos, 1):
         if failed_final:
             review_path = os.path.join(PER_EP_DIR, f"{stem}_review.json")
             write_json_atomic(review_path, {"episode": stem, "failed": failed_final})
-            print(f"[tr] {i}/{len(videos)} {stem}: GAGAL {len(failed_final)} baris, "
+            print(f"[tr] {tag}{stem}: GAGAL {len(failed_final)} baris, "
                   f"daftar review: {review_path}", flush=True)
             raise RuntimeError(
                 f"translate gagal {len(failed_final)} baris di {stem} "
@@ -429,19 +514,19 @@ for i, vid_path in enumerate(videos, 1):
             payload["segments"] = segs
             write_json_atomic(ep_json, payload)
             write_srt(segs, out_id_srt, "text_id")
-            print(f"[tr] {i}/{len(videos)} {stem}: dinormalisasi ulang "
+            print(f"[tr] {tag}{stem}: dinormalisasi ulang "
                   f"dipotong={_nstats['trimmed']} dibuang={_nstats['dropped']} "
                   f"dibungkus={_nstats['wrapped']} dipecah={_nstats['split']}", flush=True)
         else:
-            print(f"[tr] {i}/{len(videos)} {stem}: skip ({len(segs)} segmen sudah diterjemah)", flush=True)
-        continue
-    print(f"[tr] {i}/{len(videos)} {stem}: {len(segs)} segmen, {missing} baru", flush=True)
+            print(f"[tr] {tag}{stem}: skip ({len(segs)} segmen sudah diterjemah)", flush=True)
+        return True
+    print(f"[tr] {tag}{stem}: {len(segs)} segmen, {missing} baru", flush=True)
     segs, failed_final = translate_segments(segs)
     payload["segments"] = segs
     if failed_final:
         review_path = os.path.join(PER_EP_DIR, f"{stem}_review.json")
         write_json_atomic(review_path, {"episode": stem, "failed": failed_final})
-        print(f"[tr] {i}/{len(videos)} {stem}: GAGAL {len(failed_final)} baris, "
+        print(f"[tr] {tag}{stem}: GAGAL {len(failed_final)} baris, "
               f"daftar review: {review_path}", flush=True)
         raise RuntimeError(
             f"translate gagal {len(failed_final)} baris di {stem} "
@@ -452,12 +537,23 @@ for i, vid_path in enumerate(videos, 1):
     # masalah yang bisa diperbaiki otomatis.
     segs, _nstats = normalize_segments(segs)
     payload["segments"] = segs
-    print(f"[tr] {i}/{len(videos)} {stem}: normalisasi "
+    print(f"[tr] {tag}{stem}: normalisasi "
           f"dipotong={_nstats['trimmed']} dibuang={_nstats['dropped']} "
           f"dibungkus={_nstats['wrapped']} dipecah={_nstats['split']}", flush=True)
     write_json_atomic(ep_json, payload)
     write_srt(segs, out_id_srt, "text_id")
     # Validator: tolak SRT yang tidak valid / masih berisi Mandarin
     assert_valid_segments(segs, where=f"translate {stem}")
+    return True
+
+
+t_tr0 = time.time()
+exts = (".mp4", ".mkv", ".webm", ".mov", ".avi")
+videos = sorted([p for p in glob.glob(os.path.join(EPISODES_DIR, "*")) if p.lower().endswith(exts)],
+                key=natural_key)[:MAX_EPISODES]
+print(f"[tr] {len(videos)} episode (maks {MAX_EPISODES}) | cache {len(_cache)} entri", flush=True)
+
+for i, vid_path in enumerate(videos, 1):
+    translate_episode(vid_path, i, len(videos))
 
 print(f"[tr] selesai {time.time() - t_tr0:.1f} dtk", flush=True)

@@ -1,3 +1,14 @@
+"""Cell 5 — OCR (Mandarin) dari frame hasil cell Extract.
+
+Frame dibaca dari LOCAL_DIR/frames/<stem>/chunk_XXXXXX/ (disk lokal, hasil
+cell Extract) — cell ini TIDAK lagi mengekstrak frame sendiri. Resume via
+checkpoint JSON per chunk (work/chunks/<stem>/chunk_XXXXXX.json); chunk yang
+selesai dilewati, chunk yang fingerprint-nya beda diulang.
+
+Resume level episode: kalau <stem>_ocr.json sudah ada di work/per_ep dan
+fingerprint-nya cocok, episode dilewati; kalau config berubah atau JSON
+rusak, OCR diulang.
+"""
 import glob, json, os, re, shutil, subprocess, time
 
 import numpy as np
@@ -273,19 +284,14 @@ def drop_name_cards(segs):
     return kept, dropped
 
 
-def ocr_chunk(vid_path, start, dur, out_json):
-    """Extract + OCR satu chunk, simpan checkpoint."""
-    fd = os.path.join(WORK_DIR, "frames", os.path.splitext(os.path.basename(out_json))[0])
-    shutil.rmtree(fd, ignore_errors=True)
-    os.makedirs(fd, exist_ok=True)
-
-    t0 = time.time()
-    subprocess.run(
-        ["ffmpeg", "-y", "-v", "error", "-ss", f"{start:.3f}", "-t", f"{dur:.3f}", "-i", vid_path,
-         "-vf", f"fps={FPS}", "-start_number", "0", os.path.join(fd, "f_%06d.png")],
-        check=True, capture_output=True)
-    frames = sorted(glob.glob(os.path.join(fd, "f_*.png")))
-    t_extract = time.time() - t0
+def ocr_chunk(frame_dir, start, dur, out_json):
+    """OCR satu chunk dari frame PNG hasil cell Extract (disk lokal).
+    Simpan checkpoint, return (segments, detik_ocr)."""
+    frames = sorted(glob.glob(os.path.join(frame_dir, "f_*.png")))
+    if not frames:
+        raise RuntimeError(
+            f"frame chunk {start:.0f}s tidak ada di {frame_dir} — "
+            "jalankan cell Extract dulu")
 
     engine = get_engine()
     t0 = time.time()
@@ -333,18 +339,20 @@ def ocr_chunk(vid_path, start, dur, out_json):
     write_json_atomic(out_json, {"start": start, "end": start + dur, "frames": len(frames),
                                  "fingerprint": fingerprint(), "segments": segs})
     print(f"  [ocr] chunk {start:.0f}-{start + dur:.0f}s frames={len(frames)} segmen={len(segs)} "
-          f"extract={t_extract:.1f}s ocr={t_ocr:.1f}s", flush=True)
-    shutil.rmtree(fd, ignore_errors=True)
-    return segs, t_extract, t_ocr
+          f"ocr={t_ocr:.1f}s", flush=True)
+    return segs, t_ocr
 
 
-def extract_segments(vid_path, dur):
-    """OCR per chunk dengan checkpoint; chunk selesai dilewati saat resume."""
+def ocr_segments(vid_path, dur):
+    """OCR per chunk dari frame hasil cell Extract; chunk selesai dilewati saat resume."""
+    if "frame_dir_for" not in globals():
+        raise RuntimeError(
+            "cell Extract belum dijalankan di sesi ini — jalankan cell Extract dulu")
     stem = os.path.splitext(os.path.basename(vid_path))[0]
     cdir = os.path.join(WORK_DIR, "chunks", stem)
     os.makedirs(cdir, exist_ok=True)
     fp = fingerprint()
-    segs, totals = [], {"extract": 0.0, "ocr": 0.0}
+    segs, totals = [], {"ocr": 0.0}
 
     starts, s = [], 0.0
     while s < max(dur, 0.1):
@@ -365,9 +373,8 @@ def extract_segments(vid_path, dur):
             except Exception:
                 data = None
         if data is None:
-            got, te, to = ocr_chunk(vid_path, start, cend - start, cpath)
+            got, to = ocr_chunk(frame_dir_for(stem, start), start, cend - start, cpath)
             segs.extend(got)
-            totals["extract"] += te
             totals["ocr"] += to
         else:
             print(f"  [ocr] chunk {start:.0f} sudah ada, dilewati", flush=True)
@@ -377,16 +384,13 @@ def extract_segments(vid_path, dur):
     return segs, totals
 
 
-# ========================= tahap 1: OCR =========================
-exts = (".mp4", ".mkv", ".webm", ".mov", ".avi")
-videos = sorted([p for p in glob.glob(os.path.join(EPISODES_DIR, "*")) if p.lower().endswith(exts)],
-                key=natural_key)[:MAX_EPISODES]
-print(f"[ocr] {len(videos)} episode (maks {MAX_EPISODES})", flush=True)
-
-for i, vid_path in enumerate(videos, 1):
+def ocr_episode(vid_path, i=None, total=None):
+    """OCR satu episode (dipakai cell ini + cell GUI Gradio).
+    Return (segs, dur, vw, vh)."""
     stem = os.path.splitext(os.path.basename(vid_path))[0]
     ep_json = os.path.join(PER_EP_DIR, f"{stem}_ocr.json")
     out_zh_srt = os.path.join(PER_EP_DIR, f"{stem}_zh.srt")
+    tag = f"{i}/{total} " if i is not None else ""
     if os.path.exists(ep_json):
         try:
             with open(ep_json, encoding="utf-8") as f:
@@ -394,20 +398,31 @@ for i, vid_path in enumerate(videos, 1):
             # Resume per episode: cek fingerprint konfigurasi. Kalau berubah,
             # hasil lama tidak dipakai — episode diulang dari awal.
             if _old.get("fingerprint") == fingerprint():
-                print(f"[ocr] {i}/{len(videos)} {stem}: skip (json ada, config sama)", flush=True)
-                continue
-            print(f"[ocr] {i}/{len(videos)} {stem}: config berubah, ulang OCR", flush=True)
+                print(f"[ocr] {tag}{stem}: skip (json ada, config sama)", flush=True)
+                return _old.get("segments", []), _old.get("duration", 0.0), \
+                    _old.get("width", 0), _old.get("height", 0)
+            print(f"[ocr] {tag}{stem}: config berubah, ulang OCR", flush=True)
         except Exception:
-            print(f"[ocr] {i}/{len(videos)} {stem}: json rusak, ulang OCR", flush=True)
+            print(f"[ocr] {tag}{stem}: json rusak, ulang OCR", flush=True)
     dur, vw, vh = probe(vid_path)
-    print(f"[ocr] {i}/{len(videos)} {stem} | {dur:.1f}s {vw}x{vh}", flush=True)
-    segs, totals = extract_segments(vid_path, dur)
+    print(f"[ocr] {tag}{stem} | {dur:.1f}s {vw}x{vh}", flush=True)
+    segs, totals = ocr_segments(vid_path, dur)
     write_json_atomic(ep_json, {
         "episode": stem, "video_file": os.path.basename(vid_path),
         "duration": round(dur, 3), "width": vw, "height": vh,
         "fingerprint": fingerprint(), "segments": segs})
     write_srt(segs, out_zh_srt, "text_zh")
-    print(f"[ocr] {i}/{len(videos)} {stem}: {len(segs)} segmen | "
-          f"extract={totals['extract']:.1f}s ocr={totals['ocr']:.1f}s", flush=True)
+    print(f"[ocr] {tag}{stem}: {len(segs)} segmen | ocr={totals['ocr']:.1f}s", flush=True)
+    return segs, dur, vw, vh
+
+
+# ========================= tahap 1: OCR =========================
+exts = (".mp4", ".mkv", ".webm", ".mov", ".avi")
+videos = sorted([p for p in glob.glob(os.path.join(EPISODES_DIR, "*")) if p.lower().endswith(exts)],
+                key=natural_key)[:MAX_EPISODES]
+print(f"[ocr] {len(videos)} episode (maks {MAX_EPISODES})", flush=True)
+
+for i, vid_path in enumerate(videos, 1):
+    ocr_episode(vid_path, i, len(videos))
 
 print("[ocr] selesai", flush=True)

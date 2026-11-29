@@ -65,7 +65,9 @@ Empat lapis checkpoint, aman kalau proses dimatikan kapan saja:
 4. `output/hardsub/*.mp4` yang sudah ada dilewati. Hapus file itu untuk render ulang.
 
 **Terjemah tidak boleh gagal diam-diam:** rantai translate sama dengan Colab —
-`step-3.7-flash` (batch 8) → `auto` (batch 8) → `auto` per baris. Baris yang
+`llama` → `gemini-3.5-flash-lite` → `gemini-3.1-flash-lite` →
+`gemini-flash-lite-latest` → `step-3.7-flash` (satu request per episode,
+cap 300 baris). Baris yang
 masih gagal setelah ketiganya masuk
 `output/per_episode/<episode>_review.json` dan proses berhenti dengan pesan
 gagal yang jelas. SRT Indonesia dijamin tidak berisi baris Mandarin; validator
@@ -84,8 +86,9 @@ atau baris terlalu panjang.
 | `BLUR_RADIUS` | 20 | radius blur band subtitle (dipakai mode static/dynamic) |
 | `BLUR_MODE` | "none" (profil `pc`) | `none` = tanpa blur (sama dengan Colab); `static` = 1 band; `dynamic` = box per segmen |
 | `ALWAYS_BLUR` | True | `True` = band selalu blur (OCR miss tetap tertutup); `False` = time-gate lama |
-| `CIPROUTER_BATCH` | 8 | segmen per request translate (sama dengan Colab) |
-| `CIPROUTER_TIMEOUT` | 120 | detik per request translate |
+| `TRANSLATE_CHUNK` | 300 | baris per request translate (sama dengan Colab) |
+| `TRANSLATE_TIMEOUT` | 120 | detik per request translate |
+| `TRANSLATE_RETRY_DELAY` | 8 | detik sebelum retry sekali (503/500/timeout) |
 | `PROGRESS_PCT` | 10 | print progress ffmpeg tiap N persen |
 | `CHUNK_SECONDS` | 600 | dari `suba_config.json` (`MAX_CHUNK_DURATION`) |
 
@@ -96,11 +99,12 @@ atau baris terlalu panjang.
   Kalau GPU ada tapi tidak punya NVENC (mis. T4 Colab), pengecekan ini juga menolak.
 - **Ukuran output**: hardsub ≈ 1,7x source di profil `pc` (CRF 26, tanpa blur).
   Set `MAX_OUTPUT_MB` kalau mau peringatan di log saat melewati batas.
-- **CipRouter (translate)**: batch 8 segmen per request, timeout 120 dtk, model
-  `step-3.7-flash` lalu `auto`. Endpoint bisa lambat/504; baris yang gagal
-  dilaporkan di log `[tr]` (`step=N/M`, `auto=N/M`, `gagal=N`) dan diulang
-  lewat rung berikutnya, jadi batch lambat tidak menggagalkan episode. Key
-  tidak pernah ditulis ke log.
+- **Translate (rantai free-first)**: satu request per episode (cap 300
+  baris), timeout 120 dtk, retry sekali setelah 8 dtk (503/500/timeout),
+  429 = provider down sisa sesi. Baris yang gagal dilaporkan di log `[tr]`
+  (`llama=N/M`, `gemini35=N/M`, `gemini31=N/M`, `gemini-latest=N/M`,
+  `step=N/M`, `gagal=N`) dan diulang lewat rung berikutnya, jadi batch
+  lambat tidak menggagalkan episode. Key tidak pernah ditulis ke log.
 - **Batching OCR bukan penghemat besar di CPU**: diukur ~1.0x (CPU sudah 4 core penuh).
   Batching menang di GPU. Penghemat nyata di sini dari sampling 1 fps + gate teks.
 - **Blur — tiga mode** (`--blur none|static|dynamic`, default profil `pc` = `none`):

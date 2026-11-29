@@ -18,7 +18,7 @@ tetap sama secara manual.
 2. **Whisper (cell terpisah)** — faster-whisper large-v3-turbo, bahasa Mandarin
    dikunci, untuk merapikan timing OCR dari ±1 detik ke ~0,1–0,2 detik dan
    mengisi baris yang kelewat OCR. Teks tetap dari OCR, timing dari Whisper.
-3. **Translate** — CipRouter API: step-3.7-flash dulu, gagal → auto, gagal → daftar review.
+3. **Translate** — rantai free-first: llama dulu, gagal → Gemini (3.5 → 3.1 → latest), gagal → step, gagal → daftar review.
    Cache per baris, jadi baris yang sudah diterjemah tidak diulang. **Tidak ada
    baris yang dibiarkan Mandarin di SRT Indonesia** — lihat bagian Translate.
 4. **Blur (opsional) + Burn** — default semua profil `none` (V0): subtitle ID
@@ -92,8 +92,8 @@ tanpa mengulang pekerjaan yang sudah selesai.
   dijalankan, timing dirapikan ke ~0,1–0,2 detik** (teks dari OCR, timing dari
   Whisper) dan baris yang kelewat OCR tapi terdengar di Whisper ditambahkan
   dengan penanda sumber.
-- **Baris yang gagal di semua jalur tidak dibiarkan Mandarin** — dicoba step,
-  lalu auto (batch + per baris), lalu masuk daftar review
+- **Baris yang gagal di semua jalur tidak dibiarkan Mandarin** — dicoba llama,
+  lalu Gemini (3.5 → 3.1 → latest), lalu step, lalu masuk daftar review
   (`output/per_episode/*_review.json`) kalau masih gagal. SRT Indonesia
   dijamin tidak berisi baris Mandarin yang belum diterjemah; validator SRT
   menolak hasil yang masih berisi baris seperti itu.

@@ -104,7 +104,8 @@ mau 100% tidak keluar dari mesin sendiri, jalankan di PC lokal
   di-attach (Add Data) atau slug beda → samakan `EPISODES_DIR`.
 - Whisper gagal download model → Internet belum On.
 - Translate gagal semua → cek Secrets terpasang; tanpa key, semua baris
-  masuk daftar review (rantai CipRouter: step → auto).
+  masuk daftar review (rantai free-first: llama → Gemini → step; key yang
+  dibutuhkan: CF_API_TOKEN, GEMINI_API_KEY, TIPROUTER_API_KEY).
 - Sesi mati di tengah → resume: checkpoint OCR/Whisper per chunk tersimpan
   di `/kaggle/working` (selama Persistence: Files only), jalankan ulang
   cell yang sama — fingerprint cocok = pakai checkpoint lama.
