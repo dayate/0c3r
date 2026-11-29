@@ -81,9 +81,10 @@ profiles:
     upscale: 2
     whisper_model: small
     whisper_beam: 1
-    # dynamic = 1 overlay ffmpeg per baris subtitle. Terukur 2026-11-28:
-    # 37 baris = >1 jam di i5-3550, 1 box static = ~1,1 dtk per 10 dtk video.
-    blur_mode: static
+    # none = tanpa blur, sub Indo dibakar di bawah video (MarginV 115 = 6% x 1920),
+    # sama persis dengan versi Colab (2026-11-29). static/dynamic masih ada kalau perlu.
+    # Catatan lama: dynamic = 1 overlay ffmpeg per baris, 37 baris > 1 jam di i5-3550.
+    blur_mode: none
     # 26 = ~16,6 MB per episode 158 dtk (CRF 23 = 23 MB, 28 = 13,4 MB).
     crf: 26
 

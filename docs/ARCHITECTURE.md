@@ -2,7 +2,7 @@
 
 ## Status dan batas desain
 
-Dokumen ini menerapkan keputusan MVP terbaru: Notebook Colab, Colab T4 sebagai runner GPU default, source `zh`, target `id`, SRT + hardsub, gratis dulu + LLM fallback berlapis. **Hardsub/OCR + Whisper timing masuk MVP; softsub dan Whisper-only ditunda.**
+Dokumen ini menerapkan keputusan MVP terbaru: Notebook Colab, Colab T4 sebagai runner GPU default, source `zh`, target `id`, SRT + hardsub, translate CipRouter (`step-3.7-flash` → `auto`). **Hardsub/OCR + Whisper timing masuk MVP; softsub dan Whisper-only ditunda.**
 
 Logika produk tinggal di paket Python `suba/`; notebook (jika disediakan) hanya menjadi antarmuka opsional, bukan tempat implementasi pipeline. Colab T4 adalah target yang diminta, tetapi ketersediaan GPU bergantung pada akun dan kapasitas Colab. Tidak ada asumsi bahwa T4 selalu dialokasikan.
 
@@ -22,7 +22,7 @@ Logika produk tinggal di paket Python `suba/`; notebook (jika disediakan) hanya 
 - **Colab T4:** inferensi Whisper dan OCR yang berat, serta tahapan lain yang memerlukan GPU.
 - **Sinkronisasi:** CLI mengirim input yang diperlukan dan menerima hasil/checkpoint per chunk. `/content` Colab dianggap penyimpanan sementara; checkpoint yang dibutuhkan untuk resume harus disalin ke job lokal atau lokasi persisten yang dipilih pengguna.
 - **Softsub URL:** coba dari lokal terlebih dahulu untuk menghindari ketergantungan pada IP egress Colab. Ini tidak menjamin berhasil; bila diblokir, sediakan input subtitle lokal atau lanjutkan dengan file sumber yang pengguna miliki.
-- Rahasia provider LLM/DeepL tidak boleh ditulis ke manifest/log, notebook output, atau argumen CLI yang dapat terekam. Kirim teks subtitle ke API eksternal hanya dengan konfigurasi provider yang disadari pengguna.
+- Rahasia provider LLM (CipRouter) tidak boleh ditulis ke manifest/log, notebook output, atau argumen CLI yang dapat terekam. Kirim teks subtitle ke API eksternal hanya dengan konfigurasi provider yang disadari pengguna.
 
 ## 3. Jalur 1 — Softsub
 
@@ -64,7 +64,7 @@ Ambang confidence, overlap, dan similarity adalah parameter yang perlu dituning 
 
 1. Susun segmen berurutan ke kelompok kontekstual (awal 10–20 segmen, diputus dengan batas adegan/ukuran request).
 2. Kirim ke LLM utama dengan instruksi target Indonesia, konteks dan glossary; validasi jumlah/ID keluaran agar timing tidak bergeser.
-3. Jika provider gagal, pakai DeepL fallback sesuai mode dan ketersediaan kredensial; laporkan provider yang menghasilkan teks. Jangan menelan error atau membocorkan secret.
+3. Jika provider gagal, ulangi lewat model fallback (`step-3.7-flash` → `auto`) lalu per baris; baris yang tetap gagal masuk daftar review, bukan diterjemahkan dengan provider lain. Laporkan provider yang menghasilkan teks. Jangan menelan error atau membocorkan secret.
 4. Render SRT UTF-8 dengan nomor urut, timestamp valid/monoton, tanpa overlap yang tidak disengaja. SRT adalah satu-satunya format MVP.
 
 ## 7. Job dan ketahanan

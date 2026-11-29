@@ -7,15 +7,14 @@ File ini adalah cermin untuk testing lokal, bukan sumber kebenaran.
 Alur per episode: probe -> decode frame langsung dari ffmpeg (rawvideo, tanpa PNG)
 -> OCR (ROI, gated, frame identik dilewati) + Whisper timing (model kecil,
 paralel dengan OCR) -> fusi OCR+Whisper -> dedupe jadi segmen -> translate
-(gratis dulu: DeepL -> Google -> MyMemory, sisa gagal LLM TipRouter) -> SRT zh/id
--> render hardsub (blur band subtitle + burn sub ID, satu pass).
+(sama dengan Colab: LLM CipRouter step-3.7-flash -> auto) -> SRT zh/id
+-> render hardsub (burn sub ID; blur opsional).
 
 Metode cepat (2026-11-28): frame dibaca sebagai rawvideo dari pipe, jadi tidak
 ada PNG sementara di disk; frame yang ROI-nya identik dengan frame sebelumnya
-tidak di-OCR ulang. Translate lokal: gratis dulu, sisa gagal dilempar ke
-LLM TipRouter — baris yang gagal di semua jalur membuat episode berhenti +
-review.json (SRT ID tetap tidak boleh berisi baris Mandarin). Render SENGAJA tidak diubah (libx264 veryfast
-CRF 23) supaya video output sama persis dengan versi sebelumnya.
+tidak di-OCR ulang. Translate = sama persis dengan Colab (2026-11-29): LLM
+CipRouter step-3.7-flash -> auto -> auto per baris — baris yang gagal membuat
+episode berhenti + review.json (SRT ID tetap tidak boleh berisi baris Mandarin).
 
 Whisper HANYA untuk timing, jadi model kecil ("small", beam 1/greedy) cukup —
 ~4-6x lebih cepat dari large-v3-turbo di CPU. OCR 0.5 fps (timing kasar
@@ -26,8 +25,7 @@ Output : ./output/per_episode/  ./output/hardsub/  ./output/merged/
 Kerja  : ./work/frames|chunks|cache   Log: ./log.txt
 
 Env:
-  DEEPL_API_KEY      (opsional; tanpa ini langsung Google -> MyMemory)
-  TIPROUTER_API_KEY  (opsional; tanpa ini baris gagal langsung masuk review.json)
+  TIPROUTER_API_KEY  (wajib untuk translate; tanpa ini semua baris masuk review.json)
 
 Contoh:  .venv\\Scripts\\python.exe local_pipeline.py --limit 1
          .venv\\Scripts\\python.exe local_pipeline.py --profile vm --limit 1
@@ -187,16 +185,14 @@ BLUR_PAD_Y = 0.012
 PROGRESS_PCT = 10       # print progress ffmpeg tiap N persen
 FONT_NAME = "Arial"
 
-FREE_DELAY = 0.5        # jeda antar request translator gratis
-
-# LLM fallback (TipRouter, keputusan 2026-11-28 D4): baris yang gagal di
-# semua translator gratis dilempar ke LLM batch, lalu per baris.
-# Model step-3.7-flash dulu, gagal -> auto (sama seperti rantai notebook,
-# tapi lewat gateway tiprouter.my.id, bukan api.ciprouter.com langsung).
-LLM_URL = "https://tiprouter.my.id/v1/chat/completions"
-LLM_MODELS = ["step-3.7-flash", "auto"]
-LLM_BATCH = 20          # segmen per request
-LLM_TIMEOUT = 180
+# Translate = sama persis dengan Colab (nb_new_config.py + nb_new_translate.py):
+# CipRouter API, step-3.7-flash (batch) -> auto (batch) -> auto per baris.
+# Google/NLLB DIHAPUS dari jalur ini. Key dari env TIPROUTER_API_KEY.
+CIPROUTER_URL = "https://api.ciprouter.com/v1/chat/completions"
+CIPROUTER_MODEL_PRIMARY = "step-3.7-flash"
+CIPROUTER_MODEL_FALLBACK = "auto"
+CIPROUTER_BATCH = 8     # segmen per request (sama dengan Colab)
+CIPROUTER_TIMEOUT = 120 # detik (sama dengan Colab)
 # Nama/istilah yang diganti di teks ZH SEBELUM dikirim ke LLM
 # (bukan ke teks ZH yang disimpan): model sering salah menerjemah nama
 # orang dan 闺蜜 — kasus nyata 瘟疫 diterjemah jadi "Wabah".
@@ -478,6 +474,19 @@ def _frame_shape(vid_path):
         raise RuntimeError(f"ukuran frame tidak dikenali ({n} bytes): {vid_path}")
     _SHAPE_CACHE[vid_path] = shape
     return shape
+
+
+def grab_frame(vid_path, t):
+    """Satu frame RGB (ndarray) di detik t, atau None kalau gagal."""
+    import numpy as np
+
+    w, h = _frame_shape(vid_path)
+    r = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{t:.3f}", "-i", vid_path,
+                        "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24",
+                        "pipe:1"], capture_output=True)
+    if len(r.stdout) < w * h * 3:
+        return None
+    return np.frombuffer(r.stdout[:w * h * 3], np.uint8).reshape(h, w, 3)
 
 
 def load_crop(frame):
@@ -948,8 +957,6 @@ def rescan_misses(vid_path, fused):
     0,25 dtk + upscale lebih besar (RESCAN_UPSCALE)."""
     stats = {"rescanned": 0, "recovered": 0, "still_missing": 0}
     engine = get_engine()
-    tmpd = os.path.join(WORK_DIR, "rescan")
-    os.makedirs(tmpd, exist_ok=True)
     out = []
     for s in fused:
         if s.get("source") != "asr":
@@ -973,13 +980,10 @@ def rescan_misses(vid_path, fused):
         try:
             UPSCALE = RESCAN_UPSCALE
             for t in times:
-                fp = os.path.join(tmpd, "r.png")
-                r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{t:.3f}",
-                                    "-i", vid_path, "-frames:v", "1", fp],
-                                   capture_output=True)
-                if r.returncode != 0 or not os.path.exists(fp):
+                frame = grab_frame(vid_path, t)
+                if frame is None:
                     continue
-                arr, _w, _h, cw, ch, gate = load_crop(fp)
+                arr, _w, _h, cw, ch, gate = load_crop(frame)
                 if not gate:
                     continue
                 txt, box = ocr_batch(engine, [(arr, cw, ch)])[0]
@@ -995,7 +999,6 @@ def rescan_misses(vid_path, fused):
         out.append({**s, "text_zh": best, "bbox": _merge_boxes(found[best]),
                     "source": "ocr-rescan", "conflict": False})
         stats["recovered"] += 1
-    shutil.rmtree(tmpd, ignore_errors=True)
     out.sort(key=lambda s: (float(s["start"]), float(s["end"])))
     return out, stats
 
@@ -1074,9 +1077,6 @@ def parallel_ocr_whisper(vid_path, dur, run_ocr=True, run_whisper=True):
 # ───────────────────────── translate ─────────────────────────
 _cache = {}
 _cache_prov = {}  # provider per baris cache (lihat nb_new_config.py)
-_deepl = None
-_google = None
-_mymemory = None
 
 
 def load_cache():
@@ -1100,53 +1100,53 @@ def save_cache():
     write_json_atomic(os.path.join(CACHE_DIR, "translate_cache_prov.json"), _cache_prov)
 
 
-def deepl_translate(text):
-    global _deepl
-    key = (os.environ.get("DEEPL_API_KEY") or "").strip()
+def ciprouter_translate(lines, model):
+    """Terjemah satu batch baris Mandarin -> Indonesia via CipRouter API.
+    Return list 1:1 (urutan sama) atau None kalau gagal. Gagal di sini
+    TIDAK menggagalkan episode — pemanggil mencoba model fallback, lalu
+    menulis barisnya ke review."""
+    global _CIPROUTER_KEY_WARNED
+    key = (os.environ.get("TIPROUTER_API_KEY") or "").strip()
     if not key:
+        if not _CIPROUTER_KEY_WARNED:
+            log.warning("[tr] CipRouter: TIPROUTER_API_KEY tidak ada")
+            _CIPROUTER_KEY_WARNED = True
         return None
+    lines = [apply_name_overrides(x) for x in lines]
+    user = "Terjemahkan baris-baris ini:\n" + "\n".join(
+        f"{n}. {s}" for n, s in enumerate(lines, 1))
+    payload = {"model": model,
+               "messages": [{"role": "system", "content": CIPROUTER_SYSTEM},
+                            {"role": "user", "content": user}],
+               "temperature": 0}
+    req = urllib.request.Request(
+        CIPROUTER_URL, method="POST",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json",
+                 "Authorization": f"Bearer {key}"})
     try:
-        if _deepl is None:
-            from deep_translator import DeepLTranslator
-            _deepl = DeepLTranslator(api_key=key, source="zh", target="id")
-        return _deepl.translate(text) or None
+        with urllib.request.urlopen(req, timeout=CIPROUTER_TIMEOUT) as r:
+            resp = json.loads(r.read() or b"{}")
+        content = resp["choices"][0]["message"]["content"]
     except Exception as e:
-        log.warning("DeepL gagal: %s", str(e)[:100])
+        log.warning("[tr] CipRouter %s gagal: %s: %s", model, type(e).__name__,
+                    str(e)[:100])
         return None
-
-
-def google_translate(text):
-    """Return (teks, provider) — provider 'google' atau 'mymemory'."""
-    global _google, _mymemory
-    try:
-        if _google is None:
-            from deep_translator import GoogleTranslator
-            _google = GoogleTranslator(source="zh-CN", target="id")
-        time.sleep(FREE_DELAY)
-        out = _google.translate(text)
-        if out and out.strip():
-            return out.strip(), "google"
-    except Exception:
-        pass
-    try:
-        if _mymemory is None:
-            from deep_translator import MyMemoryTranslator
-            _mymemory = MyMemoryTranslator(source="zh-CN", target="id-ID")
-        time.sleep(FREE_DELAY)
-        out = _mymemory.translate(text)
-        if out and out.strip():
-            return out.strip(), "mymemory"
-    except Exception as e:
-        log.warning("[tr] gratis gagal: %s", str(e)[:100])
-    return None, None
-
-
-def _strip_json(txt):
-    txt = txt.strip()
-    if txt.startswith("```"):
-        txt = re.sub(r"^```[a-zA-Z]*\n?", "", txt).rstrip("`").strip()
-    i, j = txt.find("["), txt.rfind("]")
-    return txt[i:j + 1] if i >= 0 and j > i else txt
+    # Parse daftar bernomor jadi list 1:1. Nomor di depan dibuang; baris
+    # tanpa nomor tetap dihitung (model kadang menghilangkan nomor).
+    # Baris pengantar membuat jumlah tidak cocok -> return None -> fallback.
+    out = []
+    for ln in content.strip().splitlines():
+        ln = ln.strip()
+        if not ln:
+            continue
+        m = re.match(r"^\d+[.)]\s*(.*)$", ln)
+        out.append(m.group(1).strip() if m else ln)
+    if len(out) != len(lines):
+        log.warning("[tr] CipRouter %s: jumlah baris tidak cocok (%d vs %d)",
+                    model, len(out), len(lines))
+        return None
+    return [str(x).strip() for x in out]
 
 
 def apply_name_overrides(text):
@@ -1159,50 +1159,15 @@ def apply_name_overrides(text):
     return text
 
 
-def llm_translate(lines, system=None):
-    """Terjemah batch lewat LLM TipRouter. Return list 1:1 atau None."""
-    api_key = (os.environ.get("TIPROUTER_API_KEY") or "").strip()
-    if not api_key:
-        return None
-    lines = [apply_name_overrides(x) for x in lines]
-    system = system or ("Kamu penerjemah subtitle drama Mandarin ke bahasa Indonesia. "
-              "Terjemahkan tiap baris secara natural dan ringkas, jangan menambah penjelasan. "
-              "Balas HANYA JSON array of string, jumlah dan urutan sama dengan input.")
-    body = {"temperature": 0.2,
-            "messages": [{"role": "system", "content": system},
-                         {"role": "user", "content": json.dumps(lines, ensure_ascii=False)}]}
-    for model in LLM_MODELS:
-        for attempt in range(2):
-            payload = dict(body, model=model)
-            req = urllib.request.Request(
-                LLM_URL, data=json.dumps(payload).encode("utf-8"),
-                headers={"Content-Type": "application/json",
-                         "Authorization": "Bearer " + api_key})
-            try:
-                with urllib.request.urlopen(req, timeout=LLM_TIMEOUT) as r:
-                    resp = json.loads(r.read().decode("utf-8"))
-                out = json.loads(_strip_json(resp["choices"][0]["message"]["content"]))
-                if isinstance(out, list) and len(out) == len(lines):
-                    return [str(x).strip() for x in out]
-                log.warning("LLM %s: jumlah baris tidak cocok", model)
-            except urllib.error.HTTPError as e:
-                log.warning("LLM %s HTTP %s", model, e.code)
-                if e.code in (429, 500, 502, 503):
-                    time.sleep(2.0 * (attempt + 1))
-                    continue
-                break
-            except Exception as e:
-                log.warning("LLM %s gagal: %s: %s", model, type(e).__name__, str(e)[:120])
-                time.sleep(1.0)
-    return None
-
-
-def llm_translate_single(text):
-    """Retry per baris lewat LLM. Return teks Indonesia atau None."""
-    out = llm_translate([text])
-    if out and out[0] and out[0] != text and not has_mandarin(out[0]):
-        return out[0]
-    return None
+# Prompt = salinan persis dari Colab (nb_new_translate.py).
+CIPROUTER_SYSTEM = (
+    "Kamu penerjemah subtitle drama Mandarin ke bahasa Indonesia. "
+    "Terjemahkan tiap baris ke bahasa Indonesia natural untuk subtitle, "
+    "jaga nama orang (韩沐宸=Han Muchen, 温薏=Wen Yi) dan 闺蜜=sahabat. "
+    "Jawab HANYA dengan daftar bernomor, satu terjemahan per baris, "
+    "tanpa penjelasan."
+)
+_CIPROUTER_KEY_WARNED = False  # True sesudah peringatan key hilang dicetak sekali
 
 
 def _clean_id(text):
@@ -1242,12 +1207,13 @@ def drop_name_cards(segs):
 
 
 def translate_segments(segs):
-    """DeepL -> Google -> MyMemory dulu, sisa gagal baru LLM TipRouter
-    (batch), lalu LLM per baris. Return (segs, failed_list).
+    """step dulu (batch), gagal -> auto (batch), gagal -> auto per baris.
+    Sama persis dengan Colab (nb_new_translate.py). Return (segs, failed_list).
 
-    Jaminan: tidak ada baris yang dibiarkan Mandarin di text_id. Baris yang
-    gagal di semua jalur masuk failed_list; process_episode menulis
-    review.json lalu menghentikan episode.
+    Jaminan: tidak ada baris yang dibiarkan Mandarin di text_id.
+    Baris yang masih gagal setelah semua fallback dikembalikan di failed_list
+    dan TIDAK ditulis ke SRT ID — pemanggil wajib menulis daftar review dan
+    berhenti dengan status gagal yang jelas.
     """
     todo = []
     n_passthrough = 0
@@ -1268,58 +1234,58 @@ def translate_segments(segs):
         else:
             todo.append(zh)
     if n_passthrough:
-        print(f"  [tr] {n_passthrough} baris non-Mandarin diteruskan apa adanya", flush=True)
+        log.info("[tr] %d baris non-Mandarin diteruskan apa adanya", n_passthrough)
 
     uniq = list(dict.fromkeys(todo))
-    stats = {"deepl": 0, "google": 0, "mymemory": 0, "llm": 0}
-    prov_of = {}
-    failed = []
-    for n, zh in enumerate(uniq, 1):
-        out = deepl_translate(zh)
-        if out and out != zh:
-            _cache[zh] = out
-            stats["deepl"] += 1
-            prov_of[zh] = "deepl"
-            _cache_prov[zh] = "deepl"
-            continue
-        out, prov = google_translate(zh)
-        if out and out != zh:
-            _cache[zh] = out
-            stats[prov] += 1
-            prov_of[zh] = prov
-            _cache_prov[zh] = prov
-        else:
-            failed.append(zh)
-        if n % 10 == 0:
-            log.info("[tr] gratis %d/%d (gagal %d)", n, len(uniq), len(failed))
-    save_cache()
+    stats = {"step": 0, "auto": 0}
 
-    if failed:
-        log.warning("[tr] %d baris -> LLM fallback", len(failed))
-        for i in range(0, len(failed), LLM_BATCH):
-            chunk = failed[i:i + LLM_BATCH]
-            out = llm_translate(chunk)
-            if out:
-                for zh, id_ in zip(chunk, out):
-                    if id_ and id_ != zh and not has_mandarin(id_):
-                        _cache[zh] = id_
-                        stats["llm"] += 1
-                        _cache_prov[zh] = "llm"
-            log.info("[tr] LLM %d/%d", min(i + LLM_BATCH, len(failed)), len(failed))
+    def _batch_ok(chunk, out):
+        return isinstance(out, list) and len(out) == len(chunk)
+
+    def _simpan(chunk, out, prov):
+        """Simpan baris yang valid dari satu batch. Return jumlah disimpan."""
+        n = 0
+        for zh, id_ in zip(chunk, out):
+            if id_ and id_ != zh and not has_mandarin(id_):
+                _cache[zh] = id_
+                stats[prov] += 1
+                _cache_prov[zh] = prov
+                n += 1
+        return n
+
+    def _belum():
+        return [zh for zh in uniq
+                if zh not in _cache or has_mandarin(_cache.get(zh, zh))]
+
+    # Rung 1: step, batch CIPROUTER_BATCH.
+    for i in range(0, len(uniq), CIPROUTER_BATCH):
+        chunk = uniq[i:i + CIPROUTER_BATCH]
+        out = ciprouter_translate(chunk, CIPROUTER_MODEL_PRIMARY)
+        if _batch_ok(chunk, out):
+            _simpan(chunk, out, "step")
+        log.info("[tr] step %d/%d", min(i + CIPROUTER_BATCH, len(uniq)), len(uniq))
+        save_cache()
+
+    # Rung 2: auto, batch — hanya baris yang belum masuk cache.
+    still = _belum()
+    if still:
+        log.warning("[tr] %d baris -> auto (fallback)", len(still))
+        for i in range(0, len(still), CIPROUTER_BATCH):
+            chunk = still[i:i + CIPROUTER_BATCH]
+            out = ciprouter_translate(chunk, CIPROUTER_MODEL_FALLBACK)
+            if _batch_ok(chunk, out):
+                _simpan(chunk, out, "auto")
+            log.info("[tr] auto %d/%d", min(i + CIPROUTER_BATCH, len(still)), len(still))
             save_cache()
 
-    # Fallback terakhir: retry per baris lewat LLM. Baris yang lolos di sini
-    # masuk cache seperti biasa.
-    still_failed = [zh for zh in failed
-                    if zh not in _cache or has_mandarin(_cache.get(zh, zh))]
-    if still_failed:
-        log.warning("[tr] %d baris -> LLM per baris (retry terakhir)", len(still_failed))
-        for n, zh in enumerate(still_failed, 1):
-            out = llm_translate_single(zh)
-            if out:
-                _cache[zh] = out
-                _cache_prov[zh] = "llm"
-                stats["llm"] += 1
+    # Rung 3: retry per baris lewat auto.
+    still = _belum()
+    if still:
+        log.warning("[tr] %d baris -> auto per baris (retry terakhir)", len(still))
+        for n, zh in enumerate(still, 1):
+            out = ciprouter_translate([zh], CIPROUTER_MODEL_FALLBACK)
+            if _batch_ok([zh], out):
+                _simpan([zh], out, "auto")
             if n % 5 == 0:
                 save_cache()
         save_cache()
@@ -1328,6 +1294,7 @@ def translate_segments(segs):
         zh = (s.get("text_zh") or "").strip()
         if zh:
             cand = _cache.get(zh)
+            # Jangan pernah menulis Mandarin ke text_id
             s["text_id"] = _clean_id(cand) if (cand and not has_mandarin(cand)) else ""
 
     done = sum(1 for s in segs if s.get("text_id"))
@@ -1336,9 +1303,8 @@ def translate_segments(segs):
                      "reason": "all_providers_failed"}
                     for s in segs
                     if (s.get("text_zh") or "").strip() and not s.get("text_id")]
-    log.info("[tr] DeepL=%d Google=%d MyMemory=%d LLM=%d gagal=%d | %d/%d segmen",
-             stats["deepl"], stats["google"], stats["mymemory"], stats["llm"],
-             len(failed_final), done, len(segs))
+    log.info("[tr] step=%d auto=%d gagal=%d | %d/%d segmen",
+             stats["step"], stats["auto"], len(failed_final), done, len(segs))
     return segs, failed_final
 
 

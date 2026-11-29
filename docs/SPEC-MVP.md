@@ -7,8 +7,9 @@
 > Inggris / Jepang, softsub, dan Whisper-only ditunda. Notebook Colab adalah
 > jalur utama; pipeline lokal hanya untuk testing. OCR diimplementasi dengan
 > RapidOCR (bukan PaddleOCR seperti tertulis di versi awal dokumen ini).
-> Terjemahan: gratis dulu, LLM fallback — bukan LLM utama seperti tertulis
-> di D6 versi awal; D6 di bawah sudah dikoreksi.
+> Terjemahan: CipRouter API (step-3.7-flash → auto), bukan translator gratis
+> dan bukan rantai DeepL/Google/MyMemory seperti tertulis di versi awal;
+> D6 di bawah sudah dikoreksi (2026-11-29: pipeline lokal ikut CipRouter).
 
 ## 1. Tujuan
 
@@ -160,7 +161,7 @@ memberi timing kata yang jauh lebih rapat.
   cell translate berhenti dengan status gagal yang jelas, bukan selesai
   diam-diam. Cell translate boleh dijalankan ulang; hanya baris di daftar
   review yang dicoba lagi, baris yang sudah sukses tidak diulang (cache).
-- Batas: DeepL request ≤40k karakter per panggilan.
+- Batas: CipRouter batch 8 segmen per request, timeout 120 detik.
 - Panjang baris: maksimum 42 karakter/baris, maksimum 2 baris, durasi tampil 1,0–7,0 detik, CPS ≤17.
 
 ## 7. Kriteria penerimaan MVP

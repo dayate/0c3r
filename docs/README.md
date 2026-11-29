@@ -1,7 +1,7 @@
 # Dokumentasi Suba
 
 > **Status:** implementasi sudah ada — hardsub lokal dan notebook Colab, blur band
-> always-on, translate gratis dulu + LLM fallback. Lihat [../README.md](../README.md)
+> opsional (default `none`), translate CipRouter (step → auto). Lihat [../README.md](../README.md)
 > untuk kondisi saat ini. Dokumen di bawah adalah catatan keputusan MVP awal.
 
 Dokumen di folder ini menjabarkan keputusan MVP dan kebutuhan teknis awal. **PRD.md di root tetap sumber konteks produk; dokumen MVP di sini mempersempit dan mengklarifikasi keputusan yang sudah diberikan pengguna.**
@@ -22,7 +22,9 @@ Dokumen di folder ini menjabarkan keputusan MVP dan kebutuhan teknis awal. **PRD
 - Runner default: Colab T4 GPU (ketersediaannya harus dicek saat sesi dibuat).
 - Source: Mandarin (`zh`) saja untuk saat ini; target: Indonesia (`id`).
 - Output: SRT + video hardsub ID.
-- Terjemahan: gratis dulu, LLM fallback berlapis, 0 baris Mandarin di SRT ID.
+- Terjemahan: CipRouter API `step-3.7-flash` → `auto` (batch 8 → per baris),
+  0 baris Mandarin di SRT ID.
+- Blur: `none` (V0) default profil `pc`; `static`/`dynamic` tetap tersedia.
 - Jalur hardsub/OCR + Whisper timing adalah MVP; softsub dan Whisper-only ditunda.
 - Job harus bisa disambung ulang setelah sesi Colab atau koneksi terputus, dengan cek fingerprint konfigurasi per episode.
 

@@ -2,6 +2,29 @@
 
 Semua perubahan penting proyek ini, terbaru dulu. Tanggal WIB.
 
+## 2026-11-29
+
+- **Translate lokal disamakan dengan Colab (CipRouter-only)**: jalur gratis
+  DeepL → Google → MyMemory dan LLM lama dihapus dari `local_pipeline.py`.
+  Sekarang `ciprouter_translate` → `step-3.7-flash` (batch 8) → `auto`
+  (batch 8) → `auto` per baris, endpoint `api.ciprouter.com`, timeout 120 dtk,
+  dengan prompt sistem yang identik dengan `nb_new_translate.py` (termasuk
+  override nama). Cache `work/cache/translate_cache.json` +
+  `translate_cache_prov.json` tetap dipakai; baris yang gagal di ketiga rung
+  masuk `*_review.json` dan episode berhenti — tidak ada baris Mandarin di
+  SRT ID. `TIPROUTER_API_KEY` kini **wajib**; `DEEPL_API_KEY` tidak dipakai lagi.
+  Run 2026-11-29 06:51: 35 batch step, 1 batch kena 504 lalu 8 baris
+  diselesaikan `auto`, hasil 37/37 segmen, gagal=0.
+- **Blur profil `pc` jadi `none`**: `profiles.yaml` memakai `blur_mode: none`
+  (sama dengan Colab V0), sub Indonesia di bawah video (`margin_v` =
+  6% tinggi = 115 px di 1920), CRF 26. `static`/`dynamic` tetap bisa dipilih
+  lewat `--blur`.
+- **Re-scan tanpa PNG**: `rescan_misses()` memakai `grab_frame()` (frame RGB
+  dari pipe ffmpeg) — tidak lagi menulis PNG sementara, dan tidak ada lagi
+  traceback `load_crop()` karena tipe argumen.
+- Tes `tests/test_render.py` disesuaikan: stub translate = `ciprouter_translate`,
+  label `TRANSLATE OK / FALLBACK / FAIL / PASSTHROUGH / NAME OVERRIDE / CLEAN`.
+
 ## 2026-11-28
 
 - **Posisi sub Indo mode V0 pindah ke bawah video**: rumus `margin_v`

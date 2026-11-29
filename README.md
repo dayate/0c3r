@@ -1,8 +1,8 @@
 # Suba
 
 Hardsub drama Mandarin ke subtitle Indonesia. OCR teks Mandarin di area subtitle,
-terjemahkan, tutup teks aslinya dengan blur, lalu bakar subtitle Indonesia ke video.
-Jalan di Colab (GPU) atau PC sendiri (CPU).
+terjemahkan, (opsional) tutup teks aslinya dengan blur, lalu bakar subtitle Indonesia
+ke video. Jalan di Colab (GPU) atau PC sendiri (CPU).
 
 **Scope saat ini (dikunci 2026-11-27): fokus Mandarin dulu.** Bahasa sumber
 Mandarin, target Indonesia. Korea / Inggris / Jepang, softsub, dan Whisper-only
@@ -21,10 +21,12 @@ tetap sama secara manual.
 3. **Translate** — CipRouter API: step-3.7-flash dulu, gagal → auto, gagal → daftar review.
    Cache per baris, jadi baris yang sudah diterjemah tidak diulang. **Tidak ada
    baris yang dibiarkan Mandarin di SRT Indonesia** — lihat bagian Translate.
-4. **Blur + Burn** — band blur dihitung dari bbox teks, lalu blur dan subtitle ID
-   dibakar dalam satu pass ffmpeg. `ALWAYS_BLUR=True` membuat band selalu blur,
-   sehingga teks Mandarin di celah yang tidak terdeteksi OCR tetap tertutup.
-   Mode blur `static` dan `dynamic` tetap tersedia sebagai opsi.
+4. **Blur (opsional) + Burn** — default semua profil `none` (V0): subtitle ID
+   dibakar di bawah video, tanpa blur (sama dengan Colab). Kalau blur dipakai,
+   band dihitung dari bbox teks lalu blur + subtitle ID dibakar dalam satu pass
+   ffmpeg; `ALWAYS_BLUR=True` membuat band selalu blur sehingga teks Mandarin di
+   celah yang tidak terdeteksi OCR tetap tertutup. Mode `static`/`dynamic`
+   tersedia lewat `--blur`.
 
 Semua tahap resumable: chunk OCR, JSON per episode, cache terjemahan, dan file hardsub
 yang sudah ada semuanya dilewati saat run ulang.

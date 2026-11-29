@@ -3,7 +3,7 @@ import json, os, subprocess, sys, tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import local_pipeline as lp
-_real_llm_translate = lp.llm_translate  # simpan sebelum tes-tes di bawah men-stub-nya
+_real_llm_translate = lp.ciprouter_translate  # simpan sebelum tes-tes di bawah men-stub-nya
 
 lp.setup_logging()
 td = tempfile.mkdtemp()
@@ -37,40 +37,47 @@ fc2, _ = lp.build_blur(segs, band, 640, 360, "static")
 assert "enable=" in fc2
 print("FILTER OK")
 
-# --- translate: gratis dulu, LLM fallback (D4) ---
+# --- translate: LLM CipRouter (sama dengan Colab), batch step ---
 lp.TR_CACHE_PATH = os.path.join(td, "cache.json")
 lp._cache.clear()
+lp._cache_prov.clear()
 calls = []
 
-def fake_free(t):
-    calls.append(t)
-    return ({"你好": "Halo", "再见": "Sampai jumpa"}.get(t, "Terjemahan"), "google")
+def fake_step(lines, model):
+    calls.append((list(lines), model))
+    return [{"你好": "Halo", "再见": "Sampai jumpa"}.get(t, "Terjemahan") for t in lines]
 
-lp.deepl_translate = lambda t: None
-lp.llm_translate = lambda lines: None
-lp.google_translate = fake_free
+lp.ciprouter_translate = fake_step
 segs2 = [{"text_zh": "你好"}, {"text_zh": "再见"}, {"text_zh": "你好"}]
 segs2, failed2 = lp.translate_segments(segs2)
 assert failed2 == [], failed2
-assert calls == ["你好", "再见"], calls
+assert calls == [(["你好", "再见"], lp.CIPROUTER_MODEL_PRIMARY)], calls
 assert segs2[0]["text_id"] == "Halo" and segs2[2]["text_id"] == "Halo"
+assert lp._cache_prov.get("你好") == "step", lp._cache_prov
 print("TRANSLATE OK")
 
-# --- translate: gagal di jalur gratis -> LLM yang ambil alih ---
+# --- translate: step gagal -> auto batch ambil alih ---
 lp._cache.clear()
-lp.google_translate = lambda t: (None, None)
-lp.llm_translate = lambda lines: ["Tes" for _ in lines]
+lp._cache_prov.clear()
+calls2 = []
+
+def fake_fallback(lines, model):
+    calls2.append(model)
+    return ["Tes" for _ in lines] if model == lp.CIPROUTER_MODEL_FALLBACK else None
+
+lp.ciprouter_translate = fake_fallback
 segs3 = [{"text_zh": "测试"}]
 segs3, failed3 = lp.translate_segments(segs3)
 assert failed3 == [], failed3
 assert segs3[0]["text_id"] == "Tes", segs3
-assert lp._cache_prov.get("测试") == "llm", lp._cache_prov
-print("TRANSLATE LLM OK")
+assert calls2 == [lp.CIPROUTER_MODEL_PRIMARY, lp.CIPROUTER_MODEL_FALLBACK], calls2
+assert lp._cache_prov.get("测试") == "auto", lp._cache_prov
+print("TRANSLATE FALLBACK OK")
 
-# --- translate: gagal di semua jalur -> masuk daftar gagal, text_id kosong ---
+# --- translate: gagal di semua rung -> masuk daftar gagal, text_id kosong ---
 lp._cache.clear()
-lp.google_translate = lambda t: (None, None)
-lp.llm_translate = lambda lines: None
+lp._cache_prov.clear()
+lp.ciprouter_translate = lambda lines, model: None
 segs4 = [{"text_zh": "你好"}]
 segs4, failed4 = lp.translate_segments(segs4)
 assert len(failed4) == 1 and failed4[0]["text_zh"] == "你好", failed4
@@ -83,19 +90,17 @@ lp._cache.clear()
 lp._cache_prov.clear()
 calls_p = []
 
-def _deepl_rec(t):
-    calls_p.append(t)
+def _step_rec(lines, model):
+    calls_p.append(list(lines))
     return None
 
-lp.deepl_translate = _deepl_rec
-lp.google_translate = lambda t: (None, None)
-lp.llm_translate = lambda lines: None
+lp.ciprouter_translate = _step_rec
 segs_p = [{"text_zh": "ALSURR 120."}, {"text_zh": "你好"}]
 segs_p, failed_p = lp.translate_segments(segs_p)
 assert len(failed_p) == 1 and failed_p[0]["text_zh"] == "你好", failed_p
 assert segs_p[0]["text_id"] == "ALSURR 120.", segs_p
 assert lp._cache_prov.get("ALSURR 120.") == "passthrough"
-assert calls_p == ["你好"], calls_p
+assert calls_p and calls_p[0] == ["你好"], calls_p
 print("TRANSLATE PASSTHROUGH OK")
 
 # --- validator SRT ---
@@ -222,7 +227,7 @@ class _FakeResp2:
     def __enter__(self): return self
     def __exit__(self, *a): return False
     def read(self):
-        return json.dumps({"choices": [{"message": {"content": '["Halo Han Muchen"]'}}]}).encode("utf-8")
+        return json.dumps({"choices": [{"message": {"content": "1. Halo Han Muchen"}}]}).encode("utf-8")
 def _fake_urlopen2(req, timeout=None):
     _seen2["data"] = req.data.decode("utf-8")
     return _FakeResp2()
@@ -231,7 +236,7 @@ _rk2 = os.environ.get("TIPROUTER_API_KEY")
 os.environ["TIPROUTER_API_KEY"] = "test-key"
 try:
     _urlreq2.urlopen = _fake_urlopen2
-    _out2 = _real_llm_translate(["韩沐宸你好"])
+    _out2 = _real_llm_translate(["韩沐宸你好"], lp.CIPROUTER_MODEL_PRIMARY)
 finally:
     _urlreq2.urlopen = _real2
     if _rk2 is None:
@@ -240,19 +245,26 @@ finally:
         os.environ["TIPROUTER_API_KEY"] = _rk2
 assert _out2 == ["Halo Han Muchen"], _out2
 assert "Han Muchen" in _seen2["data"] and "韩沐宸" not in _seen2["data"], _seen2["data"]
+# payload = sama dengan Colab: model per panggilan, temperature 0, daftar bernomor
+_seen_payload = json.loads(_seen2["data"])
+assert _seen_payload["model"] == lp.CIPROUTER_MODEL_PRIMARY, _seen_payload
+assert _seen_payload["temperature"] == 0, _seen_payload
+assert _seen_payload["messages"][0]["content"] == lp.CIPROUTER_SYSTEM, _seen_payload
+assert "1. 韩沐宸你好" not in _seen_payload["messages"][1]["content"], _seen_payload
+assert "1. Han Muchen你好" in _seen_payload["messages"][1]["content"], _seen_payload
 assert lp.apply_name_overrides("温薏和闺蜜") == "Wen Yi和sahabat"
 assert lp.apply_name_overrides("瘟疫") == "Wen Yi"
 print("TRANSLATE NAME OVERRIDE OK")
 
-# --- translate: kutip dibersihkan, tanpa polish/fallback LLM ---
+# --- translate: kutip dibersihkan ---
 lp._cache.clear()
-lp.deepl_translate = lambda t: None
-lp.google_translate = lambda t: ('"Sudah dipikirkan dengan baik"', "mymemory")
+lp._cache_prov.clear()
+lp.ciprouter_translate = lambda lines, model: ['"Sudah dipikirkan dengan baik"']
 segs5 = [{"text_zh": "我想好了"}]
 segs5, failed5 = lp.translate_segments(segs5)
 assert failed5 == [], failed5
 assert segs5[0]["text_id"] == "Sudah dipikirkan dengan baik", segs5
-print("TRANSLATE FREE ONLY OK")
+print("TRANSLATE CLEAN OK")
 
 # --- frame identik dilewati: sig sama untuk ROI yang sama ---
 import numpy as _np2
