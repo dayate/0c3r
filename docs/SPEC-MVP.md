@@ -27,21 +27,22 @@ Colab, dengan komputasi di GPU remote (Colab T4).
 | D3 | Bahasa sumber | `zh` saja untuk saat ini (Mandarin dulu) |
 | D4 | Bahasa target | `id` |
 | D5 | Format output | **SRT saja** (ASS/VTT pasca-MVP) + video hardsub ID |
-| D6 | Terjemahan | Rantai free-first (verdict 2026-11-29, teruji 300/300 di ketiga model): llama-3.3-70b (Cloudflare, gratis) → gemini-3.5-flash-lite → gemini-3.1-flash-lite → gemini-flash-lite-latest (Google, gratis) → step-3.7-flash (CipRouter, berbayar) → daftar review. Satu request per episode, cap 300 baris; retry sekali setelah 8 dtk (503/500/timeout); 429 = provider down sisa sesi; NAME_OVERRIDES diterapkan sebelum translate; mapping posisional + validasi jumlah; **tidak ada baris Mandarin yang dibiarkan di SRT ID**. Kartu nama/peran difilter, tanda kutip pembungkus dibersihkan, spasi aneh (U+202F) dinormalisasi |
+| D6 | Terjemahan | Rantai free-first (verdict 2026-11-29, teruji 300/300 di ketiga model): llama-3.3-70b (Cloudflare, gratis) → gemini-3.5-flash-lite → gemini-3.1-flash-lite → gemini-flash-lite-latest (Google, gratis) → step-3.7-flash (CipRouter, berbayar) → daftar review. Satu request per episode, cap 300 baris; retry sekali setelah 8 dtk (503/500/timeout); 429 = provider down sisa sesi; NAME_OVERRIDES diterapkan sebelum translate; mapping posisional + validasi jumlah; **tidak ada baris Mandarin yang dibiarkan di SRT ID**. Kartu nama/peran difilter, tanda kutip pembungkus dibersihkan, spasi aneh (U+202F) dinormalisasi. Log per-rung mencetak jumlah yang benar-benar tersimpan + sisa baris (bukan progress) — perbaikan 2026-11-29 setelah log lokal "llama 35/35" ternyata 0 tersimpan |
 | D7 | Jalur pipeline | **Jalur 3 (hardsub/OCR + Whisper timing) saja**; Jalur 1 softsub dan Jalur 2 Whisper-only ditunda |
-| D8 | ASR model | Semua profil `small` beam 1 (greedy) sejak 2026-11-28 (tes ep 1) — hanya untuk timing/fusi, bukan transkrip utama. Bahasa `zh` dikunci, VAD mati, temperature 0,0, word timestamp nyala |
+| D8 | ASR model | Semua profil `small` beam 1 (greedy) sejak 2026-11-28 (tes ep 1) — hanya untuk timing/fusi, bukan transkrip utama. Bahasa `zh` dikunci, word timestamp nyala. Sejak 2026-11-29: VAD nyala (`vad_filter=True`), temperature fallback `[0.0, 0.2, 0.4]`, segmen ASR dengan `no_speech_prob > 0.5` dibuang (`NO_SPEECH_MAX`, lebih ketat dari ambang internal faster-whisper 0.6 yang sering di-rescue logprob), rangkaian teks ASR sama >=3x berturut-turut dibuang kecuali yang pertama (`DROP_REPEAT_ASR=3`, helper `drop_repeat_asr()`). **VAD + temperature fallback belum teruji di audio duanju** — verifikasi di Colab (Taufik) |
 | D9 | Chunk | 600 detik, idempoten, resumable |
 | D10 | Privasi | File sumber hanya untuk pemrosesan; tidak untuk training |
 | D11 | Mesin OCR | Tergantung profil: GPU (colab/kaggle) **RapidOCR 3.x + onnxruntime-gpu** (PP-OCRv6, `out = eng(arr)`, CUDA wajib lolos assert — tes 2026-11-27: 0,62 dtk/frame, 8,4x vs CPU, teks identik); CPU (pc/vm/instabox) **rapidocr-onnxruntime 1.2.3** (3.x di CPU malah lebih lambat, 5,25 vs 2,9 dtk/frame). Engine ikut fingerprint, jadi ganti engine = checkpoint OCR lama tidak dipakai ulang |
 | D12 | Blur | `none` (V0, tanpa blur), `static` dan `dynamic` tetap tersedia sebagai opsi; default `none` sejak 2026-11-28, keputusan Taufik setelah perbandingan V0/static/box (V0 tercepat, 32,3 dtk vs static 41,2 di T4) |
-| D13 | Profil per device | Satu kode, setting per device di `profiles.yaml` (colab, kaggle, pc, vm, instabox — Termux sengaja tidak ada, tidak direkomendasikan). Notebook: pilih PROFILE di cell config, atau `build_colab_nb.py --profile kaggle` (Colab 27 cell, Kaggle 26 cell; judul section jadi markdown cell, PROFILES di cell tersendiri yang pretty-print). Lokal: `local_pipeline.py --profile pc`. Ganti profil = fingerprint berubah = cache/checkpoint lama tidak dipakai |
-| D14 | Re-scan baris hilang | Segmen Whisper-only di-OCR ulang dengan sampling rapat 0,25 dtk (interval ±0,2 dtk) + upscale 4; yang pulih jadi source=`ocr-rescan`, yang tidak pulih tetap `asr`. Parameter (`RESCAN_STEP/PAD/UPSCALE/MIN_DUR`) ikut fingerprint Whisper |
+| D13 | Profil per device | Satu kode, setting per device di `profiles.yaml` (colab, kaggle, pc, vm, instabox — Termux sengaja tidak ada, tidak direkomendasikan). Notebook: pilih PROFILE di cell config, atau `build_colab_nb.py --profile kaggle` (Colab 27 cell, Kaggle 26 cell; judul section jadi markdown cell, PROFILES di cell tersendiri yang pretty-print). Lokal: `local_pipeline.py --profile pc`. Ganti profil = fingerprint berubah = cache/checkpoint lama tidak dipakai. Sejak 2026-11-29 profil `pc` disamakan ke colab untuk OCR (min_conf 0.55, ROI y-start 0.55, upscale 3); fps 0.5 dan Whisper small beam 1 tetap |
+| D14 | Re-scan baris hilang | Segmen Whisper-only di-OCR ulang dengan sampling rapat 0,25 dtk (interval ±0,2 dtk) + upscale 4; yang pulih jadi source=`ocr-rescan`. Sejak 2026-11-29 yang tidak pulih DIBUANG dari segmen final (bukan lagi dipertahankan sebagai `asr`) dan ditulis ke file review `<stem>_review_asr.json` (`{"episode", "dropped": [{start, end, text_zh, reason: "asr_rescan_failed"}]}`); fingerprint tambah `"drop_failed_asr": 1`. Parameter (`RESCAN_STEP/PAD/UPSCALE/MIN_DUR`) ikut fingerprint Whisper |
 | D15 | Batch per sesi | 20–30 episode per sesi Colab (pola pakai, bukan kode; `MAX_EPISODES` default 200 hanya batas atas). Sesi Colab gratis punya batas waktu/GPU, jadi bagi job besar jadi beberapa sesi; checkpoint per episode + fingerprint membuat resume aman |
 | D16 | Posisi sub Indo | Mode blur (static/dynamic): sub Indo di tengah band Mandarin (blur menutupi teks aslinya). Mode `none` (V0): sub Indo di bawah video (`margin_v = vh*0.06`, y ~0,92) — karena tanpa blur teks Mandarin tetap terlihat dan posisi tengah band menimpanya (ditemukan di ep 1, 2026-11-28: margin_v=602 menimpa band 0,63–0,718) |
 | D17 | Kredit + homofon nama | Kartu kredit (`字幕by...`) dibuang di `normalize_segments` (bukan dialog) dan ikut fingerprint Whisper (`credit_filter`), supaya episode yang sudah difusi ikut dibersihkan saat re-run. Homofon nama: `瘟疫` (Whisper salah dengar `温薏`) ikut di-override jadi `Wen Yi` di `NAME_OVERRIDES` |
 | D18 | Output video | Native 1080p (`OUTPUT_720P` False sejak 2026-11-29): Colab NVENC HEVC CQ 28, lokal H.264 CRF 26 (dari `profiles.yaml`). 720p lama (sisi panjang 1280) digantikan output ukuran asli |
-| D19 | Extract cell | Episode di-copy ke disk lokal dulu (`/content/suba_local`, Drive FUSE lambat) baru frame PNG diekstrak per chunk + manifest resume; cell OCR tinggal baca frame. Cell Tuning OCR (ipywidgets) dihapus 2026-11-29 — nilai tuning tetap di `profiles.yaml` |
+| D19 | Extract cell | Episode di-copy ke disk lokal dulu (`/content/suba_local`, Drive FUSE lambat) baru frame diekstrak per chunk + manifest resume; cell OCR tinggal baca frame. Sejak 2026-11-29 frame ditulis JPG (`-q:v 2`, dulu PNG) — ukur VM: 79 frame PNG 42,5 dtk / 53 MB vs JPG 22,6 dtk / 6,4 MB (satu perintah ffmpeg); manifest tambah `"fmt": "jpg"` dan skip-check mensyaratkannya (chunk PNG lama di-extract ulang). Angka Colab + akurasi OCR JPG belum teruji (tugas Taufik, ep 1). Cell Tuning OCR (ipywidgets) dihapus 2026-11-29 — nilai tuning tetap di `profiles.yaml` |
 | D20 | GUI Gradio | Cell 10 notebook (`nb_new_gradio.py`) + `gradio_app.py` standalone PC lokal; panggil fungsi inti yang sudah ada (bukan pipeline kedua); `share=False`; job panjang di background + queue; tanpa pilihan translate (rantai fixed D6); profil + blur bisa dipilih; preview + unduh SRT ID dan MP4 hardsub |
+| D21 | Timing OCR saat konflik | OCR sumber terpercaya: saat teks OCR dan Whisper konflik (similarity < 0.5), start/end DAN teks OCR dipertahankan apa adanya — timing tidak digeser ke word timestamp Whisper (dulu digeser sampai 1,5 dtk; ep 1 Colab konfliknya 64%). Tanpa konflik, geseran timing seperti dulu. Sejak 2026-11-29 |
 
 ## 3. Ruang lingkup MVP
 
@@ -129,13 +130,15 @@ Tujuan cell ini hanya satu: **timing yang pas dan tidak miss timing**.
 OCR 0.5 fps memberi timing ±2 detik dan bisa melewatkan baris pendek. Whisper
 memberi timing kata yang jauh lebih rapat.
 
-- Model: tergantung profil — GPU (colab/kaggle) faster-whisper
-  `large-v3-turbo` beam 5; CPU (pc/vm/instabox) `small` beam 1 (greedy),
-  bahasa `zh` dikunci. Whisper hanya untuk timing, jadi model kecil sudah
+- Model: semua profil faster-whisper `small` beam 1 (greedy) sejak
+  2026-11-28 (D8), bahasa `zh` dikunci. Whisper hanya untuk timing, jadi model kecil sudah
   cukup di CPU — ~4-6x lebih cepat dari large-v3-turbo.
-- Setting yang dipakai (metode cepat 2026-11-27): `vad_filter=False`,
-  `condition_on_previous_text=False`, `temperature=0.0`, `beam_size`
-  sesuai profil (1 CPU / 5 GPU), `word_timestamps=True`.
+- Setting yang dipakai: `vad_filter=True`,
+  `condition_on_previous_text=False`, `temperature=[0.0, 0.2, 0.4]`
+  (fallback), `beam_size` 1, `word_timestamps=True`; segmen ASR dengan
+  `no_speech_prob > 0.5` dibuang, rangkaian teks ASR sama >=3x
+  berturut-turut dibuang kecuali yang pertama. **VAD + temperature
+  fallback belum teruji di audio duanju.**
 - OCR + Whisper jalan paralel di pipeline lokal (ThreadPoolExecutor); di
   Colab cell tetap berurutan karena Whisper GPU sudah cepat.
 - Audio diekstrak mono 16 kHz, diproses per chunk 600 detik yang sama dengan OCR,
@@ -144,10 +147,13 @@ memberi timing kata yang jauh lebih rapat.
 - Aturan fusi (audio dan hardsub sama-sama Mandarin, jadi teks bisa dibandingkan):
   - Teks pakai OCR, timing pakai Whisper. Start/end segmen OCR digeser ke
     word timestamp Whisper yang paling dekat, dengan batas geser wajar.
+    Kecuali saat konflik (D21): timing OCR dipertahankan apa adanya.
   - Segmen OCR yang tumpang tindih dengan beberapa segmen Whisper dipecah /
     digabung mengikuti batas Whisper.
   - Baris yang hanya ada di Whisper (OCR kelewat) ditambahkan, ditandai
-    `source: "asr"`, dan diterjemahkan seperti baris biasa.
+    `source: "asr"`, lalu di-OCR ulang (re-scan, D14): yang pulih jadi
+    `ocr-rescan`, yang tidak pulih dibuang ke `<stem>_review_asr.json`
+    dan TIDAK diterjemahkan.
   - Baris yang hanya ada di OCR dipertahankan, ditandai `source: "ocr"`.
   - Kalau teks OCR dan Whisper berbeda jauh pada waktu yang sama, segmen
     ditandai `conflict: true` dan masuk daftar review, teks OCR tetap dipakai.

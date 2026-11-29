@@ -4,6 +4,40 @@ Semua perubahan penting proyek ini, terbaru dulu. Tanggal WIB.
 
 ## 2026-11-29
 
+- **Perbaikan 6 paket pasca-run 3 (disetujui Taufik, dieksekusi + dites + push
+  hari yang sama)**:
+  1. **Log translate jujur** (notebook + lokal, paritas): log per-rung kini
+     mencetak jumlah yang benar-benar tersimpan + sisa baris; kasus
+     "llama 35/35" palsu (stats akhir llama=0) kini terbaca
+     "tersimpan 0/35 (sisa 35)".
+  2. **Extract Colab ke JPG**: frame `f_%06d.jpg` (`-q:v 2`, dulu PNG);
+     glob OCR ikut JPG; manifest tambah `"fmt": "jpg"` + skip-check
+     (chunk PNG lama di-extract ulang). Ukur VM: 79 frame PNG 42,5 dtk /
+     53 MB vs JPG 22,6 dtk / 6,4 MB. Lokal tidak kena (decode in-memory).
+  3. **Profil PC disamakan ke Colab** (`profiles.yaml`): min_conf 0.65→0.55,
+     ROI 0.62→0.55, upscale 2→3; fps 0.5 + Whisper small beam 1 tetap.
+     Fingerprint OCR berubah → run lokal berikutnya OCR ulang penuh.
+  4. **Segmen ASR gagal re-scan dibuang**: `rescan_misses` return 3-tuple
+     `(fused, stats, dropped)`; yang gagal masuk `<stem>_review_asr.json`
+     (`reason: "asr_rescan_failed"`); fingerprint tambah
+     `"drop_failed_asr": 1`. Proyeksi ep 1: Colab 41→~35, lokal 36→~30
+     segmen.
+  5. **VAD + temperature fallback + filter ASR**: `vad_filter=True`,
+     temperature `[0.0, 0.2, 0.4]`, `no_speech_prob` disimpan dan `> 0.5`
+     dibuang (`NO_SPEECH_MAX`), rangkaian teks ASR sama >=3x berturut-turut
+     dibuang kecuali yang pertama (`DROP_REPEAT_ASR=3`, helper
+     `drop_repeat_asr()`); semua ikut fingerprint. **VAD + temperature
+     fallback belum teruji di audio duanju** — verifikasi di Colab (Taufik).
+  6. **Timing OCR dipertahankan saat konflik**: fusi menghitung konflik
+     dulu; bila konflik (similarity < 0.5), start/end OCR tidak digeser ke
+     word timestamp Whisper; tanpa konflik geseran seperti dulu.
+  - Tes: `tests/test_render.py` + `tests/test_notebook_cells.py` diperbarui
+    (rescan 3-tuple, fuse konflik, fingerprint baru, drop-repeat,
+    no-speech) — keduanya exit 0. Notebook: Colab 27 cell, Kaggle 26 cell.
+  - Koreksi saat integrasi: helper `drop_repeat_asr` awalnya menyimpan 2
+    kemunculan pertama (bukan 1) — ditulis ulang berbasis grup sebelum tes
+    (tes repo sudah mengassert perilaku "simpan pertama saja").
+
 - **Verdict 5 paket (disetujui Taufik 08:52 WIB, dieksekusi + dites + push
   hari yang sama)**:
   1. **Rantai translate free-first** (notebook + lokal, paritas penuh):

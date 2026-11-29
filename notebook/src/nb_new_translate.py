@@ -429,14 +429,17 @@ def translate_segments(segs):
         if not still:
             return
         print(f"  [tr] {len(still)} baris -> {label}", flush=True)
+        n_total = 0
         for i in range(0, len(still), TRANSLATE_CHUNK):
             chunk = still[i:i + TRANSLATE_CHUNK]
             out = fn(chunk)
-            if _batch_ok(chunk, out):
-                _simpan(chunk, out, label)
-            print(f"  [tr] {label} {min(i + TRANSLATE_CHUNK, len(still))}/{len(still)}",
+            n_saved = _simpan(chunk, out, label) if _batch_ok(chunk, out) else 0
+            n_total += n_saved
+            print(f"  [tr] {label} tersimpan {n_saved}/{len(chunk)} (sisa {len(_belum())})",
                   flush=True)
             save_cache()
+        print(f"  [tr] {label} total tersimpan {n_total}/{len(still)} (sisa {len(_belum())})",
+              flush=True)
 
     # Rung 1: llama (Cloudflare, gratis).
     _run_rung(llama_translate, "llama")

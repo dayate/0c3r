@@ -392,6 +392,17 @@ assert _fstats["whisper_only"] == 1 and len(_fused) == 2, (_fstats, _fused)
 assert _fused[1]["source"] == "asr", _fused
 print("LOCAL FUSE OK")
 
+# --- fusi: konflik -> timing OCR dipertahankan, tidak digeser word-time ---
+_ocr_c = [{"start": 0.0, "end": 2.0, "text_zh": "你好", "bbox": [0.2, 0.66, 0.8, 0.72]}]
+_wh_c = [{"start": 0.5, "end": 1.5, "text": "今天天气很好",
+          "words": [{"start": 0.5, "end": 1.0, "word": "今天"},
+                    {"start": 1.0, "end": 1.5, "word": "天气很好"}]}]
+_fused_c, _fstats_c = lp.fuse_segments(_ocr_c, _wh_c)
+assert _fused_c[0]["start"] == 0.0 and _fused_c[0]["end"] == 2.0, _fused_c
+assert _fused_c[0]["conflict"] is True, _fused_c
+assert _fstats_c["conflict"] == 1 and _fstats_c["timing_fixed"] == 0, _fstats_c
+print("LOCAL FUSE CONFLICT OK")
+
 # --- re-scan target: segmen Whisper-only di-OCR ulang (stub engine) ---
 _orig_engine = lp.get_engine
 _orig_crop = lp.load_crop
@@ -412,16 +423,59 @@ _fused2 = [
     {"start": 2.0, "end": 2.6, "text_zh": "干杯", "bbox": None,
      "source": "asr", "conflict": False, "timing_unverified": False},
 ]
-_out, _rstats = lp.rescan_misses(src, _fused2)
+_out, _rstats, _dropped = lp.rescan_misses(src, _fused2)
 lp.get_engine, lp.load_crop, lp.ocr_batch = _orig_engine, _orig_crop, _orig_batch
-assert _rstats == {"rescanned": 2, "recovered": 1, "still_missing": 1}, _rstats
+assert _rstats == {"rescanned": 2, "recovered": 1, "still_missing": 1, "dropped": 1}, _rstats
 _rec = [s for s in _out if s["start"] == 1.0][0]
 assert _rec["text_zh"] == "我要睡了" and _rec["source"] == "ocr-rescan", _rec
 assert _rec["bbox"] == [0.4, 0.66, 0.6, 0.72], _rec
-_miss = [s for s in _out if s["start"] == 2.0][0]
-assert _miss["source"] == "asr" and _miss["text_zh"] == "干杯", _miss
+assert not [s for s in _out if s.get("text_zh") == "干杯"], _out
+assert [d for d in _dropped if d["text_zh"] == "干杯"
+        and d["reason"] == "asr_rescan_failed"], _dropped
 assert lp.UPSCALE == _old_up, lp.UPSCALE  # upscale dikembalikan setelah re-scan
 print("LOCAL RESCAN OK")
+
+# --- whisper: fingerprint baru (VAD + temperature fallback + drop ASR) ---
+_fp = lp._whisper_fingerprint()
+assert _fp["vad_filter"] is True, _fp
+assert _fp["temperature"] == [0.0, 0.2, 0.4], _fp
+assert _fp["no_speech_max"] == lp.NO_SPEECH_MAX == 0.5, _fp
+assert _fp["drop_repeat_asr"] == lp.DROP_REPEAT_ASR == 3, _fp
+assert _fp["drop_failed_asr"] == 1, _fp
+assert _fp["model"] == "small" and _fp["beam_size"] == 1, _fp
+print("LOCAL WHISPER FINGERPRINT OK")
+
+# --- filter ulang: teks ASR sama 3x+ berturut-turut -> simpan pertama saja ---
+_rep = [{"start": float(i), "end": float(i) + 0.9, "text": t} for i, t in enumerate(
+    ["我只想要把你弄得很快", "我只想要把你弄得很快", "我只想要把你弄得很快",
+     "我只想要把你弄得很快", "换一句", "换一句", "别的"])]
+_kept, _n_rep = lp.drop_repeat_asr(_rep)
+assert _n_rep == 3, (_n_rep, _kept)
+assert [s["text"] for s in _kept] == ["我只想要把你弄得很快", "换一句", "换一句", "别的"], _kept
+print("LOCAL DROP REPEAT ASR OK")
+
+# --- filter no_speech: segmen ASR dengan no_speech_prob > 0.5 dibuang ---
+import wave as _wave, struct as _struct
+_nswav = os.path.join(td, "nospeech.wav")
+with _wave.open(_nswav, "wb") as _wf:
+    _wf.setnchannels(1); _wf.setsampwidth(2); _wf.setframerate(16000)
+    _wf.writeframes(_struct.pack("<16000h", *([1000] * 16000)))
+class _NsModel:
+    def transcribe(self, audio, **kw):
+        assert kw.get("vad_filter") is True, kw
+        assert kw.get("temperature") == [0.0, 0.2, 0.4], kw
+        class _S:
+            def __init__(self, s, e, txt, nsp):
+                self.start, self.end, self.text = s, e, txt
+                self.words = []
+                self.avg_logprob = -0.1
+                self.no_speech_prob = nsp
+        return [_S(0.0, 1.0, "你好", 0.9), _S(1.0, 2.0, "再见", 0.4)], {}
+lp._cpu_model = None  # pastikan stub dipakai, bukan model CPU fallback
+_ns = lp._transcribe_chunk(_NsModel(), _nswav, 0.0, 1.0)
+assert len(_ns) == 1 and _ns[0]["text"] == "再见", _ns
+assert _ns[0]["no_speech_prob"] == 0.4, _ns
+print("LOCAL NO SPEECH FILTER OK")
 
 # --- paralel: OCR + Whisper jalan berbarengan, bukan antre ---
 import time as _time

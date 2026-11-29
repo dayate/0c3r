@@ -175,6 +175,14 @@ RESCAN_STEP = 0.25      # langkah sampling re-scan (detik)
 RESCAN_PAD = 0.2        # perluasan interval re-scan di kedua ujung
 RESCAN_UPSCALE = 4      # upscale re-scan (lebih besar dari UPSCALE=3)
 RESCAN_MIN_DUR = 0.2    # segmen Whisper-only lebih pendek dari ini tidak di-rescan
+WHISPER_TEMPERATURES = [0.0, 0.2, 0.4]  # fallback temperature decode
+NO_SPEECH_MAX = 0.5  # buang segmen ASR dengan no_speech_prob di atas ini
+# Decoder faster-whisper sendiri sudah membuang segmen dengan
+# no_speech_prob > 0.6 (default no_speech_threshold), TAPI segmen itu
+# diselamatkan lagi kalau avg_logprob > log_prob_threshold (-1.0, sering
+# terpenuhi) — jadi 0.5 di sini lebih ketat dan bukan no-op: menangkap
+# segmen borderline 0.5-0.6 yang lolos, biasanya halusinasi/sunyi.
+DROP_REPEAT_ASR = 3  # buang rangkaian teks ASR sama >=3x berturut-turut
 
 # Gate murah: subtitle drama putih terang. ROI tanpa pixel putih = tidak ada teks.
 # shortcut: subtitle berwarna/gelap bisa lolos gate ini (false negative) -> set False.
@@ -738,11 +746,14 @@ def _whisper_fingerprint():
         "profile": PROFILE,
         "model": WHISPER_MODEL,
         "lang": WHISPER_LANG,
-        "vad_filter": False,
+        "vad_filter": True,
         "condition_on_previous_text": False,
-        "temperature": 0.0,
+        "temperature": WHISPER_TEMPERATURES,
         "beam_size": WHISPER_BEAM,
         "word_timestamps": True,
+        "no_speech_max": NO_SPEECH_MAX,
+        "drop_repeat_asr": DROP_REPEAT_ASR,
+        "drop_failed_asr": 1,
         "chunk_seconds": CHUNK_SECONDS,
         "rescan_step": RESCAN_STEP,
         "rescan_pad": RESCAN_PAD,
@@ -846,8 +857,8 @@ def _transcribe_chunk(model, wav_path, start, dur):
         audio = _load_wav_array(tmp)
         try:
             segments, _info = model.transcribe(
-                audio, language=WHISPER_LANG, vad_filter=False,
-                condition_on_previous_text=False, temperature=0.0,
+                audio, language=WHISPER_LANG, vad_filter=True,
+                condition_on_previous_text=False, temperature=WHISPER_TEMPERATURES,
                 beam_size=WHISPER_BEAM, word_timestamps=True)
         except RuntimeError as e:
             if "cublas" not in str(e).lower() and "libcublas" not in str(e).lower():
@@ -856,11 +867,16 @@ def _transcribe_chunk(model, wav_path, start, dur):
                         "fallback ke CPU int8")
             _cpu_model = _get_model(force_cpu=True)
             segments, _info = _cpu_model.transcribe(
-                audio, language=WHISPER_LANG, vad_filter=False,
-                condition_on_previous_text=False, temperature=0.0,
+                audio, language=WHISPER_LANG, vad_filter=True,
+                condition_on_previous_text=False, temperature=WHISPER_TEMPERATURES,
                 beam_size=WHISPER_BEAM, word_timestamps=True)
         out = []
+        n_nospeech = 0
         for seg in segments:
+            nsp = float(getattr(seg, "no_speech_prob", 0.0) or 0.0)
+            if nsp > NO_SPEECH_MAX:
+                n_nospeech += 1
+                continue
             words = []
             for w in (seg.words or []):
                 words.append({"start": round(start + float(w.start), 3),
@@ -872,7 +888,11 @@ def _transcribe_chunk(model, wav_path, start, dur):
                 "text": str(seg.text).strip(),
                 "words": words,
                 "avg_logprob": float(getattr(seg, "avg_logprob", 0.0) or 0.0),
+                "no_speech_prob": nsp,
             })
+        if n_nospeech:
+            log.info("[whisper] chunk %.0fs: %d segmen dibuang "
+                     "(no_speech_prob > %s)", start, n_nospeech, NO_SPEECH_MAX)
         return out
     finally:
         if os.path.exists(tmp):
@@ -892,6 +912,10 @@ def _similarity(a, b):
 def fuse_segments(ocr_segs, whisper_segs):
     """Gabung OCR + Whisper. Return (fused, stats).
 
+    OCR sumber terpercaya; saat konflik, timing OCR dipertahankan.
+    Konflik dihitung DULU dari similarity teks, baru geseran timing
+    diterapkan — segmen konflik tidak digeser sama sekali, segmen yang
+    tidak konflik digeser ke timing kata Whisper seperti sebelumnya.
     Teks pakai OCR, timing pakai Whisper (dibatasi WHISPER_MAX_SHIFT).
     Baris yang hanya ada di Whisper ditambahkan (source="asr").
     Baris yang hanya ada di OCR dipertahankan (source="ocr").
@@ -920,8 +944,13 @@ def fuse_segments(ocr_segs, whisper_segs):
             for wd in (w.get("words") or []):
                 if _overlap(o_start, o_end, wd["start"], wd["end"]) > 0:
                     word_times.append((wd["start"], wd["end"]))
+        whisper_text = " ".join(whisper_texts).strip()
+        conflict = False
+        if whisper_text and _similarity(o.get("text_zh", ""), whisper_text) < 0.5:
+            conflict = True
+            stats["conflict"] += 1
         new_start, new_end = o_start, o_end
-        if word_times:
+        if not conflict and word_times:
             ws = min(t[0] for t in word_times)
             we = max(t[1] for t in word_times)
             new_start = max(o_start - WHISPER_MAX_SHIFT,
@@ -932,11 +961,6 @@ def fuse_segments(ocr_segs, whisper_segs):
                 new_end = new_start + 0.35
             if abs(new_start - o_start) > 0.05 or abs(new_end - o_end) > 0.05:
                 stats["timing_fixed"] += 1
-        whisper_text = " ".join(whisper_texts).strip()
-        conflict = False
-        if whisper_text and _similarity(o.get("text_zh", ""), whisper_text) < 0.5:
-            conflict = True
-            stats["conflict"] += 1
         fused.append({**o, "start": round(new_start, 3), "end": round(new_end, 3),
                       "source": "ocr", "conflict": conflict,
                       "timing_unverified": False})
@@ -961,14 +985,18 @@ def fuse_segments(ocr_segs, whisper_segs):
 def rescan_misses(vid_path, fused):
     """Re-scan target: segmen Whisper-only (suara ada, OCR tidak menemukan
     teks) di-OCR ulang dengan sampling rapat di sekitar intervalnya.
-    Return (fused_baru, stats). Segmen yang pulih jadi source="ocr-rescan"
-    (teks dari OCR, timing tetap dari Whisper); yang tidak pulih tetap
-    source="asr" seperti sebelumnya — tidak ada yang hilang.
+    Return (fused_baru, stats, dropped). Segmen yang pulih jadi
+    source="ocr-rescan" (teks dari OCR, timing tetap dari Whisper);
+    yang tidak pulih DIBUANG dari fused dan dikumpulkan ke `dropped`
+    (termasuk yang terlalu pendek untuk di-rescan, dur < RESCAN_MIN_DUR)
+    — pemanggil menulisnya ke file review `<stem>_review_asr.json`
+    supaya tidak ada baris yang hilang diam-diam.
     Kasus nyata (ep 1): 睡了 (2 karakter kecil, ~5,5 dtk) dan 干杯
     (transisi 55 dtk) lolos dari sampling 0,5 fps; upscale 3 di frame
     5,5 dtk tidak menemukan apa-apa, jadi re-scan pakai sampling rapat
     0,25 dtk + upscale lebih besar (RESCAN_UPSCALE)."""
-    stats = {"rescanned": 0, "recovered": 0, "still_missing": 0}
+    stats = {"rescanned": 0, "recovered": 0, "still_missing": 0, "dropped": 0}
+    dropped = []
     engine = get_engine()
     out = []
     for s in fused:
@@ -977,8 +1005,12 @@ def rescan_misses(vid_path, fused):
             continue
         dur_s = float(s["end"]) - float(s["start"])
         if dur_s < RESCAN_MIN_DUR:
-            out.append(s)
+            dropped.append({"start": round(float(s["start"]), 3),
+                            "end": round(float(s["end"]), 3),
+                            "text_zh": s.get("text_zh", ""),
+                            "reason": "asr_rescan_failed"})
             stats["still_missing"] += 1
+            stats["dropped"] += 1
             continue
         stats["rescanned"] += 1
         t0 = max(0.0, float(s["start"]) - RESCAN_PAD)
@@ -1005,15 +1037,52 @@ def rescan_misses(vid_path, fused):
         finally:
             UPSCALE = _old_up
         if not found:
-            out.append(s)
+            dropped.append({"start": round(float(s["start"]), 3),
+                            "end": round(float(s["end"]), 3),
+                            "text_zh": s.get("text_zh", ""),
+                            "reason": "asr_rescan_failed"})
             stats["still_missing"] += 1
+            stats["dropped"] += 1
             continue
         best = max(found.items(), key=lambda kv: len(kv[1]))[0]
         out.append({**s, "text_zh": best, "bbox": _merge_boxes(found[best]),
                     "source": "ocr-rescan", "conflict": False})
         stats["recovered"] += 1
     out.sort(key=lambda s: (float(s["start"]), float(s["end"])))
-    return out, stats
+    return out, stats, dropped
+
+
+def drop_repeat_asr(segs):
+    """Buang rangkaian teks ASR yang SAMA >= DROP_REPEAT_ASR kali
+    berturut-turut, simpan yang pertama saja.
+
+    Whisper kadang mengulang satu frasa yang sama (halusinasi) di segmen
+    berurutan. Hanya yang berurutan dan >=3x; 2x berturut-turut tetap
+    dipertahankan (bisa jadi pengulangan asli). Teks dibandingkan
+    setelah strip + normalisasi whitespace. Return (segs_baru, n_dibuang).
+    """
+    out = []
+    dropped = 0
+    i = 0
+    n = len(segs)
+    while i < n:
+        t = re.sub(r"\s+", " ", (segs[i].get("text") or "").strip())
+        j = i + 1
+        while j < n:
+            tj = re.sub(r"\s+", " ", (segs[j].get("text") or "").strip())
+            if tj and tj == t:
+                j += 1
+            else:
+                break
+        run = j - i
+        if t and run >= DROP_REPEAT_ASR:
+            # Rangkaian >=3x: simpan yang PERTAMA saja, buang sisanya.
+            out.append(segs[i])
+            dropped += run - 1
+        else:
+            out.extend(segs[i:j])
+        i = j
+    return out, dropped
 
 
 def whisper_episode(vid_path, dur):
@@ -1052,6 +1121,10 @@ def whisper_episode(vid_path, dur):
         else:
             whisper_segs.extend(data.get("segments", []))
     whisper_segs.sort(key=lambda x: float(x["start"]))
+    whisper_segs, _n_rep = drop_repeat_asr(whisper_segs)
+    if _n_rep:
+        log.info("[whisper] %s %d segmen ASR berulang (>=%dx) dibuang",
+                 stem, _n_rep, DROP_REPEAT_ASR)
     t_wh = time.time() - t0
     log.info("[whisper] %s %d segmen ASR %.1fs (model %s, beam %d)",
              stem, len(whisper_segs), t_wh, WHISPER_MODEL, WHISPER_BEAM)
@@ -1355,13 +1428,15 @@ def translate_segments(segs):
         if not still:
             return
         log.info("[tr] %d baris -> %s", len(still), label)
+        n_total = 0
         for i in range(0, len(still), TRANSLATE_CHUNK):
             chunk = still[i:i + TRANSLATE_CHUNK]
             out = fn(chunk)
-            if _batch_ok(chunk, out):
-                _simpan(chunk, out, label)
-            log.info("[tr] %s %d/%d", label, min(i + TRANSLATE_CHUNK, len(still)), len(still))
+            n_saved = _simpan(chunk, out, label) if _batch_ok(chunk, out) else 0
+            n_total += n_saved
+            log.info("[tr] %s tersimpan %d/%d (sisa %d)", label, n_saved, len(chunk), len(_belum()))
             save_cache()
+        log.info("[tr] %s total tersimpan %d/%d (sisa %d)", label, n_total, len(still), len(_belum()))
 
     # Rung 1: llama (Cloudflare, gratis).
     _run_rung(llama_translate, "llama")
@@ -1713,11 +1788,18 @@ def process_episode(vid_path, render):
             log.info("[fusi] timing diperbaiki %d, whisper-only %d, konflik %d, ocr-only %d",
                      fstats["timing_fixed"], fstats["whisper_only"],
                      fstats["conflict"], fstats["ocr_only"])
-            segs, rstats = rescan_misses(vid_path, segs)
+            segs, rstats, dropped = rescan_misses(vid_path, segs)
             if rstats["rescanned"]:
                 log.info("[rescan] %d segmen Whisper-only di-OCR ulang, pulih %d, "
-                         "tetap hilang %d", rstats["rescanned"],
-                         rstats["recovered"], rstats["still_missing"])
+                         "tetap hilang %d, dibuang %d", rstats["rescanned"],
+                         rstats["recovered"], rstats["still_missing"],
+                         rstats["dropped"])
+            if dropped:
+                review_asr_path = os.path.join(PER_EP_DIR, f"{stem}_review_asr.json")
+                write_json_atomic(review_asr_path,
+                                  {"episode": stem, "dropped": dropped})
+                log.info("[rescan] %d segmen ASR gagal re-scan dibuang, "
+                         "lihat %s", len(dropped), review_asr_path)
             payload = payload or {}
             payload["whisper_applied"] = True
             payload["whisper_fingerprint"] = _whisper_fingerprint()

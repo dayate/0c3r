@@ -285,9 +285,9 @@ def drop_name_cards(segs):
 
 
 def ocr_chunk(frame_dir, start, dur, out_json):
-    """OCR satu chunk dari frame PNG hasil cell Extract (disk lokal).
+    """OCR satu chunk dari frame JPG hasil cell Extract (disk lokal).
     Simpan checkpoint, return (segments, detik_ocr)."""
-    frames = sorted(glob.glob(os.path.join(frame_dir, "f_*.png")))
+    frames = sorted(glob.glob(os.path.join(frame_dir, "f_*.jpg")))
     if not frames:
         raise RuntimeError(
             f"frame chunk {start:.0f}s tidak ada di {frame_dir} — "

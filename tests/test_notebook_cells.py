@@ -88,7 +88,7 @@ def _fixture_jpg(name):
     return _out
 
 # OCR 3.x di frame asli (fixture frame43 episode 1, detik 43): harus baca 韩沐宸.
-# Harness pakai profil pc (ROI 0.05/0.62, MIN_CONF 0.65, UPSCALE 2) -> use_cuda
+# Harness pakai profil pc (ROI 0.05/0.55, MIN_CONF 0.55, UPSCALE 3 — disamakan ke colab 2026-11-29) -> use_cuda
 # False, jadi engine 3.x jalan di CPU (lambat di VM, tapi formatnya sama).
 import importlib.util as _ilu3
 if _ilu3.find_spec("rapidocr") is not None:
@@ -136,6 +136,17 @@ assert _fused[0]["start"] == 0.2 and _fused[0]["end"] == 1.8, _fused
 assert _stats["whisper_only"] == 1 and len(_fused) == 2, (_stats, _fused)
 print("CELL WHISPER FUSE OK")
 
+# Fusi: konflik -> timing OCR dipertahankan, tidak digeser word-time.
+_ocr_c = [{"start": 0.0, "end": 2.0, "text_zh": "你好", "bbox": [0.2, 0.66, 0.8, 0.72]}]
+_wh_c = [{"start": 0.5, "end": 1.5, "text": "今天天气很好",
+          "words": [{"start": 0.5, "end": 1.0, "word": "今天"},
+                    {"start": 1.0, "end": 1.5, "word": "天气很好"}]}]
+_fused_c, _stats_c = g["fuse_segments"](_ocr_c, _wh_c)
+assert _fused_c[0]["start"] == 0.0 and _fused_c[0]["end"] == 2.0, _fused_c
+assert _fused_c[0]["conflict"] is True, _fused_c
+assert _stats_c["conflict"] == 1 and _stats_c["timing_fixed"] == 0, _stats_c
+print("CELL WHISPER FUSE CONFLICT OK")
+
 # Re-scan target: segmen Whisper-only di-OCR ulang dengan sampling rapat.
 # Stub engine OCR (tanpa RapidOCR): frame ke-2 menemukan teks, sisanya kosong.
 assert callable(g["rescan_misses"]), "fungsi re-scan tidak terdefinisi"
@@ -162,17 +173,37 @@ _fused2 = [
     {"start": 2.8, "end": 2.9, "text_zh": "啊", "bbox": None,
      "source": "asr", "conflict": False, "timing_unverified": False},
 ]
-_out, _rstats = g["rescan_misses"](vid, _fused2)
+_out, _rstats, _dropped = g["rescan_misses"](vid, _fused2)
 g["get_engine"], g["load_crop"], g["ocr_batch"], g["_merge_boxes"] = (
     _orig_engine, _orig_crop, _orig_batch, _orig_merge)
-assert _rstats == {"rescanned": 2, "recovered": 1, "still_missing": 2}, _rstats
+assert _rstats == {"rescanned": 2, "recovered": 1, "still_missing": 2, "dropped": 2}, _rstats
 _rec = [s for s in _out if s["start"] == 1.0][0]
 assert _rec["text_zh"] == "我要睡了" and _rec["source"] == "ocr-rescan", _rec
 assert _rec["bbox"] == [0.4, 0.66, 0.6, 0.72], _rec
-_miss = [s for s in _out if s["start"] == 2.0][0]
-assert _miss["source"] == "asr" and _miss["text_zh"] == "干杯", _miss
+assert not [s for s in _out if s.get("text_zh") in ("干杯", "啊")], _out
+assert {d["text_zh"] for d in _dropped} == {"干杯", "啊"}, _dropped
+assert all(d["reason"] == "asr_rescan_failed" for d in _dropped), _dropped
 assert g["UPSCALE"] == _old_up, g["UPSCALE"]  # upscale dikembalikan setelah re-scan
 print("CELL WHISPER RESCAN OK")
+
+# Fingerprint baru (VAD + temperature fallback + drop ASR).
+_fp = g["_whisper_fingerprint"]()
+assert _fp["vad_filter"] is True, _fp
+assert _fp["temperature"] == [0.0, 0.2, 0.4], _fp
+assert _fp["no_speech_max"] == g["NO_SPEECH_MAX"] == 0.5, _fp
+assert _fp["drop_repeat_asr"] == g["DROP_REPEAT_ASR"] == 3, _fp
+assert _fp["drop_failed_asr"] == 1, _fp
+assert _fp["model"] == "small" and _fp["beam_size"] == 1, _fp
+print("CELL WHISPER FINGERPRINT OK")
+
+# Filter ulang: teks ASR sama 3x+ berturut-turut -> simpan pertama saja.
+_rep = [{"start": float(i), "end": float(i) + 0.9, "text": t} for i, t in enumerate(
+    ["我只想要把你弄得很快", "我只想要把你弄得很快", "我只想要把你弄得很快",
+     "我只想要把你弄得很快", "换一句", "换一句", "别的"])]
+_kept, _n_rep = g["drop_repeat_asr"](_rep)
+assert _n_rep == 3, (_n_rep, _kept)
+assert [s["text"] for s in _kept] == ["我只想要把你弄得很快", "换一句", "换一句", "别的"], _kept
+print("CELL DROP REPEAT ASR OK")
 
 # _load_wav_array: WAV 16k mono -> float32, tanpa lewat PyAV decode_audio
 # (faster-whisper 1.2.1 + PyAV 19 crash di av.open metadata_errors)
@@ -210,6 +241,25 @@ _got = g["_transcribe_chunk"](_GpuModel(), _fwav, 0.0, 1.0)
 assert len(_got) == 1 and _got[0]["text"] == "你好", _got
 assert g["_cpu_model"] is not None
 print("CELL WHISPER CUBLAS FALLBACK OK")
+
+# Filter no_speech: segmen ASR dengan no_speech_prob > 0.5 dibuang,
+# yang <= 0.5 lolos dan menyimpan nilainya.
+class _NsModel:
+    def transcribe(self, audio, **kw):
+        assert kw.get("vad_filter") is True, kw
+        assert kw.get("temperature") == [0.0, 0.2, 0.4], kw
+        class _S:
+            def __init__(self, s, e, txt, nsp):
+                self.start, self.end, self.text = s, e, txt
+                self.words = []
+                self.avg_logprob = -0.1
+                self.no_speech_prob = nsp
+        return [_S(0.0, 1.0, "你好", 0.9), _S(1.0, 2.0, "再见", 0.4)], {}
+g["_cpu_model"] = None  # tes fallback di atas mengisi ini; reset supaya stub dipakai
+_ns = g["_transcribe_chunk"](_NsModel(), _fwav, 0.0, 1.0)
+assert len(_ns) == 1 and _ns[0]["text"] == "再见", _ns
+assert _ns[0]["no_speech_prob"] == 0.4, _ns
+print("CELL NO SPEECH FILTER OK")
 
 # Validator cadangan: cell Translate jalan tanpa cell 3b tetap punya validator
 g2 = dict(g)

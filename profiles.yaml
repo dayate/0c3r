@@ -80,9 +80,9 @@ profiles:
     episodes_dir: input
     base_out_dir: output
     fps: 0.5
-    roi: [0.05, 0.62, 0.95, 0.93]
-    min_conf: 0.65
-    upscale: 2
+    roi: [0.05, 0.55, 0.95, 0.93]
+    min_conf: 0.55
+    upscale: 3
     whisper_model: small
     whisper_beam: 1
     # none = tanpa blur, sub Indo dibakar di bawah video (MarginV 115 = 6% x 1920),

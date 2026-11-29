@@ -1,4 +1,4 @@
-"""Cell 4 — Extract (copy ke disk lokal + frame PNG).
+"""Cell 4 — Extract (copy ke disk lokal + frame JPG).
 
 Tujuan: frame untuk OCR dibaca dari disk lokal, bukan dari mount
 Drive/Kaggle (FUSE). Episode dibaca dari Drive itu lambat (extract ep 1:
@@ -10,9 +10,9 @@ tulis frame juga cepat.
 Cell ini jalan sebelum cell OCR. Output per episode:
 - LOCAL_DIR/episodes/<nama>.mp4 — salinan episode (di-skip kalau sudah ada
   dengan ukuran sama).
-- LOCAL_DIR/frames/<stem>/chunk_000000/f_000001.png ... — frame per chunk.
+- LOCAL_DIR/frames/<stem>/chunk_000000/f_000001.jpg ... — frame per chunk.
 - LOCAL_DIR/frames/<stem>/chunk_000000/manifest.json — resume: chunk yang
-  manifest-nya sudah ada (fps sama) dilewati saat re-run.
+  manifest-nya sudah ada (fps sama + fmt jpg) dilewati saat re-run.
 Frame tetap di disk lokal setelah cell selesai (tidak dihapus) supaya cell
 OCR bisa diulang tanpa extract ulang.
 """
@@ -75,17 +75,18 @@ def extract_chunk(local_vid, start, dur, frame_dir):
     t0 = time.time()
     subprocess.run(
         ["ffmpeg", "-y", "-v", "error", "-ss", f"{start:.3f}", "-t", f"{dur:.3f}", "-i", local_vid,
-         "-vf", f"fps={FPS}", "-start_number", "0", os.path.join(frame_dir, "f_%06d.png")],
+         "-vf", f"fps={FPS}", "-start_number", "0", "-q:v", "2",
+         os.path.join(frame_dir, "f_%06d.jpg")],
         check=True, capture_output=True)
-    frames = sorted(glob.glob(os.path.join(frame_dir, "f_*.png")))
+    frames = sorted(glob.glob(os.path.join(frame_dir, "f_*.jpg")))
     write_json_atomic(os.path.join(frame_dir, "manifest.json"),
-                      {"start": start, "dur": dur, "fps": FPS, "frames": len(frames)})
+                      {"start": start, "dur": dur, "fps": FPS, "fmt": "jpg", "frames": len(frames)})
     return len(frames), time.time() - t0
 
 
 def extract_frames(vid_path, dur):
     """Copy episode ke disk lokal + extract frame per chunk.
-    Chunk yang manifest-nya sudah ada (fps sama) dilewati saat re-run.
+    Chunk yang manifest-nya sudah ada (fps sama + fmt jpg) dilewati saat re-run.
     Return (local_vid, totals)."""
     local_vid = copy_episode_to_local(vid_path)
     stem = os.path.splitext(os.path.basename(vid_path))[0]
@@ -103,7 +104,7 @@ def extract_frames(vid_path, dur):
             try:
                 with open(manifest, encoding="utf-8") as f:
                     data = json.load(f)
-                if data.get("fps") != FPS:
+                if data.get("fps") != FPS or data.get("fmt") != "jpg":
                     data = None
             except Exception:
                 data = None
