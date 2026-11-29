@@ -3,6 +3,12 @@ import re as _re
 
 from tqdm.auto import tqdm
 
+# dlog didefinisikan cell debug log (3c, jalan sebelum cell ini); fallback
+# no-op kalau cell itu belum jalan, supaya cell ini tetap bisa jalan sendiri.
+if "dlog" not in globals():
+    def dlog(msg):
+        return None
+
 
 def is_name_card(text, bbox):
     """True kalau segmen ini kartu nama/peran, bukan dialog (lihat OCR)."""
@@ -171,8 +177,10 @@ if "assert_valid_segments" not in globals() or "normalize_segments" not in globa
         return True
 
 # ========================= ffmpeg progress =========================
-def run_ffmpeg(cmd, dur, tag):
-    """Jalankan ffmpeg (cmd sudah termasuk output), print progress tiap PROGRESS_PCT%."""
+def run_ffmpeg(cmd, dur, tag, bar=None, stem=""):
+    """Jalankan ffmpeg (cmd sudah termasuk output), log progress tiap PROGRESS_PCT%.
+    Detail progress hanya ke file log (dlog); bar diperbarui live lewat
+    postfix (episode, persen, detik)."""
     full = cmd[:-1] + ["-progress", "pipe:1", "-nostats", cmd[-1]]
     t0 = time.time()
     p = subprocess.Popen(full, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -187,7 +195,10 @@ def run_ffmpeg(cmd, dur, tag):
         except ValueError:
             continue
         if dur > 0 and sec * 100 / dur >= nxt:
-            print(f"  [{tag}] {min(100, int(sec * 100 / dur))}% ({sec:.1f}s)", flush=True)
+            _pct = min(100, int(sec * 100 / dur))
+            dlog(f"  [{tag}] {_pct}% ({sec:.1f}s)")
+            if bar is not None:
+                bar.set_postfix_str(f"{stem} {_pct}% {sec:.1f}s")
             nxt += step
     err = (p.stderr.read() or "").strip()
     p.wait()
@@ -357,17 +368,18 @@ def subtitle_margin_v(mode, band, vw, vh, font_size):
     return max(8, int(round((1 - center_y) * vh - font_size * 0.55)))
 
 
-def render_hardsub(vid_path, out_mp4, segs, vw, vh, mode=None):
+def render_hardsub(vid_path, out_mp4, segs, vw, vh, mode=None, bar=None, stem=""):
     mode = mode or BLUR_MODE
+    stem = stem or os.path.splitext(os.path.basename(vid_path))[0]
     out_size = output_size(vw, vh)
-    print("  [render] ukuran output "
-          + (f"{out_size[0]}x{out_size[1]}" if out_size else "asli"), flush=True)
+    dlog("  [render] ukuran output "
+         + (f"{out_size[0]}x{out_size[1]}" if out_size else "asli"))
     use_nvenc = has_nvenc()
     dur = probe(vid_path)[0]
     band = compute_band(segs, vh)
-    print(f"  [blur] band={tuple(round(v, 3) for v in band) if band else None} mode={mode} "
-          f"segmen={sum(1 for s in segs if s.get('bbox'))} radius={BLUR_RADIUS} "
-          f"always={ALWAYS_BLUR}", flush=True)
+    dlog(f"  [blur] band={tuple(round(v, 3) for v in band) if band else None} mode={mode} "
+         f"segmen={sum(1 for s in segs if s.get('bbox'))} radius={BLUR_RADIUS} "
+         f"always={ALWAYS_BLUR}")
 
     font_size = max(20, round(vw * 0.042))
     margin_v = subtitle_margin_v(mode, band, vw, vh, font_size)
@@ -375,11 +387,11 @@ def render_hardsub(vid_path, out_mp4, segs, vw, vh, mode=None):
     ass_path = os.path.join(WORK_DIR, os.path.splitext(os.path.basename(out_mp4))[0] + ".ass")
     write_ass(segs, ass_path, vw, vh, font_size, margin_v)
     nsub = sum(1 for s in segs if (s.get("text_id") or "").strip())
-    print(f"  [sub] {nsub} baris font={font_size} margin_v={margin_v}", flush=True)
+    dlog(f"  [sub] {nsub} baris font={font_size} margin_v={margin_v}")
     sub = f"ass=filename='{_sub_path(ass_path)}'"
 
     if mode == "none":
-        print("  [blur] mode=none, tanpa blur (V0)", flush=True)
+        dlog("  [blur] mode=none, tanpa blur (V0)")
         blur_prefix, bg_label = None, None
     else:
         blur_prefix, bg_label = build_blur(segs, band, vw, vh, mode) if band else (None, None)
@@ -395,9 +407,9 @@ def render_hardsub(vid_path, out_mp4, segs, vw, vh, mode=None):
     else:
         if mode != "none":
             if band:
-                print("  [blur] build_blur gagal, fallback tanpa blur", flush=True)
+                dlog("  [blur] build_blur gagal, fallback tanpa blur")
             else:
-                print("  [blur] tidak ada bbox teks, blur dilewati", flush=True)
+                dlog("  [blur] tidak ada bbox teks, blur dilewati")
         vf = f"{sub},scale={out_size[0]}:{out_size[1]}" if out_size else sub
         cmd = ["ffmpeg", "-y", "-v", "error", "-i", vid_path, "-vf", vf, "-map", "0:v:0",
                "-map", "0:a?", "-c:a", "copy"]
@@ -409,19 +421,22 @@ def render_hardsub(vid_path, out_mp4, segs, vw, vh, mode=None):
 
     for enc in variants:
         full = cmd + enc + ["-movflags", "+faststart", out_mp4]
-        print(f"  [render] enc={enc[1]}", flush=True)
-        rc, err, t_enc = run_ffmpeg(full, dur, "render")
+        dlog(f"  [render] enc={enc[1]}")
+        if bar is not None:
+            bar.set_postfix_str(f"{stem} {enc[1]}")
+        rc, err, t_enc = run_ffmpeg(full, dur, "render", bar=bar, stem=stem)
         if rc == 0 and os.path.exists(out_mp4) and os.path.getsize(out_mp4) > 0:
-            print(f"  [render] OK {t_enc:.1f}s ({os.path.getsize(out_mp4) / 1048576:.1f} MB)",
-                  flush=True)
+            dlog(f"  [render] OK {t_enc:.1f}s ({os.path.getsize(out_mp4) / 1048576:.1f} MB)")
+            if bar is not None:
+                bar.set_postfix_str(f"{stem} OK {os.path.getsize(out_mp4) / 1048576:.1f} MB {t_enc:.1f}s")
             return enc[1], t_enc
-        print(f"  [render] {enc[1]} gagal: {err[-300:]}", flush=True)
+        dlog(f"  [render] {enc[1]} gagal: {err[-300:]}")
         if os.path.exists(out_mp4):
             os.remove(out_mp4)
     raise RuntimeError("semua encoder gagal")
 
 
-def render_episode(vid_path, i=None, total=None):
+def render_episode(vid_path, i=None, total=None, bar=None):
     """Render hardsub satu episode (dipakai cell ini + cell GUI Gradio).
     Return (encoder, detik) kalau dirender, None kalau dilewati
     (belum OCR / hardsub sudah ada)."""
@@ -430,10 +445,14 @@ def render_episode(vid_path, i=None, total=None):
     out_hard_mp4 = os.path.join(HARDSUB_EP_DIR, f"{stem}_id_hardsub.mp4")
     tag = f"{i}/{total} " if i is not None else ""
     if not os.path.exists(ep_json):
-        print(f"[render] {tag}{stem}: skip (belum OCR)", flush=True)
+        dlog(f"[render] {tag}{stem}: skip (belum OCR)")
+        if bar is not None:
+            bar.set_postfix_str(f"{stem} skip")
         return None
     if os.path.exists(out_hard_mp4):
-        print(f"[render] {tag}{stem}: skip (hardsub ada)", flush=True)
+        dlog(f"[render] {tag}{stem}: skip (hardsub ada)")
+        if bar is not None:
+            bar.set_postfix_str(f"{stem} skip")
         return None
     with open(ep_json, encoding="utf-8") as f:
         payload = json.load(f)
@@ -445,19 +464,31 @@ def render_episode(vid_path, i=None, total=None):
     segs, _nstats = normalize_segments(segs)
     assert_valid_segments(segs, where=f"render {stem}")
     dur, vw, vh = probe(vid_path)
-    print(f"[render] {tag}{stem} | {dur:.1f}s {vw}x{vh} {len(segs)} segmen", flush=True)
-    enc, t_render = render_hardsub(vid_path, out_hard_mp4, segs, vw, vh)
-    print(f"[render] {tag}{stem}: OK enc={enc} {t_render:.1f}s", flush=True)
+    dlog(f"[render] {tag}{stem} | {dur:.1f}s {vw}x{vh} {len(segs)} segmen")
+    if bar is not None:
+        bar.set_postfix_str(f"{stem} {dur:.0f}s")
+    enc, t_render = render_hardsub(vid_path, out_hard_mp4, segs, vw, vh, bar=bar, stem=stem)
+    dlog(f"[render] {tag}{stem}: OK enc={enc} {t_render:.1f}s")
+    if bar is not None:
+        bar.set_postfix_str(f"{stem} OK {enc} {t_render:.1f}s")
     return enc, t_render
 
 
 exts = (".mp4", ".mkv", ".webm", ".mov", ".avi")
 videos = sorted([p for p in glob.glob(os.path.join(EPISODES_DIR, "*")) if p.lower().endswith(exts)],
                 key=natural_key)[:MAX_EPISODES]
-print(f"[render] {len(videos)} episode (maks {MAX_EPISODES})", flush=True)
+dlog(f"[render] {len(videos)} episode (maks {MAX_EPISODES})")
 
 t_all = time.time()
-for i, vid_path in enumerate(tqdm(videos, desc="[render]", total=len(videos)), 1):
-    render_episode(vid_path, i, len(videos))
+_n_rn_proc = 0
+_n_rn_skip = 0
+_rn_bar = tqdm(videos, desc="[render]", total=len(videos))
+for i, vid_path in enumerate(_rn_bar, 1):
+    _rn_bar.set_postfix_str(os.path.basename(vid_path))
+    if render_episode(vid_path, i, len(videos), bar=_rn_bar) is not None:
+        _n_rn_proc += 1
+    else:
+        _n_rn_skip += 1
 
-print(f"[render] selesai dalam {(time.time() - t_all) / 60:.1f} menit", flush=True)
+print(f"[render] selesai: {_n_rn_proc} dirender, {_n_rn_skip} dilewati, "
+      f"{(time.time() - t_all) / 60:.1f} menit", flush=True)

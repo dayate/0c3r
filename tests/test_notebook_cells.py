@@ -65,6 +65,16 @@ _manifest = os.path.join(g["frame_dir_for"](stem, 0), "manifest.json")
 assert json.load(open(_manifest, encoding="utf-8"))["frames"] == 3
 _local_vid2, _tot2 = g["extract_frames"](vid, _dur)  # resume: manifest sudah ada
 assert _tot2["frames"] == 3 and _tot2["extract"] == 0.0, _tot2
+# Progress dynamic (2026-11-30): detail per chunk HANYA ke file log (dlog),
+# bukan print ke stdout — panggil extract_frames di bawah resume sambil
+# menangkap stdout: tidak boleh ada baris "[extract] chunk" di output.
+import contextlib as _ctx_cap, io as _io_cap
+_buf_cap = _io_cap.StringIO()
+with _ctx_cap.redirect_stdout(_buf_cap):
+    _local_vid3, _tot3 = g["extract_frames"](vid, _dur)
+assert _tot3["frames"] == 3 and _tot3["extract"] == 0.0, _tot3
+assert "[extract] chunk" not in _buf_cap.getvalue(), _buf_cap.getvalue()
+print("CELL EXTRACT DLOG OK")
 assert g["frame_dir_for"](stem, 0).startswith(g["LOCAL_DIR"])
 _lv, _d, _w, _h = g["extract_episode"](vid)
 assert _lv == _loc and _d == _dur and (_w, _h) == (640, 360)
@@ -487,8 +497,12 @@ g["gemini_translate"] = _fake_gemini_ok
 g["ciprouter_translate"] = _fake_step_ok
 _segs_c = [{"start": 0.5, "end": 1.5, "text_zh": "你好"},
            {"start": 2.0, "end": 2.8, "text_zh": "再见"}]
-_segs_c, _failed_c = g["translate_segments"](_segs_c)
+_buf_tr = _io_cap.StringIO()
+with _ctx_cap.redirect_stdout(_buf_tr):
+    _segs_c, _failed_c = g["translate_segments"](_segs_c)
 assert _failed_c == [], _failed_c
+assert "[tr]" not in _buf_tr.getvalue(), _buf_tr.getvalue()
+print("CELL TRANSLATE DLOG OK")
 assert [_s["text_id"] for _s in _segs_c] == ["Halo", "Sampai jumpa"], _segs_c
 assert g["_cache_prov"].get("你好") == "llama", g["_cache_prov"]
 assert _calls_chain["llama"] == [["你好", "再见"]], _calls_chain
@@ -850,6 +864,22 @@ for _prof, _out in (("colab", "colab-suba-hardsub-v2.ipynb"),
     assert any("_strip_ansi" in s for s in _srcs), "strip ANSI hilang di cell debug log"
     assert any("def _extract_skip" in s for s in _srcs), "skip extract hilang"
     assert any("_silence_rapidocr" in s for s in _srcs), "silence RapidOCR hilang"
+    # Progress dynamic + dlog (2026-11-30): tiap cell stage hanya punya SATU
+    # print (ringkasan akhir "[stage] selesai ..."); detail per-item lewat
+    # dlog (file log saja, format baris sama seperti print lama) dan bar
+    # di-update live lewat set_postfix_str. tqdm.write TIDAK dipakai untuk
+    # detail (tetap print ke stdout dan membanjiri output).
+    import re as _re_src
+    _stage_srcs = [s for s in _srcs if "from tqdm.auto import tqdm" in s]
+    assert len(_stage_srcs) == 5, len(_stage_srcs)
+    for _ss in _stage_srcs:
+        assert len(_re_src.findall(r"(?<![A-Za-z0-9_])print\(", _ss)) == 1, \
+            "cell stage harus punya tepat 1 print (ringkasan): " + _ss[:80]
+        assert "selesai" in _ss, "ringkasan akhir hilang di cell stage"
+        assert "dlog(" in _ss, "dlog hilang di cell stage"
+        assert "dlog(f\"  [" in _ss, "baris detail dlog (format lama) hilang"
+        assert "set_postfix_str" in _ss, "bar tidak di-update live (set_postfix_str)"
+        assert "tqdm.write" not in _ss, "tqdm.write tidak boleh dipakai untuk detail"
     if _prof == "colab":
         assert "nvidia-cudnn-cu13" in _install_src and "nvidia-cublas-cu12" in _install_src
         # cudnn-cu12 tidak boleh ada di BARIS pip (komentar boleh menyebutnya
@@ -958,3 +988,38 @@ _dbg_ns2 = {"__name__": "__main__"}
 exec(compile(_dbg_src, "debug_log", "exec"), _dbg_ns2)
 assert sys.stdout is _dbg_stdout and _dbg_ns2.get("_LOG_PATH") is None
 print("CELL DEBUG LOG OK")
+
+
+# dlog (2026-11-30): detail ke file log SAJA, tidak tampil di notebook.
+# Exec cell debug di namespace baru; alihkan stream tee ke StringIO supaya
+# terlihat apa yang akan tampil di notebook, lalu panggil dlog.
+import io as _io_dbg
+_dbg_dir3 = os.path.join(td, "debug_log3")
+os.makedirs(_dbg_dir3, exist_ok=True)
+_dbg_ns3 = {"__name__": "__main__", "BASE_OUT_DIR": _dbg_dir3}
+_dbg_stdout3, _dbg_stderr3 = sys.stdout, sys.stderr
+try:
+    exec(compile(_dbg_src, "debug_log", "exec"), _dbg_ns3)
+    _log3 = os.path.join(_dbg_dir3, "log-colab.txt")
+    assert callable(_dbg_ns3["dlog"]), "dlog tidak terdefinisi"
+    _tee3 = sys.stdout
+    _buf3 = _io_dbg.StringIO()
+    _tee3._stream = _buf3
+    try:
+        _dbg_ns3["dlog"]("[extract] chunk 0-600s frames=10 1.2s")
+        _dbg_ns3["dlog"]("\x1b[32m[ocr] hijau\x1b[0m")
+    finally:
+        _tee3._stream = _dbg_stdout3
+    _log3_txt = open(_log3, encoding="utf-8").read()
+    assert "[extract] chunk 0-600s frames=10 1.2s" in _log3_txt, _log3_txt
+    assert "[ocr] hijau" in _log3_txt and "\x1b[" not in _log3_txt, _log3_txt
+    assert _buf3.getvalue() == "", "dlog tidak boleh tampil di notebook: " + repr(_buf3.getvalue())
+    _dbg_ns3["stop_debug_log"]()
+    assert sys.stdout is _dbg_stdout3
+finally:
+    sys.stdout, sys.stderr = _dbg_stdout3, _dbg_stderr3
+# Fail-soft: dlog tanpa tee aktif (cell debug jalan tanpa BASE_OUT_DIR)
+# tidak crash dan tidak spam — pakai namespace fail-soft di atas.
+_dbg_ns2["dlog"]("[extract] tanpa tee aktif")
+assert sys.stdout is _dbg_stdout
+print("CELL DLOG OK")

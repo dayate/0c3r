@@ -246,6 +246,10 @@ def setup_logging():
     fh.setFormatter(fmt)
     sh = logging.StreamHandler(sys.stdout)
     sh.setFormatter(fmt)
+    # Terminal hanya menampilkan peringatan/error + bar tqdm + ringkasan
+    # (yang di-print eksplisit di process_episode/main): detail per-item
+    # (log.info) hanya masuk file log, supaya terminal tidak dibanjiri.
+    sh.setLevel(logging.WARNING)
     log.addHandler(fh)
     log.addHandler(sh)
 
@@ -1660,8 +1664,10 @@ def build_blur(segs, band, vw, vh, mode):
             f"[main][b]overlay={x}:{y}:enable='{win}'[bg]", "[bg]")
 
 
-def run_ffmpeg(cmd, dur, tag):
-    """Jalankan ffmpeg (cmd sudah termasuk output), log progress tiap PROGRESS_PCT%."""
+def run_ffmpeg(cmd, dur, tag, bar=None, stem=""):
+    """Jalankan ffmpeg (cmd sudah termasuk output), log progress tiap PROGRESS_PCT%.
+    Progress detail hanya ke file log; bar terminal diperbarui live lewat
+    postfix (episode, persen, detik)."""
     full = cmd[:-1] + ["-progress", "pipe:1", "-nostats", cmd[-1]]
     p = subprocess.Popen(full, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                          text=True, bufsize=1)
@@ -1675,7 +1681,10 @@ def run_ffmpeg(cmd, dur, tag):
         except ValueError:
             continue
         if dur > 0 and sec * 100 / dur >= nxt:
-            log.info("[%s] %d%% (%.1fs)", tag, min(100, int(sec * 100 / dur)), sec)
+            _pct = min(100, int(sec * 100 / dur))
+            log.info("[%s] %d%% (%.1fs)", tag, _pct, sec)
+            if bar is not None:
+                bar.set_postfix_str(f"{stem} {_pct}% {sec:.1f}s")
             nxt += step
     err = (p.stderr.read() or "").strip()
     p.wait()
@@ -1719,7 +1728,8 @@ def subtitle_margin_v(mode, band, vw, vh, font_size):
     return max(8, int(round((1 - center_y) * vh - font_size * 0.55)))
 
 
-def render_hardsub(vid_path, srt_path, out_mp4, segs, vw, vh, blur_mode=None):
+def render_hardsub(vid_path, srt_path, out_mp4, segs, vw, vh, blur_mode=None,
+                   bar=None, stem=""):
     # None = baca global saat dipanggil (default arg statis tidak ikut --blur)
     blur_mode = _blur_mode_for(segs, blur_mode or BLUR_MODE)
     out_size = output_size(vw, vh)
@@ -1775,7 +1785,9 @@ def render_hardsub(vid_path, srt_path, out_mp4, segs, vw, vh, blur_mode=None):
     for enc in variants:
         full = cmd + enc + ["-movflags", "+faststart", out_mp4]
         log.info("[render] enc=%s", enc[1])
-        rc, err = run_ffmpeg(full, dur, "render")
+        if bar is not None:
+            bar.set_postfix_str(f"{stem} render {enc[1]}")
+        rc, err = run_ffmpeg(full, dur, "render", bar=bar, stem=stem)
         if rc == 0 and os.path.exists(out_mp4) and os.path.getsize(out_mp4) > 0:
             enc_name = enc[1]
             log.info("[render] selesai enc=%s %.1fs", enc_name, time.time() - t0)
@@ -1800,7 +1812,7 @@ def _hardsub_ok(path):
     return os.path.exists(path) and probe(path)[0] > 0
 
 
-def process_episode(vid_path, render):
+def process_episode(vid_path, render, bar=None):
     stem = os.path.splitext(os.path.basename(vid_path))[0]
     ep_json = os.path.join(PER_EP_DIR, f"{stem}_ocr.json")
     zh_srt = os.path.join(PER_EP_DIR, f"{stem}_zh.srt")
@@ -1845,6 +1857,8 @@ def process_episode(vid_path, render):
         log.info("[extract] %s: skip (ocr+whisper ada, config sama)", stem)
     dirty = False
     if need_ocr or need_whisper:
+        if bar is not None:
+            bar.set_postfix_str(f"{stem} ocr+whisper")
         ocr_segs, totals, whisper_segs, t_wh = parallel_ocr_whisper(
             vid_path, dur, run_ocr=need_ocr, run_whisper=need_whisper)
         if need_ocr:
@@ -1877,6 +1891,8 @@ def process_episode(vid_path, render):
     # Translate kalau ada segmen yang belum punya text_id (episode baru,
     # atau segmen Whisper-only hasil fusi).
     if any(not (s.get("text_id") or "").strip() for s in segs):
+        if bar is not None:
+            bar.set_postfix_str(f"{stem} translate")
         t0 = time.time()
         segs, failed_final = translate_segments(segs)
         timings["translate"] = time.time() - t0
@@ -1908,15 +1924,20 @@ def process_episode(vid_path, render):
 
     if render and not _hardsub_ok(out_mp4):
         assert_valid_segments(segs, where=f"render {stem}")
-        _, t_render = render_hardsub(vid_path, id_srt, out_mp4, segs, vw, vh)
+        if bar is not None:
+            bar.set_postfix_str(f"{stem} render")
+        _, t_render = render_hardsub(vid_path, id_srt, out_mp4, segs, vw, vh,
+                                     bar=bar, stem=stem)
         timings["render"] = t_render
 
     total = time.time() - t_start
     done = sum(1 for s in segs if s.get("text_id") and s["text_id"] != s.get("text_zh"))
-    log.info("== %s selesai: %d segmen (%d diterjemah) total %.1fs | extract=%.1f ocr=%.1f "
-             "whisper=%.1f translate=%.1f render=%.1f", stem, len(segs), done, total,
-             timings["extract"], timings["ocr"], timings["whisper"],
-             timings["translate"], timings["render"])
+    _summary = ("== %s selesai: %d segmen (%d diterjemah) total %.1fs | extract=%.1f ocr=%.1f "
+                "whisper=%.1f translate=%.1f render=%.1f" % (
+                    stem, len(segs), done, total, timings["extract"], timings["ocr"],
+                    timings["whisper"], timings["translate"], timings["render"]))
+    log.info("%s", _summary)
+    print(_summary, flush=True)
     return {"episode": stem, "video_seconds": dur, "segments": len(segs),
             "translated": done, "total": total, **timings}
 
@@ -2021,7 +2042,7 @@ def main():
         _ep_bar.set_postfix(ep=os.path.basename(vid))
         log.info("--- [%d/%d] %s", i, len(videos), os.path.basename(vid))
         try:
-            r = process_episode(vid, render=not args.no_render)
+            r = process_episode(vid, render=not args.no_render, bar=_ep_bar)
         except Exception as e:
             log.exception("episode gagal: %s", os.path.basename(vid))
             log.error("skip %s: %s", os.path.basename(vid), e)
@@ -2038,11 +2059,17 @@ def main():
         merge_outputs(args.limit)
         merge_videos(args.limit)
 
+    _wall_min = (time.time() - t_all) / 60
     log.info("=== summary: %d episode, video %.1f menit, wall %.1f menit ===",
-             len(results), done_video_sec / 60, (time.time() - t_all) / 60)
+             len(results), done_video_sec / 60, _wall_min)
+    _sum_lines = [f"=== summary: {len(results)} episode, video {done_video_sec / 60:.1f} menit, "
+                  f"wall {_wall_min:.1f} menit ==="]
     for k in ("extract", "ocr", "whisper", "translate", "render"):
         log.info("  %-10s %7.1fs", k, sum(r.get(k, 0) for r in results))
+        _sum_lines.append(f"  {k:<10} {sum(r.get(k, 0) for r in results):7.1f}s")
     log.info("log lengkap: %s", LOG_FILE)
+    _sum_lines.append(f"log lengkap: {LOG_FILE}")
+    print("\n".join(_sum_lines), flush=True)
     return 0
 
 

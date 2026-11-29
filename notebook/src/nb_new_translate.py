@@ -2,6 +2,12 @@ import glob, json, os, re, time, urllib.error, urllib.request
 
 from tqdm.auto import tqdm
 
+# dlog didefinisikan cell debug log (3c, jalan sebelum cell ini); fallback
+# no-op kalau cell itu belum jalan, supaya cell ini tetap bisa jalan sendiri.
+if "dlog" not in globals():
+    def dlog(msg):
+        return None
+
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 
 
@@ -270,22 +276,20 @@ def _translate_via_api(url, key, model, lines, timeout, max_tokens=None, down_ke
             if e.code == 429:
                 if down_key:
                     _DOWN_PROVIDERS.add(down_key)
-                print(f"  [tr] {model}: 429 (rate limit) -> down sisa sesi", flush=True)
+                dlog(f"  [tr] {model}: 429 (rate limit) -> down sisa sesi")
                 return None
             if e.code in (500, 502, 503, 504) and attempt == 1:
-                print(f"  [tr] {model}: HTTP {e.code}, retry {TRANSLATE_RETRY_DELAY} dtk",
-                      flush=True)
+                dlog(f"  [tr] {model}: HTTP {e.code}, retry {TRANSLATE_RETRY_DELAY} dtk")
                 time.sleep(TRANSLATE_RETRY_DELAY)
                 continue
-            print(f"  [tr] {model} gagal: HTTP {e.code}", flush=True)
+            dlog(f"  [tr] {model} gagal: HTTP {e.code}")
             return None
         except Exception as e:
             if attempt == 1:
-                print(f"  [tr] {model}: {type(e).__name__}, retry {TRANSLATE_RETRY_DELAY} dtk",
-                      flush=True)
+                dlog(f"  [tr] {model}: {type(e).__name__}, retry {TRANSLATE_RETRY_DELAY} dtk")
                 time.sleep(TRANSLATE_RETRY_DELAY)
                 continue
-            print(f"  [tr] {model} gagal: {type(e).__name__}: {str(e)[:100]}", flush=True)
+            dlog(f"  [tr] {model} gagal: {type(e).__name__}: {str(e)[:100]}")
             return None
     if content is None:
         return None
@@ -303,8 +307,8 @@ def _translate_via_api(url, key, model, lines, timeout, max_tokens=None, down_ke
         m = re.match(r"^\d+[.)]\s*(.*)$", ln)
         out.append((m.group(1) if m else ln).strip())
     if len(out) != len(lines):
-        print(f"  [tr] {model}: jumlah baris tidak cocok "
-              f"({len(out)} vs {len(lines)})", flush=True)
+        dlog(f"  [tr] {model}: jumlah baris tidak cocok "
+             f"({len(out)} vs {len(lines)})")
         return None
     return out
 
@@ -318,8 +322,8 @@ def llama_translate(lines):
     key = _get_secret("CF_API_TOKEN")
     if not key:
         if not _CF_KEY_WARNED:
-            print("  [tr] Llama: CF_API_TOKEN tidak ada di Colab Secrets "
-                  "(tambah di Colab Secrets, lalu jalankan lagi)", flush=True)
+            dlog("  [tr] Llama: CF_API_TOKEN tidak ada di Colab Secrets "
+                 "(tambah di Colab Secrets, lalu jalankan lagi)")
             _CF_KEY_WARNED = True
         return None
     return _translate_via_api(CF_API_URL, key, LLAMA_MODEL, lines,
@@ -335,8 +339,8 @@ def gemini_translate(lines, model):
     key = _get_secret("GEMINI_API_KEY")
     if not key:
         if not _GEMINI_KEY_WARNED:
-            print("  [tr] Gemini: GEMINI_API_KEY tidak ada di Colab Secrets "
-                  "(tambah di Colab Secrets, lalu jalankan lagi)", flush=True)
+            dlog("  [tr] Gemini: GEMINI_API_KEY tidak ada di Colab Secrets "
+                 "(tambah di Colab Secrets, lalu jalankan lagi)")
             _GEMINI_KEY_WARNED = True
         return None
     return _translate_via_api(GEMINI_API_URL, key, model, lines,
@@ -350,7 +354,7 @@ def ciprouter_translate(lines, model):
     key = _get_secret("TIPROUTER_API_KEY")
     if not key:
         if not _CIPROUTER_KEY_WARNED:
-            print("  [tr] CipRouter: TIPROUTER_API_KEY tidak ada di Colab Secrets", flush=True)
+            dlog("  [tr] CipRouter: TIPROUTER_API_KEY tidak ada di Colab Secrets")
             _CIPROUTER_KEY_WARNED = True
         return None
     return _translate_via_api(CIPROUTER_URL, key, model, lines,
@@ -371,7 +375,7 @@ def _clean_id(text):
     return " ".join(text.split())
 
 
-def translate_segments(segs):
+def translate_segments(segs, bar=None, stem=""):
     """llama dulu (chunk 300), gagal -> Gemini 3.5-flash-lite ->
     3.1-flash-lite -> flash-lite-latest, gagal -> step (chunk 300),
     gagal -> daftar review. Return (segs, failed_list).
@@ -380,6 +384,8 @@ def translate_segments(segs):
     Baris yang masih gagal setelah semua provider dikembalikan di failed_list
     dan TIDAK ditulis ke SRT ID — pemanggil wajib menulis daftar review dan
     berhenti dengan status gagal yang jelas.
+    Detail per rung hanya ke file log (dlog); bar diperbarui live lewat
+    postfix (rung, tersimpan/total).
     """
     todo = []
     n_passthrough = 0
@@ -400,7 +406,7 @@ def translate_segments(segs):
         else:
             todo.append(zh)
     if n_passthrough:
-        print(f"  [tr] {n_passthrough} baris non-Mandarin diteruskan apa adanya", flush=True)
+        dlog(f"  [tr] {n_passthrough} baris non-Mandarin diteruskan apa adanya")
 
     uniq = list(dict.fromkeys(todo))
     stats = {"llama": 0, "gemini-3.5-flash-lite": 0, "gemini-3.1-flash-lite": 0,
@@ -430,18 +436,22 @@ def translate_segments(segs):
         still = _belum()
         if not still:
             return
-        print(f"  [tr] {len(still)} baris -> {label}", flush=True)
+        dlog(f"  [tr] {len(still)} baris -> {label}")
+        if bar is not None:
+            bar.set_postfix_str(f"{stem} {label} {len(still)} baris")
         n_total = 0
         for i in range(0, len(still), TRANSLATE_CHUNK):
             chunk = still[i:i + TRANSLATE_CHUNK]
             out = fn(chunk)
             n_saved = _simpan(chunk, out, label) if _batch_ok(chunk, out) else 0
             n_total += n_saved
-            print(f"  [tr] {label} tersimpan {n_saved}/{len(chunk)} (sisa {len(_belum())})",
-                  flush=True)
+            dlog(f"  [tr] {label} tersimpan {n_saved}/{len(chunk)} (sisa {len(_belum())})")
+            if bar is not None:
+                bar.set_postfix_str(f"{stem} {label} {n_saved}/{len(chunk)}")
             save_cache()
-        print(f"  [tr] {label} total tersimpan {n_total}/{len(still)} (sisa {len(_belum())})",
-              flush=True)
+        dlog(f"  [tr] {label} total tersimpan {n_total}/{len(still)} (sisa {len(_belum())})")
+        if bar is not None:
+            bar.set_postfix_str(f"{stem} {label} {n_total}/{len(still)}")
 
     # Rung 1: llama (Cloudflare, gratis).
     _run_rung(llama_translate, "llama")
@@ -465,15 +475,15 @@ def translate_segments(segs):
         if zh and not s.get("text_id"):
             failed_final.append({"start": s.get("start"), "end": s.get("end"),
                                  "text_zh": zh, "reason": "all_providers_failed"})
-    print(f"  [tr] llama={stats['llama']} gemini35={stats['gemini-3.5-flash-lite']} "
-          f"gemini31={stats['gemini-3.1-flash-lite']} "
-          f"gemini-latest={stats['gemini-flash-lite-latest']} step={stats['step']} "
-          f"gagal={len(failed_final)} | {done}/{len(segs)} segmen", flush=True)
+    dlog(f"  [tr] llama={stats['llama']} gemini35={stats['gemini-3.5-flash-lite']} "
+         f"gemini31={stats['gemini-3.1-flash-lite']} "
+         f"gemini-latest={stats['gemini-flash-lite-latest']} step={stats['step']} "
+         f"gagal={len(failed_final)} | {done}/{len(segs)} segmen")
     return segs, failed_final
 
 
 # ========================= tahap 2: Translate =========================
-def translate_episode(vid_path, i=None, total=None):
+def translate_episode(vid_path, i=None, total=None, bar=None):
     """Translate satu episode (dipakai cell ini + cell GUI Gradio).
     Return True kalau diproses, False kalau dilewati (belum OCR).
     Raise RuntimeError kalau ada baris yang gagal setelah semua provider
@@ -483,7 +493,9 @@ def translate_episode(vid_path, i=None, total=None):
     out_id_srt = os.path.join(PER_EP_DIR, f"{stem}_id.srt")
     tag = f"{i}/{total} " if i is not None else ""
     if not os.path.exists(ep_json):
-        print(f"[tr] {tag}{stem}: skip (belum OCR)", flush=True)
+        dlog(f"[tr] {tag}{stem}: skip (belum OCR)")
+        if bar is not None:
+            bar.set_postfix_str(f"{stem} skip")
         return False
     with open(ep_json, encoding="utf-8") as f:
         payload = json.load(f)
@@ -494,20 +506,20 @@ def translate_episode(vid_path, i=None, total=None):
     segs, _n_cards = drop_name_cards(segs)
     if _n_cards:
         payload["segments"] = segs
-        print(f"[tr] {tag}{stem}: kartu nama dibuang: {_n_cards}", flush=True)
+        dlog(f"[tr] {tag}{stem}: kartu nama dibuang: {_n_cards}")
     missing = sum(1 for s in segs if (s.get("text_zh") or "").strip()
                   and not (s.get("text_id") or "").strip())
     if not missing and os.path.exists(out_id_srt):
         # Sudah diterjemah, tapi: kartu nama mungkin belum dibuang dan kutip
         # belum dibersihkan. Jalankan translate_segments: semua baris dari
         # cache, jadi tidak ada terjemahan ulang — hanya cleanup yang jalan.
-        segs, failed_final = translate_segments(segs)
+        segs, failed_final = translate_segments(segs, bar=bar, stem=stem)
         payload["segments"] = segs
         if failed_final:
             review_path = os.path.join(PER_EP_DIR, f"{stem}_review.json")
             write_json_atomic(review_path, {"episode": stem, "failed": failed_final})
-            print(f"[tr] {tag}{stem}: GAGAL {len(failed_final)} baris, "
-                  f"daftar review: {review_path}", flush=True)
+            dlog(f"[tr] {tag}{stem}: GAGAL {len(failed_final)} baris, "
+                 f"daftar review: {review_path}")
             raise RuntimeError(
                 f"translate gagal {len(failed_final)} baris di {stem} "
                 f"(lihat {review_path})")
@@ -519,20 +531,24 @@ def translate_episode(vid_path, i=None, total=None):
             payload["segments"] = segs
             write_json_atomic(ep_json, payload)
             write_srt(segs, out_id_srt, "text_id")
-            print(f"[tr] {tag}{stem}: dinormalisasi ulang "
-                  f"dipotong={_nstats['trimmed']} dibuang={_nstats['dropped']} "
-                  f"dibungkus={_nstats['wrapped']} dipecah={_nstats['split']}", flush=True)
+            dlog(f"[tr] {tag}{stem}: dinormalisasi ulang "
+                 f"dipotong={_nstats['trimmed']} dibuang={_nstats['dropped']} "
+                 f"dibungkus={_nstats['wrapped']} dipecah={_nstats['split']}")
         else:
-            print(f"[tr] {tag}{stem}: skip ({len(segs)} segmen sudah diterjemah)", flush=True)
+            dlog(f"[tr] {tag}{stem}: skip ({len(segs)} segmen sudah diterjemah)")
+        if bar is not None:
+            bar.set_postfix_str(f"{stem} skip")
         return True
-    print(f"[tr] {tag}{stem}: {len(segs)} segmen, {missing} baru", flush=True)
-    segs, failed_final = translate_segments(segs)
+    dlog(f"[tr] {tag}{stem}: {len(segs)} segmen, {missing} baru")
+    if bar is not None:
+        bar.set_postfix_str(f"{stem} {missing} baru")
+    segs, failed_final = translate_segments(segs, bar=bar, stem=stem)
     payload["segments"] = segs
     if failed_final:
         review_path = os.path.join(PER_EP_DIR, f"{stem}_review.json")
         write_json_atomic(review_path, {"episode": stem, "failed": failed_final})
-        print(f"[tr] {tag}{stem}: GAGAL {len(failed_final)} baris, "
-              f"daftar review: {review_path}", flush=True)
+        dlog(f"[tr] {tag}{stem}: GAGAL {len(failed_final)} baris, "
+             f"daftar review: {review_path}")
         raise RuntimeError(
             f"translate gagal {len(failed_final)} baris di {stem} "
             f"(lihat {review_path}); perbaiki API key / koneksi lalu jalankan "
@@ -542,13 +558,15 @@ def translate_episode(vid_path, i=None, total=None):
     # masalah yang bisa diperbaiki otomatis.
     segs, _nstats = normalize_segments(segs)
     payload["segments"] = segs
-    print(f"[tr] {tag}{stem}: normalisasi "
-          f"dipotong={_nstats['trimmed']} dibuang={_nstats['dropped']} "
-          f"dibungkus={_nstats['wrapped']} dipecah={_nstats['split']}", flush=True)
+    dlog(f"[tr] {tag}{stem}: normalisasi "
+         f"dipotong={_nstats['trimmed']} dibuang={_nstats['dropped']} "
+         f"dibungkus={_nstats['wrapped']} dipecah={_nstats['split']}")
     write_json_atomic(ep_json, payload)
     write_srt(segs, out_id_srt, "text_id")
     # Validator: tolak SRT yang tidak valid / masih berisi Mandarin
     assert_valid_segments(segs, where=f"translate {stem}")
+    if bar is not None:
+        bar.set_postfix_str(f"{stem} {len(segs)} segmen")
     return True
 
 
@@ -556,9 +574,16 @@ t_tr0 = time.time()
 exts = (".mp4", ".mkv", ".webm", ".mov", ".avi")
 videos = sorted([p for p in glob.glob(os.path.join(EPISODES_DIR, "*")) if p.lower().endswith(exts)],
                 key=natural_key)[:MAX_EPISODES]
-print(f"[tr] {len(videos)} episode (maks {MAX_EPISODES}) | cache {len(_cache)} entri", flush=True)
+dlog(f"[tr] {len(videos)} episode (maks {MAX_EPISODES}) | cache {len(_cache)} entri")
 
-for i, vid_path in enumerate(tqdm(videos, desc="[tr]", total=len(videos)), 1):
-    translate_episode(vid_path, i, len(videos))
+_n_tr_proc = 0
+_n_tr_skip = 0
+_tr_bar = tqdm(videos, desc="[tr]", total=len(videos))
+for i, vid_path in enumerate(_tr_bar, 1):
+    _tr_bar.set_postfix_str(os.path.basename(vid_path))
+    if translate_episode(vid_path, i, len(videos), bar=_tr_bar):
+        _n_tr_proc += 1
+    else:
+        _n_tr_skip += 1
 
-print(f"[tr] selesai {time.time() - t_tr0:.1f} dtk", flush=True)
+print(f"[tr] selesai: {_n_tr_proc} diproses, {_n_tr_skip} dilewati, {time.time() - t_tr0:.1f} dtk", flush=True)

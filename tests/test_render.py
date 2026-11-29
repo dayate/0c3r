@@ -8,6 +8,17 @@ _real_llama_translate = lp.llama_translate
 _real_gemini_translate = lp.gemini_translate
 
 lp.setup_logging()
+# Terminal lokal (2026-11-30): handler stdout hanya WARNING ke atas, jadi
+# detail per-item (log.info) hanya masuk file log; terminal hanya menampilkan
+# bar tqdm + ringkasan (yang di-print eksplisit).
+import logging as _lg_check
+_sh_term = [h for h in lp.log.handlers if type(h) is _lg_check.StreamHandler]
+assert len(_sh_term) == 1 and _sh_term[0].level == _lg_check.WARNING, \
+    "handler terminal harus WARNING"
+_fh_log = [h for h in lp.log.handlers if isinstance(h, _lg_check.FileHandler)]
+assert len(_fh_log) == 1 and _fh_log[0].level == _lg_check.NOTSET, \
+    "handler file harus NOTSET (ikut level logger INFO)"
+print("LOCAL LOGGING TERMINAL OK")
 td = tempfile.mkdtemp()
 src = os.path.join(td, "in.mp4")
 subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=640x360:rate=24",
@@ -646,7 +657,15 @@ try:
     lp.write_srt(_segs_skip, os.path.join(_lp_per_ep, _stem + "_id.srt"), "text_id")
     _hard_mp4 = os.path.join(_lp_hard, _stem + "_id_hardsub.mp4")
     _sh_lp.copyfile(out, _hard_mp4)  # hardsub sudah ada dan valid -> render ikut skip
-    _r = lp.process_episode(_skip_vid, render=True)
+    # Terminal lokal (2026-11-30): process_episode hanya mem-print SATU
+    # baris ringkasan; detail per-item tidak boleh muncul di stdout.
+    import contextlib as _ctx_lp, io as _io_lp
+    _buf_lp = _io_lp.StringIO()
+    with _ctx_lp.redirect_stdout(_buf_lp):
+        _r = lp.process_episode(_skip_vid, render=True)
+    assert "== skip_test selesai" in _buf_lp.getvalue(), _buf_lp.getvalue()
+    assert "[ocr] chunk" not in _buf_lp.getvalue(), _buf_lp.getvalue()
+    assert "[extract]" not in _buf_lp.getvalue(), _buf_lp.getvalue()
     assert _r["segments"] == 1, _r
     assert _r["extract"] == 0.0 and _r["ocr"] == 0.0 and _r["whisper"] == 0.0, _r
     assert _r["translate"] == 0.0 and _r["render"] == 0.0, _r

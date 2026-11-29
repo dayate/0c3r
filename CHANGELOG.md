@@ -4,6 +4,53 @@ Semua perubahan penting proyek ini, terbaru dulu. Tanggal WIB.
 
 ## 2026-11-30
 
+- **Progress dynamic + log detail pindah ke file (feedback Taufik 30 Nov:
+  bar tqdm sudah terlihat di extract dan OCR, tapi log text per baris masih
+  membanjiri output cell; tanpa VM run — Taufik tes sendiri di Colab)**:
+  1. **Tampilan notebook = bar + 1 ringkasan**: tiap cell stage kini hanya
+     punya SATU `print` (ringkasan akhir, diperkaya hitungan + waktu:
+     extract "`N` episode, `X` dtk", OCR "`N` episode, `M` segmen,
+     `X` dtk", Whisper/translate "`N` diproses, `M` dilewati, `X` dtk",
+     render "`N` dirender, `M` dilewati, `X` menit"). Semua `print`
+     per episode / per chunk / per item diganti `dlog()` — termasuk
+     progress ffmpeg per 10% di render dan log per rung di translate.
+  2. **Bar live via `set_postfix_str`**: loop episode memakai objek bar
+     (`_ext_bar`, `_ocr_bar`, dst.) yang diteruskan ke fungsi per episode
+     (`bar=...`, opsional — Gradio dan tes tetap jalan tanpa bar);
+     postfix di-update tiap iterasi: extract (chunk, frame, detik), OCR
+     (chunk, segmen, detik), Whisper (segmen ASR, durasi ASR maks),
+     translate (rung, tersimpan/total), render (persen ffmpeg, detik,
+     lalu MB saat selesai).
+  3. **`dlog(msg)` baru di cell debug log 3c** (`nb_new_debug_log.py`):
+     menulis langsung ke handle file yang sama dengan tee (strip ANSI,
+     flush per baris), tanpa menulis ke stdout — isi baris detail SAMA
+     persis seperti print lama, hanya medianya yang berubah. Fail-soft
+     kalau tee tidak aktif; tiap cell stage membawa fallback no-op
+     (`if "dlog" not in globals()`) supaya tetap bisa jalan sendiri /
+     dieksekusi terisolasi di test suite. `tqdm.write()` TIDAK dipakai
+     (tetap print ke stdout). Logika skip/fingerprint tidak berubah.
+  4. **Lokal (paritas)**: `StreamHandler` terminal di-set level WARNING —
+     detail `log.info` per-item hanya masuk `log.txt`; terminal hanya
+     menampilkan bar `[episode]` (postfix live per stage + persen ffmpeg)
+     + ringkasan per episode (di-`print`) + ringkasan akhir.
+  5. **Temuan kenapa bar Whisper/translate/render tidak terlihat Taufik**:
+     bar kelima stage ADA di kode dan jalan (log run 30 Nov membuktikan
+     Whisper 10 skip + 5 proses, translate 100% llama, render 5 episode)
+     — tapi bar hanya maju per episode, tanpa update di dalam episode.
+     Saat 10/15 episode ke-skip instan, bar melompat ke 10/15 lalu tampak
+     diam bermenit-menit (satu episode Whisper/render makan 30–60+ dtk);
+     widget bar menempel di ATAS output cell sementara ratusan baris print
+     mengalir di bawahnya, di luar viewport. Batch ini memperbaikinya
+     dengan postfix live + print per-item pindah ke file.
+  - Tes: `tests/test_render.py` + `tests/test_notebook_cells.py` exit 0
+    (marker baru: CELL EXTRACT DLOG OK, CELL TRANSLATE DLOG OK, CELL DLOG
+    OK, LOCAL LOGGING TERMINAL OK; coverage build: tiap cell stage tepat
+    1 print + `dlog` + `set_postfix_str`, tanpa `tqdm.write`; `dlog`
+    menulis ke file bukan ke stdout, fail-soft tanpa tee). Notebook tetap
+    Colab 28 cell, Kaggle 27 cell (tanpa cell baru). **Belum teruji di
+    Colab**: bar live + output cell yang bersih — verifikasi di Colab
+    (Taufik).
+
 - **Loading bar tqdm + log bersih + skip extract (disetujui Taufik
   \"Oke kerjakan pakai tqdm dan skip extract juga sekalian\", 00:35 WIB;
   tanpa VM run — Taufik tes sendiri di Colab)**:

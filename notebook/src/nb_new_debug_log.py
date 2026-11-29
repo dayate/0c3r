@@ -46,6 +46,29 @@ def _strip_ansi(s):
     return _ANSI_RE.sub("", s)
 
 
+def dlog(msg):
+    """Tulis satu baris detail ke file log SAJA (tanpa tampil di notebook).
+
+    Dipakai cell stage untuk log per-item (per episode/chunk/rung) supaya
+    output notebook hanya berisi bar tqdm + satu ringkasan per stage,
+    sementara detail tetap terbaca di file log untuk debug. Menulis
+    langsung ke handle file yang sama dengan tee (bukan lewat print dan
+    bukan lewat stdout) — jadi tidak masuk tampilan notebook dan tidak
+    merusak bar tqdm. Isi baris sama persis seperti print lama (format
+    "[stage] ..."), hanya medianya yang berubah. Fail-soft: kalau tee
+    tidak aktif (cell ini belum jalan / Drive belum di-mount), tidak
+    crash dan tidak spam — barisnya dibuang diam-diam.
+    """
+    try:
+        _logf = getattr(sys.stdout, "_log", None)
+        if _logf is None:
+            return
+        _logf.write(_strip_ansi(str(msg)) + "\n")
+        _logf.flush()
+    except Exception:
+        pass
+
+
 class _TeeWriter:
     """Tulis ke stream asli + file log (flush tiap baris).
 

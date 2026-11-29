@@ -13,6 +13,12 @@ import glob, json, os, re, shutil, subprocess, time
 
 from tqdm.auto import tqdm
 
+# dlog didefinisikan cell debug log (3c, jalan sebelum cell ini); fallback
+# no-op kalau cell itu belum jalan, supaya cell ini tetap bisa jalan sendiri.
+if "dlog" not in globals():
+    def dlog(msg):
+        return None
+
 import numpy as np
 from PIL import Image
 
@@ -306,9 +312,11 @@ def drop_name_cards(segs):
     return kept, dropped
 
 
-def ocr_chunk(frame_dir, start, dur, out_json):
+def ocr_chunk(frame_dir, start, dur, out_json, bar=None, stem=""):
     """OCR satu chunk dari frame JPG hasil cell Extract (disk lokal).
-    Simpan checkpoint, return (segments, detik_ocr)."""
+    Simpan checkpoint, return (segments, detik_ocr). Detail per chunk
+    hanya ke file log (dlog); bar diperbarui live lewat postfix
+    (episode, chunk, segmen, detik)."""
     frames = sorted(glob.glob(os.path.join(frame_dir, "f_*.jpg")))
     if not frames:
         raise RuntimeError(
@@ -357,15 +365,17 @@ def ocr_chunk(frame_dir, start, dur, out_json):
     # dibakar jadi subtitle (mis. "Presiden Direktur Grup Fengchen 1").
     segs, n_cards = drop_name_cards(segs)
     if n_cards:
-        print(f"  [ocr] chunk {start:.0f}-{start + dur:.0f}s kartu nama dibuang: {n_cards}", flush=True)
+        dlog(f"  [ocr] chunk {start:.0f}-{start + dur:.0f}s kartu nama dibuang: {n_cards}")
     write_json_atomic(out_json, {"start": start, "end": start + dur, "frames": len(frames),
                                  "fingerprint": fingerprint(), "segments": segs})
-    print(f"  [ocr] chunk {start:.0f}-{start + dur:.0f}s frames={len(frames)} segmen={len(segs)} "
-          f"ocr={t_ocr:.1f}s", flush=True)
+    dlog(f"  [ocr] chunk {start:.0f}-{start + dur:.0f}s frames={len(frames)} segmen={len(segs)} "
+         f"ocr={t_ocr:.1f}s")
+    if bar is not None:
+        bar.set_postfix_str(f"{stem} chunk {start:.0f}s {len(segs)} segmen {t_ocr:.1f}s")
     return segs, t_ocr
 
 
-def ocr_segments(vid_path, dur):
+def ocr_segments(vid_path, dur, bar=None):
     """OCR per chunk dari frame hasil cell Extract; chunk selesai dilewati saat resume."""
     if "frame_dir_for" not in globals():
         raise RuntimeError(
@@ -390,23 +400,26 @@ def ocr_segments(vid_path, dur):
                 with open(cpath, encoding="utf-8") as f:
                     data = json.load(f)
                 if data.get("fingerprint") != fp:
-                    print(f"  [ocr] chunk {start:.0f} tidak cocok config, ulang", flush=True)
+                    dlog(f"  [ocr] chunk {start:.0f} tidak cocok config, ulang")
                     data = None
             except Exception:
                 data = None
         if data is None:
-            got, to = ocr_chunk(frame_dir_for(stem, start), start, cend - start, cpath)
+            got, to = ocr_chunk(frame_dir_for(stem, start), start, cend - start, cpath,
+                                bar=bar, stem=stem)
             segs.extend(got)
             totals["ocr"] += to
         else:
-            print(f"  [ocr] chunk {start:.0f} sudah ada, dilewati", flush=True)
+            dlog(f"  [ocr] chunk {start:.0f} sudah ada, dilewati")
+            if bar is not None:
+                bar.set_postfix_str(f"{stem} chunk {start:.0f}s skip")
             segs.extend(data.get("segments", []))
 
     segs.sort(key=lambda x: x["start"])
     return segs, totals
 
 
-def ocr_episode(vid_path, i=None, total=None):
+def ocr_episode(vid_path, i=None, total=None, bar=None):
     """OCR satu episode (dipakai cell ini + cell GUI Gradio).
     Return (segs, dur, vw, vh)."""
     stem = os.path.splitext(os.path.basename(vid_path))[0]
@@ -420,21 +433,27 @@ def ocr_episode(vid_path, i=None, total=None):
             # Resume per episode: cek fingerprint konfigurasi. Kalau berubah,
             # hasil lama tidak dipakai — episode diulang dari awal.
             if _old.get("fingerprint") == fingerprint():
-                print(f"[ocr] {tag}{stem}: skip (json ada, config sama)", flush=True)
+                dlog(f"[ocr] {tag}{stem}: skip (json ada, config sama)")
+                if bar is not None:
+                    bar.set_postfix_str(f"{stem} skip")
                 return _old.get("segments", []), _old.get("duration", 0.0), \
                     _old.get("width", 0), _old.get("height", 0)
-            print(f"[ocr] {tag}{stem}: config berubah, ulang OCR", flush=True)
+            dlog(f"[ocr] {tag}{stem}: config berubah, ulang OCR")
         except Exception:
-            print(f"[ocr] {tag}{stem}: json rusak, ulang OCR", flush=True)
+            dlog(f"[ocr] {tag}{stem}: json rusak, ulang OCR")
     dur, vw, vh = probe(vid_path)
-    print(f"[ocr] {tag}{stem} | {dur:.1f}s {vw}x{vh}", flush=True)
-    segs, totals = ocr_segments(vid_path, dur)
+    dlog(f"[ocr] {tag}{stem} | {dur:.1f}s {vw}x{vh}")
+    if bar is not None:
+        bar.set_postfix_str(f"{stem} {dur:.0f}s")
+    segs, totals = ocr_segments(vid_path, dur, bar=bar)
     write_json_atomic(ep_json, {
         "episode": stem, "video_file": os.path.basename(vid_path),
         "duration": round(dur, 3), "width": vw, "height": vh,
         "fingerprint": fingerprint(), "segments": segs})
     write_srt(segs, out_zh_srt, "text_zh")
-    print(f"[ocr] {tag}{stem}: {len(segs)} segmen | ocr={totals['ocr']:.1f}s", flush=True)
+    dlog(f"[ocr] {tag}{stem}: {len(segs)} segmen | ocr={totals['ocr']:.1f}s")
+    if bar is not None:
+        bar.set_postfix_str(f"{stem} {len(segs)} segmen {totals['ocr']:.1f}s")
     return segs, dur, vw, vh
 
 
@@ -442,9 +461,14 @@ def ocr_episode(vid_path, i=None, total=None):
 exts = (".mp4", ".mkv", ".webm", ".mov", ".avi")
 videos = sorted([p for p in glob.glob(os.path.join(EPISODES_DIR, "*")) if p.lower().endswith(exts)],
                 key=natural_key)[:MAX_EPISODES]
-print(f"[ocr] {len(videos)} episode (maks {MAX_EPISODES})", flush=True)
+dlog(f"[ocr] {len(videos)} episode (maks {MAX_EPISODES})")
 
-for i, vid_path in enumerate(tqdm(videos, desc="[ocr]", total=len(videos)), 1):
-    ocr_episode(vid_path, i, len(videos))
+_t_ocr0 = time.time()
+_n_ocr_seg = 0
+_ocr_bar = tqdm(videos, desc="[ocr]", total=len(videos))
+for i, vid_path in enumerate(_ocr_bar, 1):
+    _ocr_bar.set_postfix_str(os.path.basename(vid_path))
+    _segs, _d, _w, _h = ocr_episode(vid_path, i, len(videos), bar=_ocr_bar)
+    _n_ocr_seg += len(_segs)
 
-print("[ocr] selesai", flush=True)
+print(f"[ocr] selesai: {len(videos)} episode, {_n_ocr_seg} segmen, {time.time() - _t_ocr0:.1f} dtk", flush=True)

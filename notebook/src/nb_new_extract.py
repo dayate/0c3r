@@ -20,6 +20,12 @@ import glob, json, os, re, shutil, subprocess, time
 
 from tqdm.auto import tqdm
 
+# dlog didefinisikan cell debug log (3c, jalan sebelum cell ini); fallback
+# no-op kalau cell itu belum jalan, supaya cell ini tetap bisa jalan sendiri.
+if "dlog" not in globals():
+    def dlog(msg):
+        return None
+
 LOCAL_DIR = globals().get("LOCAL_DIR", "/content/suba_local")
 LOCAL_EPISODES_DIR = os.path.join(LOCAL_DIR, "episodes")
 LOCAL_FRAMES_DIR = os.path.join(LOCAL_DIR, "frames")
@@ -86,10 +92,11 @@ def extract_chunk(local_vid, start, dur, frame_dir):
     return len(frames), time.time() - t0
 
 
-def extract_frames(vid_path, dur):
+def extract_frames(vid_path, dur, bar=None):
     """Copy episode ke disk lokal + extract frame per chunk.
     Chunk yang manifest-nya sudah ada (fps sama + fmt jpg) dilewati saat re-run.
-    Return (local_vid, totals)."""
+    Return (local_vid, totals). Detail per chunk hanya ke file log (dlog);
+    bar diperbarui live lewat postfix (episode, chunk, frame, detik)."""
     local_vid = copy_episode_to_local(vid_path)
     stem = os.path.splitext(os.path.basename(vid_path))[0]
     totals = {"frames": 0, "extract": 0.0}
@@ -111,13 +118,17 @@ def extract_frames(vid_path, dur):
             except Exception:
                 data = None
         if data is not None:
-            print(f"  [extract] chunk {start:.0f} sudah ada, dilewati", flush=True)
+            dlog(f"  [extract] chunk {start:.0f} sudah ada, dilewati")
+            if bar is not None:
+                bar.set_postfix_str(f"{stem} chunk {start:.0f}s skip")
             totals["frames"] += int(data.get("frames") or 0)
             continue
         n, te = extract_chunk(local_vid, start, cend - start, fdir)
         totals["frames"] += n
         totals["extract"] += te
-        print(f"  [extract] chunk {start:.0f}-{cend:.0f}s frames={n} {te:.1f}s", flush=True)
+        dlog(f"  [extract] chunk {start:.0f}-{cend:.0f}s frames={n} {te:.1f}s")
+        if bar is not None:
+            bar.set_postfix_str(f"{stem} chunk {start:.0f}s {n}fr {te:.1f}s")
     return local_vid, totals
 
 
@@ -183,7 +194,7 @@ def _extract_skip(stem):
         payload.get("whisper_fingerprint") == _whisper_fingerprint()
 
 
-def extract_episode(vid_path, i=None, total=None):
+def extract_episode(vid_path, i=None, total=None, bar=None):
     """Extract satu episode (dipakai cell ini + cell GUI Gradio).
     Return (local_vid, dur, vw, vh). Kalau hasil OCR + fusi Whisper sudah
     ada (fingerprint cocok), extract dilewati dan local_vid = path asli
@@ -192,12 +203,18 @@ def extract_episode(vid_path, i=None, total=None):
     tag = f"{i}/{total} " if i is not None else ""
     dur, vw, vh = probe(vid_path)
     if _extract_skip(stem):
-        print(f"[extract] {tag}{stem}: skip (ocr+whisper ada, config sama)", flush=True)
+        dlog(f"[extract] {tag}{stem}: skip (ocr+whisper ada, config sama)")
+        if bar is not None:
+            bar.set_postfix_str(f"{stem} skip")
         return vid_path, dur, vw, vh
-    print(f"[extract] {tag}{stem} | {dur:.1f}s {vw}x{vh}", flush=True)
-    local_vid, totals = extract_frames(vid_path, dur)
-    print(f"[extract] {tag}{stem}: {totals['frames']} frame | "
-          f"extract={totals['extract']:.1f}s", flush=True)
+    dlog(f"[extract] {tag}{stem} | {dur:.1f}s {vw}x{vh}")
+    if bar is not None:
+        bar.set_postfix_str(f"{stem} {dur:.0f}s")
+    local_vid, totals = extract_frames(vid_path, dur, bar=bar)
+    dlog(f"[extract] {tag}{stem}: {totals['frames']} frame | "
+         f"extract={totals['extract']:.1f}s")
+    if bar is not None:
+        bar.set_postfix_str(f"{stem} {totals['frames']}fr {totals['extract']:.1f}s")
     return local_vid, dur, vw, vh
 
 
@@ -205,9 +222,12 @@ def extract_episode(vid_path, i=None, total=None):
 exts = (".mp4", ".mkv", ".webm", ".mov", ".avi")
 videos = sorted([p for p in glob.glob(os.path.join(EPISODES_DIR, "*")) if p.lower().endswith(exts)],
                 key=natural_key)[:MAX_EPISODES]
-print(f"[extract] {len(videos)} episode (maks {MAX_EPISODES})", flush=True)
+dlog(f"[extract] {len(videos)} episode (maks {MAX_EPISODES})")
 
-for i, vid_path in enumerate(tqdm(videos, desc="[extract]", total=len(videos)), 1):
-    extract_episode(vid_path, i, len(videos))
+_t_ext0 = time.time()
+_ext_bar = tqdm(videos, desc="[extract]", total=len(videos))
+for i, vid_path in enumerate(_ext_bar, 1):
+    _ext_bar.set_postfix_str(os.path.basename(vid_path))
+    extract_episode(vid_path, i, len(videos), bar=_ext_bar)
 
-print("[extract] selesai", flush=True)
+print(f"[extract] selesai: {len(videos)} episode, {time.time() - _t_ext0:.1f} dtk", flush=True)

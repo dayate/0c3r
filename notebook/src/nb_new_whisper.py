@@ -44,6 +44,12 @@ import wave
 
 from tqdm.auto import tqdm
 
+# dlog didefinisikan cell debug log (3c, jalan sebelum cell ini); fallback
+# no-op kalau cell itu belum jalan, supaya cell ini tetap bisa jalan sendiri.
+if "dlog" not in globals():
+    def dlog(msg):
+        return None
+
 import numpy as np
 
 # Nilai dari cell config kalau ada; default di sini supaya cell ini tetap
@@ -181,7 +187,7 @@ def _get_model(force_cpu=False):
     _preload_cublas()
     from faster_whisper import WhisperModel
     if force_cpu:
-        print("  [whisper] pakai CPU int8 (fallback libcublas)", flush=True)
+        dlog("  [whisper] pakai CPU int8 (fallback libcublas)")
         return WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
     try:
         import torch
@@ -190,7 +196,7 @@ def _get_model(force_cpu=False):
         has_cuda = False
     if has_cuda:
         return WhisperModel(WHISPER_MODEL, device="cuda", compute_type="float16")
-    print("  [whisper] GPU tidak tersedia, fallback CPU int8 (lebih lambat)", flush=True)
+    dlog("  [whisper] GPU tidak tersedia, fallback CPU int8 (lebih lambat)")
     return WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
 
 
@@ -298,13 +304,13 @@ def _transcribe_chunk(model, wav_path, start, dur):
         except RuntimeError as e:
             if "cublas" not in str(e).lower() and "libcublas" not in str(e).lower():
                 raise
-            print("  [whisper] libcublas.so.12 tidak ditemukan di GPU, "
-                  "fallback ke CPU int8 (lebih lambat, tapi jalan)", flush=True)
+            dlog("  [whisper] libcublas.so.12 tidak ditemukan di GPU, "
+                 "fallback ke CPU int8 (lebih lambat, tapi jalan)")
             _cpu_model = _get_model(force_cpu=True)
             out, n_nospeech = _transcribe_intervals(_cpu_model, audio, start)
         if n_nospeech:
-            print(f"  [whisper] chunk {start:.0f}s: {n_nospeech} segmen "
-                  f"dibuang (no_speech_prob > {NO_SPEECH_MAX})", flush=True)
+            dlog(f"  [whisper] chunk {start:.0f}s: {n_nospeech} segmen "
+                 f"dibuang (no_speech_prob > {NO_SPEECH_MAX})")
         return out
     finally:
         if os.path.exists(tmp):
@@ -413,8 +419,8 @@ def rescan_misses(vid_path, fused):
     dropped = []
     need = ("get_engine", "load_crop", "ocr_batch", "_merge_boxes")
     if any(n not in globals() for n in need):
-        print("  [rescan] fungsi OCR tidak ada di sesi ini, dilewati "
-              "(jalankan cell OCR dulu)", flush=True)
+        dlog("  [rescan] fungsi OCR tidak ada di sesi ini, dilewati "
+             "(jalankan cell OCR dulu)")
         return fused, stats, dropped
     engine = get_engine()
     tmpd = os.path.join(WORK_DIR, "rescan")
@@ -514,25 +520,33 @@ def drop_repeat_asr(segs):
 _whisper_model = None  # cache model antar episode (load sekali per sesi)
 
 
-def whisper_episode(vid_path, i=None, total=None):
+def whisper_episode(vid_path, i=None, total=None, bar=None):
     """Whisper + fusi satu episode (dipakai cell ini + cell GUI Gradio).
-    Return True kalau diproses, False kalau dilewati (belum OCR / sudah fusi)."""
+    Return True kalau diproses, False kalau dilewati (belum OCR / sudah fusi).
+    Detail per chunk hanya ke file log (dlog); bar diperbarui live lewat
+    postfix (episode, segmen ASR, durasi ASR maks)."""
     global _whisper_model
     stem = os.path.splitext(os.path.basename(vid_path))[0]
     ep_json = os.path.join(PER_EP_DIR, f"{stem}_ocr.json")
     whisper_json = os.path.join(PER_EP_DIR, f"{stem}_whisper.json")
     tag = f"{i}/{total} " if i is not None else ""
     if not os.path.exists(ep_json):
-        print(f"[whisper] {tag}{stem}: skip (belum OCR)", flush=True)
+        dlog(f"[whisper] {tag}{stem}: skip (belum OCR)")
+        if bar is not None:
+            bar.set_postfix_str(f"{stem} skip")
         return False
     with open(ep_json, encoding="utf-8") as f:
         payload = json.load(f)
     if payload.get("whisper_applied") and payload.get("whisper_fingerprint") == _whisper_fingerprint():
-        print(f"[whisper] {tag}{stem}: skip (fusi sudah ada)", flush=True)
+        dlog(f"[whisper] {tag}{stem}: skip (fusi sudah ada)")
+        if bar is not None:
+            bar.set_postfix_str(f"{stem} skip")
         return False
     ocr_segs = payload.get("segments", [])
     dur, vw, vh = probe(vid_path)
-    print(f"[whisper] {tag}{stem} | {dur:.1f}s {len(ocr_segs)} segmen OCR", flush=True)
+    dlog(f"[whisper] {tag}{stem} | {dur:.1f}s {len(ocr_segs)} segmen OCR")
+    if bar is not None:
+        bar.set_postfix_str(f"{stem} {dur:.0f}s {len(ocr_segs)} segmen")
 
     if _whisper_model is None:
         _whisper_model = _get_model()
@@ -568,24 +582,29 @@ def whisper_episode(vid_path, i=None, total=None):
             whisper_segs.extend(got)
         else:
             whisper_segs.extend(data.get("segments", []))
+        if bar is not None:
+            _max_asr = max((float(s["end"]) - float(s["start"])
+                            for s in whisper_segs), default=0.0)
+            bar.set_postfix_str(f"{stem} chunk {start:.0f}s "
+                                f"{len(whisper_segs)} segmen ASR maks {_max_asr:.1f}s")
     whisper_segs.sort(key=lambda x: float(x["start"]))
     whisper_segs, _n_rep = drop_repeat_asr(whisper_segs)
     if _n_rep:
-        print(f"[whisper] {tag}{stem}: {_n_rep} segmen ASR berulang "
-              f"(>={DROP_REPEAT_ASR}x) dibuang", flush=True)
+        dlog(f"[whisper] {tag}{stem}: {_n_rep} segmen ASR berulang "
+             f"(>={DROP_REPEAT_ASR}x) dibuang")
 
     fused, stats = fuse_segments(ocr_segs, whisper_segs)
     fused, rstats, dropped = rescan_misses(vid_path, fused)
     if rstats["rescanned"]:
-        print(f"[whisper] {tag}{stem}: re-scan {rstats['rescanned']} "
-              f"segmen Whisper-only, pulih {rstats['recovered']}, "
-              f"tetap hilang {rstats['still_missing']}, "
-              f"dibuang {rstats['dropped']}", flush=True)
+        dlog(f"[whisper] {tag}{stem}: re-scan {rstats['rescanned']} "
+             f"segmen Whisper-only, pulih {rstats['recovered']}, "
+             f"tetap hilang {rstats['still_missing']}, "
+             f"dibuang {rstats['dropped']}")
     if dropped:
         review_path = os.path.join(PER_EP_DIR, f"{stem}_review_asr.json")
         write_json_atomic(review_path, {"episode": stem, "dropped": dropped})
-        print(f"[whisper] {tag}{stem}: {len(dropped)} segmen ASR gagal "
-              f"re-scan dibuang, lihat {review_path}", flush=True)
+        dlog(f"[whisper] {tag}{stem}: {len(dropped)} segmen ASR gagal "
+             f"re-scan dibuang, lihat {review_path}")
     # Fusi bisa menimbulkan overlap (timing OCR digeser ke timing kata
     # Whisper + segmen Whisper-only disisipkan). Rapikan di sini kalau
     # normalisasi tersedia; kalau tidak (mis. cell 3b lama yang jalan),
@@ -593,9 +612,9 @@ def whisper_episode(vid_path, i=None, total=None):
     # lagi sebelum menulis SRT ID, jadi ini bukan satu-satunya pengaman.
     if "normalize_segments" in globals():
         fused, _nstats = normalize_segments(fused)
-        print(f"[whisper] {tag}{stem}: normalisasi "
-              f"dipotong={_nstats['trimmed']} dibuang={_nstats['dropped']} "
-              f"dibungkus={_nstats['wrapped']} dipecah={_nstats['split']}", flush=True)
+        dlog(f"[whisper] {tag}{stem}: normalisasi "
+             f"dipotong={_nstats['trimmed']} dibuang={_nstats['dropped']} "
+             f"dibungkus={_nstats['wrapped']} dipecah={_nstats['split']}")
     else:
         _trimmed = 0
         for _i in range(len(fused) - 1):
@@ -604,8 +623,7 @@ def whisper_episode(vid_path, i=None, total=None):
                 fused[_i]["end"] = round(float(fused[_i + 1]["start"]) - 0.04, 3)
                 _trimmed += 1
         if _trimmed:
-            print(f"[whisper] {tag}{stem}: potong overlap sederhana {_trimmed}",
-                  flush=True)
+            dlog(f"[whisper] {tag}{stem}: potong overlap sederhana {_trimmed}")
     payload["segments"] = fused
     payload["whisper_applied"] = True
     payload["whisper_fingerprint"] = fp
@@ -613,18 +631,29 @@ def whisper_episode(vid_path, i=None, total=None):
     write_json_atomic(whisper_json, {"episode": stem, "model": WHISPER_MODEL,
                                      "segments": whisper_segs})
     write_srt(fused, os.path.join(PER_EP_DIR, f"{stem}_zh.srt"), "text_zh")
-    print(f"[whisper] {tag}{stem}: timing diperbaiki {stats['timing_fixed']}, "
-          f"whisper-only {stats['whisper_only']}, konflik {stats['conflict']}, "
-          f"ocr-only {stats['ocr_only']}", flush=True)
+    dlog(f"[whisper] {tag}{stem}: timing diperbaiki {stats['timing_fixed']}, "
+         f"whisper-only {stats['whisper_only']}, konflik {stats['conflict']}, "
+         f"ocr-only {stats['ocr_only']}")
+    if bar is not None:
+        bar.set_postfix_str(f"{stem} timing {stats['timing_fixed']} "
+                            f"asr-only {stats['whisper_only']}")
     return True
 
 
 exts = (".mp4", ".mkv", ".webm", ".mov", ".avi")
 videos = sorted([p for p in glob.glob(os.path.join(EPISODES_DIR, "*")) if p.lower().endswith(exts)],
                 key=natural_key)[:MAX_EPISODES]
-print(f"[whisper] {len(videos)} episode (maks {MAX_EPISODES}) | model {WHISPER_MODEL}", flush=True)
+dlog(f"[whisper] {len(videos)} episode (maks {MAX_EPISODES}) | model {WHISPER_MODEL}")
 
-for i, vid_path in enumerate(tqdm(videos, desc="[whisper]", total=len(videos)), 1):
-    whisper_episode(vid_path, i, len(videos))
+_t_wh0 = time.time()
+_n_wh_proc = 0
+_n_wh_skip = 0
+_wh_bar = tqdm(videos, desc="[whisper]", total=len(videos))
+for i, vid_path in enumerate(_wh_bar, 1):
+    _wh_bar.set_postfix_str(os.path.basename(vid_path))
+    if whisper_episode(vid_path, i, len(videos), bar=_wh_bar):
+        _n_wh_proc += 1
+    else:
+        _n_wh_skip += 1
 
-print("[whisper] selesai", flush=True)
+print(f"[whisper] selesai: {_n_wh_proc} diproses, {_n_wh_skip} dilewati, {time.time() - _t_wh0:.1f} dtk", flush=True)
