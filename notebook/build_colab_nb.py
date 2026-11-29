@@ -115,6 +115,7 @@ def main():
         c(config),
         c("## 3b — Validator SRT", "md"),
         c(code("nb_new_validate.py")),
+        c(code("nb_new_debug_log.py")),
         c(code("nb_new_md7.md"), "md"),
         c("## 4 — Extract (Copy ke Lokal + Frame)", "md"),
         c(code("nb_new_extract.py")),

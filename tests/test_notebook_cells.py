@@ -60,11 +60,11 @@ assert g["copy_episode_to_local"](vid) == _loc  # sudah ada -> skip copy
 _dur, _vw, _vh = g["probe"](vid)
 assert _dur > 0 and (_vw, _vh) == (640, 360), (_dur, _vw, _vh)
 _local_vid, _tot = g["extract_frames"](vid, _dur)
-assert _local_vid == _loc and _tot["frames"] == 2, _tot  # fps 0.5 x 3 dtk
+assert _local_vid == _loc and _tot["frames"] == 3, _tot  # fps 1.0 x 3 dtk
 _manifest = os.path.join(g["frame_dir_for"](stem, 0), "manifest.json")
-assert json.load(open(_manifest, encoding="utf-8"))["frames"] == 2
+assert json.load(open(_manifest, encoding="utf-8"))["frames"] == 3
 _local_vid2, _tot2 = g["extract_frames"](vid, _dur)  # resume: manifest sudah ada
-assert _tot2["frames"] == 2 and _tot2["extract"] == 0.0, _tot2
+assert _tot2["frames"] == 3 and _tot2["extract"] == 0.0, _tot2
 assert g["frame_dir_for"](stem, 0).startswith(g["LOCAL_DIR"])
 _lv, _d, _w, _h = g["extract_episode"](vid)
 assert _lv == _loc and _d == _dur and (_w, _h) == (640, 360)
@@ -186,9 +186,9 @@ assert all(d["reason"] == "asr_rescan_failed" for d in _dropped), _dropped
 assert g["UPSCALE"] == _old_up, g["UPSCALE"]  # upscale dikembalikan setelah re-scan
 print("CELL WHISPER RESCAN OK")
 
-# Fingerprint baru (VAD + temperature fallback + drop ASR).
+# Fingerprint baru (VAD per-chunk + temperature fallback + drop ASR).
 _fp = g["_whisper_fingerprint"]()
-assert _fp["vad_filter"] is True, _fp
+assert _fp["vad_mode"] == "per-chunk", _fp
 assert _fp["temperature"] == [0.0, 0.2, 0.4], _fp
 assert _fp["no_speech_max"] == g["NO_SPEECH_MAX"] == 0.5, _fp
 assert _fp["drop_repeat_asr"] == g["DROP_REPEAT_ASR"] == 3, _fp
@@ -217,7 +217,15 @@ assert _arr.dtype.name == "float32" and _arr.shape == (16000,), _arr.shape
 assert abs(float(_arr[0]) - 1000 / 32768.0) < 1e-6
 print("CELL WHISPER WAV OK")
 
-# Whisper fallback: model GPU gagal libcublas -> ganti CPU, chunk tetap jadi
+# Whisper fallback: model GPU gagal libcublas -> ganti CPU, chunk tetap jadi.
+# _transcribe_chunk kini memanggil get_speech_timestamps dulu (per-chunk
+# VAD, 2026-11-29); WAV tes berupa nada konstan yang VAD asli anggap
+# sunyi -> stub VAD mengembalikan 1 interval selebar audio supaya stub
+# model tetap terpanggil. Stub dipulihkan setelah tes per-chunk di bawah.
+import faster_whisper.vad as _fw_vad
+_orig_gst = _fw_vad.get_speech_timestamps
+_fw_vad.get_speech_timestamps = lambda audio, vad_options=None, sampling_rate=16000: [
+    {"start": 0, "end": len(audio)}]
 import wave as _wave2, struct as _struct2
 _fwav = os.path.join(td, "fallback.wav")
 with _wave2.open(_fwav, "wb") as _wf:
@@ -246,7 +254,7 @@ print("CELL WHISPER CUBLAS FALLBACK OK")
 # yang <= 0.5 lolos dan menyimpan nilainya.
 class _NsModel:
     def transcribe(self, audio, **kw):
-        assert kw.get("vad_filter") is True, kw
+        assert kw.get("vad_filter") is False, kw
         assert kw.get("temperature") == [0.0, 0.2, 0.4], kw
         class _S:
             def __init__(self, s, e, txt, nsp):
@@ -260,6 +268,34 @@ _ns = g["_transcribe_chunk"](_NsModel(), _fwav, 0.0, 1.0)
 assert len(_ns) == 1 and _ns[0]["text"] == "再见", _ns
 assert _ns[0]["no_speech_prob"] == 0.4, _ns
 print("CELL NO SPEECH FILTER OK")
+
+# Per-chunk VAD: tiap interval VAD di-transcribe terpisah (vad_filter
+# False), timestamp di-offset ke waktu video; model tidak pernah mendengar
+# audio gabungan (monster 24 dtk run 4 tidak bisa terbentuk).
+_fw_vad.get_speech_timestamps = lambda audio, vad_options=None, sampling_rate=16000: [
+    {"start": 0, "end": 8000}, {"start": 8000, "end": 16000}]
+class _ChunkModel:
+    def __init__(self):
+        self.calls = []
+    def transcribe(self, audio, **kw):
+        assert kw.get("vad_filter") is False, kw
+        self.calls.append(len(audio))
+        class _S:
+            def __init__(self, s, e, txt):
+                self.start, self.end, self.text = s, e, txt
+                self.words = []
+                self.avg_logprob = -0.1
+                self.no_speech_prob = 0.0
+        return [_S(0.0, len(audio) / 16000.0, "halo")], {}
+_cm = _ChunkModel()
+g["_cpu_model"] = None
+_pc = g["_transcribe_chunk"](_cm, _fwav, 0.0, 1.0)
+assert _cm.calls == [8000, 8000], _cm.calls
+assert len(_pc) == 2, _pc
+assert _pc[0]["start"] == 0.0 and _pc[0]["end"] == 0.5, _pc
+assert _pc[1]["start"] == 0.5 and _pc[1]["end"] == 1.0, _pc
+_fw_vad.get_speech_timestamps = _orig_gst  # pulihkan VAD asli
+print("CELL PER-CHUNK VAD OK")
 
 # Validator cadangan: cell Translate jalan tanpa cell 3b tetap punya validator
 g2 = dict(g)
@@ -643,12 +679,14 @@ print("CELL BLUR NONE OK")
 
 
 # Metode cepat 2026-11-27: Whisper "small" + beam 1 (dari cell config),
-# bukan large-v3-turbo beam 5. Cell tetap bisa jalan sendiri (default small).
+# bukan large-v3-turbo beam 5 — itu hanya profil colab sejak 2026-11-29.
+# Cell tetap bisa jalan sendiri (default small). FPS 1.0 sejak 2026-11-29
+# (akurasi OCR diprioritaskan di atas waktu proses).
 assert g["WHISPER_MODEL"] == "small", g["WHISPER_MODEL"]
 assert g["WHISPER_BEAM"] == 1, g["WHISPER_BEAM"]
 assert g["_whisper_fingerprint"]()["model"] == "small"
 assert g["_whisper_fingerprint"]()["beam_size"] == 1
-assert g["FPS"] == 0.5, g["FPS"]
+assert g["FPS"] == 1.0, g["FPS"]
 print("CELL WHISPER SMALL OK")
 
 # Fingerprint JSON round-trip (bug 2026-11-27, sama seperti lokal):
@@ -671,8 +709,9 @@ for _prof, _out in (("colab", "colab-suba-hardsub-v2.ipynb"),
                  capture_output=True, text=True, cwd=BASE)
     assert _r.returncode == 0, _r.stderr
     _nb = json.load(open(os.path.join(BASE, "notebook", _out), encoding="utf-8"))
-    # colab 27 cell; kaggle 26 (langkah mount Drive jadi 1 cell markdown).
-    assert len(_nb["cells"]) == (27 if _prof == "colab" else 26), len(_nb["cells"])
+    # colab 28 cell; kaggle 27 (langkah mount Drive jadi 1 cell markdown).
+    # +1 dari cell debug log 3c (2026-11-29).
+    assert len(_nb["cells"]) == (28 if _prof == "colab" else 27), len(_nb["cells"])
     # Judul section harus markdown cell, bukan code cell berisi komentar.
     _headers = [c for c in _nb["cells"]
                 if "".join(c.get("source", [])).startswith("## ")]
@@ -696,10 +735,12 @@ for _prof, _out in (("colab", "colab-suba-hardsub-v2.ipynb"),
     if _prof == "kaggle":
         assert _g2["EPISODES_DIR"].startswith("/kaggle/input/"), _g2["EPISODES_DIR"]
         assert _g2["BASE_OUT_DIR"].startswith("/kaggle/working/"), _g2["BASE_OUT_DIR"]
-        assert _g2["FPS"] == 0.5 and _g2["WHISPER_MODEL"] == "small"
+        assert _g2["FPS"] == 1.0 and _g2["WHISPER_MODEL"] == "small"
         assert _g2["WHISPER_BEAM"] == 1
     else:
         assert _g2["EPISODES_DIR"].startswith("/content/drive/"), _g2["EPISODES_DIR"]
+        assert _g2["FPS"] == 1.0 and _g2["WHISPER_MODEL"] == "large-v3-turbo"
+        assert _g2["WHISPER_BEAM"] == 5
     # OCR GPU (2026-11-27): profil notebook pakai RapidOCR 3.x.
     assert _g2["OCR_ENGINE"] == "rapidocr3-gpu", _g2["OCR_ENGINE"]
     assert _g2["PROFILES"][_prof]["ocr_engine"] == "rapidocr3-gpu"
@@ -724,6 +765,14 @@ for _prof, _out in (("colab", "colab-suba-hardsub-v2.ipynb"),
     # HEVC 1080p (2026-11-29): NVENC hevc CQ 28, bukan h264 CQ 24.
     assert any('"hevc_nvenc"' in s for s in _srcs), "NVENC harus HEVC"
     assert any('"-cq", "28"' in s for s in _srcs), "CQ NVENC harus 28"
+    # Cell debug log 3c (2026-11-29): tee stdout/stderr -> log-colab.txt,
+    # ada di kedua profil, SETELAH validator dan SEBELUM stage cells.
+    assert any("log-colab.txt" in s for s in _srcs), "cell debug log hilang"
+    assert any("def stop_debug_log" in s for s in _srcs), "stop_debug_log hilang"
+    _dbg_i = next(i for i, s in enumerate(_srcs) if "log-colab.txt" in s)
+    _val_i = next(i for i, s in enumerate(_srcs) if "def validate_segments" in s)
+    _ext_i = next(i for i, s in enumerate(_srcs) if "def extract_episode" in s)
+    assert _val_i < _dbg_i < _ext_i, (_val_i, _dbg_i, _ext_i)
     if _prof == "colab":
         assert "nvidia-cudnn-cu13" in _install_src and "nvidia-cublas-cu12" in _install_src
         # cudnn-cu12 tidak boleh ada di BARIS pip (komentar boleh menyebutnya
@@ -787,3 +836,40 @@ assert _gg["_job_snapshot"]()["done"] is True
 _gg["_run_job"]("colab", "none", [], None)
 assert _gg["_job_snapshot"]()["error"] is not None
 print("CELL GRADIO OK")
+
+# Cell debug log 3c (2026-11-29): tee stdout/stderr -> log-colab.txt.
+# Exec di namespace terpisah dengan BASE_OUT_DIR temp; sys.stdout asli
+# WAJIB dipulihkan di finally supaya output tes tidak ikut ter-tee.
+import sys as _sys_dbg
+_dbg_dir = os.path.join(td, "debug_log")
+os.makedirs(_dbg_dir, exist_ok=True)
+_dbg_src = open(os.path.join(SRC, "nb_new_debug_log.py"), encoding="utf-8").read()
+_dbg_ns = {"__name__": "__main__", "BASE_OUT_DIR": _dbg_dir}
+_dbg_stdout, _dbg_stderr = sys.stdout, sys.stderr
+try:
+    exec(compile(_dbg_src, "debug_log", "exec"), _dbg_ns)
+    _log_path = os.path.join(_dbg_dir, "log-colab.txt")
+    assert os.path.exists(_log_path), "log-colab.txt tidak dibuat"
+    assert sys.stdout is not _dbg_stdout, "tee stdout tidak terpasang"
+    print("baris tes debug log", flush=True)  # masuk log + output
+    _log_txt = open(_log_path, encoding="utf-8").read()
+    assert "sesi debug-log" in _log_txt, _log_txt
+    assert "[debug-log] aktif" in _log_txt and "log-colab.txt" in _log_txt
+    assert "baris tes debug log" in _log_txt, _log_txt
+    # Re-run cell: idempotent, tidak menumpuk tee (log tidak ganda).
+    exec(compile(_dbg_src, "debug_log", "exec"), _dbg_ns)
+    _log_txt2 = open(_log_path, encoding="utf-8").read()
+    assert _log_txt2.count("[debug-log] aktif") == 1, _log_txt2
+    assert "sudah aktif" in _log_txt2, _log_txt2
+    # stop_debug_log: stdout kembali asli, file tertutup, penanda tercatat.
+    _dbg_ns["stop_debug_log"]()
+    assert sys.stdout is _dbg_stdout, "stdout tidak dipulihkan stop_debug_log"
+    assert sys.stderr is _dbg_stderr, "stderr tidak dipulihkan stop_debug_log"
+    assert "debug-log berhenti" in open(_log_path, encoding="utf-8").read()
+finally:
+    sys.stdout, sys.stderr = _dbg_stdout, _dbg_stderr
+# Fail-soft: tanpa BASE_OUT_DIR -> peringatan, stdout tidak berubah.
+_dbg_ns2 = {"__name__": "__main__"}
+exec(compile(_dbg_src, "debug_log", "exec"), _dbg_ns2)
+assert sys.stdout is _dbg_stdout and _dbg_ns2.get("_LOG_PATH") is None
+print("CELL DEBUG LOG OK")

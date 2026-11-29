@@ -373,8 +373,8 @@ assert lp._frame_sig(_a) == lp._frame_sig(_a.copy())
 assert lp._frame_sig(_a) != lp._frame_sig(_a + 1)
 print("LOCAL FRAME SIG OK")
 
-# --- metode cepat 2026-11-27: FPS 0.5, Whisper small + beam 1, paralel ---
-assert lp.FPS == 0.5, lp.FPS
+# --- metode cepat 2026-11-27: FPS 1.0, Whisper small + beam 1, paralel ---
+assert lp.FPS == 1.0, lp.FPS
 assert lp.WHISPER_MODEL == "small", lp.WHISPER_MODEL
 assert lp.WHISPER_BEAM == 1, lp.WHISPER_BEAM
 assert lp._whisper_fingerprint()["model"] == "small"
@@ -437,7 +437,7 @@ print("LOCAL RESCAN OK")
 
 # --- whisper: fingerprint baru (VAD + temperature fallback + drop ASR) ---
 _fp = lp._whisper_fingerprint()
-assert _fp["vad_filter"] is True, _fp
+assert _fp["vad_mode"] == "per-chunk", _fp
 assert _fp["temperature"] == [0.0, 0.2, 0.4], _fp
 assert _fp["no_speech_max"] == lp.NO_SPEECH_MAX == 0.5, _fp
 assert _fp["drop_repeat_asr"] == lp.DROP_REPEAT_ASR == 3, _fp
@@ -455,6 +455,14 @@ assert [s["text"] for s in _kept] == ["我只想要把你弄得很快", "换一�
 print("LOCAL DROP REPEAT ASR OK")
 
 # --- filter no_speech: segmen ASR dengan no_speech_prob > 0.5 dibuang ---
+# _transcribe_chunk kini memanggil get_speech_timestamps dulu (per-chunk
+# VAD, 2026-11-29); WAV tes berupa nada konstan yang VAD asli anggap
+# sunyi -> stub VAD mengembalikan 1 interval selebar audio supaya stub
+# model tetap terpanggil. Stub dipulihkan setelah tes per-chunk di bawah.
+import faster_whisper.vad as _fw_vad
+_orig_gst = _fw_vad.get_speech_timestamps
+_fw_vad.get_speech_timestamps = lambda audio, vad_options=None, sampling_rate=16000: [
+    {"start": 0, "end": len(audio)}]
 import wave as _wave, struct as _struct
 _nswav = os.path.join(td, "nospeech.wav")
 with _wave.open(_nswav, "wb") as _wf:
@@ -462,7 +470,7 @@ with _wave.open(_nswav, "wb") as _wf:
     _wf.writeframes(_struct.pack("<16000h", *([1000] * 16000)))
 class _NsModel:
     def transcribe(self, audio, **kw):
-        assert kw.get("vad_filter") is True, kw
+        assert kw.get("vad_filter") is False, kw
         assert kw.get("temperature") == [0.0, 0.2, 0.4], kw
         class _S:
             def __init__(self, s, e, txt, nsp):
@@ -476,6 +484,34 @@ _ns = lp._transcribe_chunk(_NsModel(), _nswav, 0.0, 1.0)
 assert len(_ns) == 1 and _ns[0]["text"] == "再见", _ns
 assert _ns[0]["no_speech_prob"] == 0.4, _ns
 print("LOCAL NO SPEECH FILTER OK")
+
+# --- per-chunk VAD: tiap interval VAD di-transcribe terpisah (vad_filter
+# False), timestamp di-offset ke waktu video; model tidak pernah mendengar
+# audio gabungan (monster 24 dtk run 4 tidak bisa terbentuk). ---
+_fw_vad.get_speech_timestamps = lambda audio, vad_options=None, sampling_rate=16000: [
+    {"start": 0, "end": 8000}, {"start": 8000, "end": 16000}]
+class _ChunkModel:
+    def __init__(self):
+        self.calls = []
+    def transcribe(self, audio, **kw):
+        assert kw.get("vad_filter") is False, kw
+        self.calls.append(len(audio))
+        class _S:
+            def __init__(self, s, e, txt):
+                self.start, self.end, self.text = s, e, txt
+                self.words = []
+                self.avg_logprob = -0.1
+                self.no_speech_prob = 0.0
+        return [_S(0.0, len(audio) / 16000.0, "halo")], {}
+_cm = _ChunkModel()
+lp._cpu_model = None
+_pc = lp._transcribe_chunk(_cm, _nswav, 0.0, 1.0)
+assert _cm.calls == [8000, 8000], _cm.calls
+assert len(_pc) == 2, _pc
+assert _pc[0]["start"] == 0.0 and _pc[0]["end"] == 0.5, _pc
+assert _pc[1]["start"] == 0.5 and _pc[1]["end"] == 1.0, _pc
+_fw_vad.get_speech_timestamps = _orig_gst  # pulihkan VAD asli
+print("LOCAL PER-CHUNK VAD OK")
 
 # --- paralel: OCR + Whisper jalan berbarengan, bukan antre ---
 import time as _time
@@ -543,19 +579,19 @@ if _ilu2.find_spec("yaml") is not None:
     assert _profs["colab"]["mount_drive"] is True
     assert _profs["kaggle"]["mount_drive"] is False
     assert _profs["kaggle"]["episodes_dir"].startswith("/kaggle/input/")
-    assert _profs["colab"]["fps"] == 0.5 and _profs["colab"]["whisper_model"] == "small"
-    assert _profs["colab"]["whisper_beam"] == 1
-    assert _profs["pc"]["fps"] == 0.5 and _profs["pc"]["whisper_model"] == "small"
+    assert _profs["colab"]["fps"] == 1.0 and _profs["colab"]["whisper_model"] == "large-v3-turbo"
+    assert _profs["colab"]["whisper_beam"] == 5
+    assert _profs["pc"]["fps"] == 1.0 and _profs["pc"]["whisper_model"] == "small"
     assert _profs["pc"]["whisper_beam"] == 1
     lp.apply_profile("colab")
-    assert lp.PROFILE == "colab" and lp.FPS == 0.5
-    assert lp.WHISPER_MODEL == "small" and lp.WHISPER_BEAM == 1
+    assert lp.PROFILE == "colab" and lp.FPS == 1.0
+    assert lp.WHISPER_MODEL == "large-v3-turbo" and lp.WHISPER_BEAM == 5
     assert lp.OCR_ENGINE == "rapidocr3-gpu"
     assert lp.fingerprint()["profile"] == "colab"
     assert lp.fingerprint()["ocr"] == "rapidocr3-gpu"
     assert lp._whisper_fingerprint()["profile"] == "colab"
     lp.apply_profile("pc")
-    assert lp.PROFILE == "pc" and lp.FPS == 0.5 and lp.WHISPER_MODEL == "small"
+    assert lp.PROFILE == "pc" and lp.FPS == 1.0 and lp.WHISPER_MODEL == "small"
     assert lp.OCR_ENGINE == "rapidocr1-cpu"
     assert lp.CRF == 26, lp.CRF
     assert lp.fingerprint()["profile"] == "pc"

@@ -20,9 +20,9 @@ LOCAL_DIR = "/content/suba_local"
 MAX_EPISODES = 200
 
 # --- Parameter OCR ---
-FPS = 0.5               # semua profil 0,5 fps sejak 2026-11-28 (tes ep 1:
-                        # hemat ~60 dtk OCR, hilang ~7 baris — fusi Whisper
-                        # menambal timing kasar)
+FPS = 1.0               # semua profil 1,0 fps sejak 2026-11-29 (akurasi OCR
+                        # diprioritaskan di atas waktu proses, keputusan
+                        # Taufik; dulu 0,5 fps sejak 2026-11-28, D8 ditutup)
 # Mesin OCR (dari profil, lihat profiles.yaml):
 #   rapidocr3-gpu = RapidOCR 3.x + onnxruntime-gpu, colab/kaggle (tes: 8,4x
 #     lebih cepat dari CPU, 0,62 vs 5,25 dtk/frame, teks identik).
@@ -40,10 +40,11 @@ CHUNK_SECONDS = 600     # checkpoint OCR per chunk, aman di-interrupt
 
 # --- Parameter Whisper (timing) ---
 # Whisper HANYA dipakai buat timing + cadangan; teks tetap dari OCR.
-# Semua profil pakai "small" beam 1 (greedy) sejak 2026-11-28 (tes ep 1):
-# di T4 tetap cepat dan hemat ~10-15 dtk vs large-v3-turbo beam 5.
-WHISPER_MODEL = "small"
-WHISPER_BEAM = 1        # beam 1 = greedy, tercepat
+# Colab: large-v3-turbo beam 5 (kembali ke pra-D8, 2026-11-29).
+# Lokal (pc/vm/instabox) + Kaggle: "small" beam 1 (greedy) — di CPU
+# small ~4-6x lebih cepat dari large-v3-turbo.
+WHISPER_MODEL = "large-v3-turbo"
+WHISPER_BEAM = 5        # beam 5 = default pra-D8 untuk large-v3-turbo
 WHISPER_LANG = "zh"
 
 # --- Parameter Re-scan (baris hilang) ---

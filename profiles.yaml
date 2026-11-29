@@ -49,14 +49,15 @@ profiles:
     base_out_dir: /content/drive/MyDrive/duanju/suba_hardsub
     # Scratch di disk lokal (BUKAN Drive): salinan episode + frame extract.
     local_dir: /content/suba_local
-    # 0,5 fps + Whisper small sejak 2026-11-28 (tes ep 1: hemat ~60+15 dtk,
-    # cek baris hilang vs run 1,0 fps).
-    fps: 0.5
+    # fps 1,0 (akurasi OCR diprioritaskan di atas waktu proses, keputusan
+    # 2026-11-29 — dulu 0,5 fps sejak 2026-11-28, D8 ditutup) + Whisper
+    # large-v3-turbo beam 5 (kembali ke pra-D8; lokal tetap small).
+    fps: 1.0
     roi: [0.05, 0.55, 0.95, 0.93]
     min_conf: 0.55
     upscale: 3
-    whisper_model: small
-    whisper_beam: 1
+    whisper_model: large-v3-turbo
+    whisper_beam: 5
 
   kaggle:
     platform: kaggle
@@ -66,8 +67,9 @@ profiles:
     base_out_dir: /kaggle/working/suba_hardsub
     # Scratch di disk lokal (/kaggle/input juga mount): salinan episode + frame.
     local_dir: /kaggle/working/suba_local
-    # 0,5 fps + Whisper small sejak 2026-11-28 (sama seperti colab).
-    fps: 0.5
+    # fps 1,0 (akurasi OCR diprioritaskan, keputusan 2026-11-29);
+    # Whisper tetap small beam 1 (hanya Colab yang kembali large-turbo).
+    fps: 1.0
     roi: [0.05, 0.55, 0.95, 0.93]
     min_conf: 0.55
     upscale: 3
@@ -76,10 +78,10 @@ profiles:
 
   pc:
     platform: local
-    note: "PC Taufik (i5-3550, tanpa GPU). OCR 0,5 fps + Whisper small, jalan paralel."
+    note: "PC Taufik (i5-3550, tanpa GPU). OCR 1,0 fps + Whisper small, jalan paralel."
     episodes_dir: input
     base_out_dir: output
-    fps: 0.5
+    fps: 1.0
     roi: [0.05, 0.55, 0.95, 0.93]
     min_conf: 0.55
     upscale: 3

@@ -19,7 +19,7 @@ step-3.7-flash (CipRouter) -> review — baris yang gagal membuat episode
 berhenti + review.json (SRT ID tetap tidak boleh berisi baris Mandarin).
 
 Whisper HANYA untuk timing, jadi model kecil ("small", beam 1/greedy) cukup —
-~4-6x lebih cepat dari large-v3-turbo di CPU. OCR 0.5 fps (timing kasar
+~4-6x lebih cepat dari large-v3-turbo di CPU. OCR 1.0 fps (timing kasar
 diperbaiki fusi Whisper). OCR + Whisper jalan paralel (thread).
 
 Input  : ./input/*.mp4
@@ -54,6 +54,14 @@ import wave
 from concurrent.futures import ThreadPoolExecutor
 
 sys.stdout.reconfigure(encoding="utf-8")
+
+# Unduh model HF berkinerja tinggi via Xet (pengganti hf_transfer yang
+# SUDAH deprecated di huggingface_hub 2.x — terverifikasi di venv
+# 2026-11-29: huggingface_hub 2.5.0 hanya memunculkan FutureWarning untuk
+# HF_HUB_ENABLE_HF_TRANSFER, tanpa mempercepat unduhan); harus dipasang
+# SEBELUM import faster-whisper pertama kali (lazy di _get_model);
+# env lokal butuh `pip install hf-xet` (lihat requirements-local.txt).
+os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 INPUT_DIR = os.path.join(BASE_DIR, "input")
@@ -746,7 +754,7 @@ def _whisper_fingerprint():
         "profile": PROFILE,
         "model": WHISPER_MODEL,
         "lang": WHISPER_LANG,
-        "vad_filter": True,
+        "vad_mode": "per-chunk",
         "condition_on_previous_text": False,
         "temperature": WHISPER_TEMPERATURES,
         "beam_size": WHISPER_BEAM,
@@ -823,6 +831,9 @@ def _preload_cublas():
 
 
 def _get_model(force_cpu=False):
+    # HF_XET_HIGH_PERFORMANCE sudah dipasang di awal modul; setdefault
+    # di sini pengaman kalau _get_model dipakai dari konteks lain.
+    os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
     _preload_cublas()
     from faster_whisper import WhisperModel
     if force_cpu:
@@ -837,6 +848,62 @@ def _get_model(force_cpu=False):
         return WhisperModel(WHISPER_MODEL, device="cuda", compute_type="float16")
     log.info("[whisper] GPU tidak tersedia, pakai CPU int8")
     return WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
+
+
+def _transcribe_intervals(model, audio, start):
+    """Transkrip audio per interval VAD (tanpa concat), timestamp di-offset.
+
+    faster-whisper 1.2.1 saat vad_filter=True memanggil
+    get_speech_timestamps lalu collect_chunks yang MENGGABUNG semua
+    chunk speech tanpa jeda sebelum decode — model tidak bisa dengar
+    batas antar-chunk dan menggabung kata di seberang celah VAD jadi
+    segmen monster (ep 1 run 4: 24 dtk, celah 23 dtk di tengah segmen;
+    tuning VAD tidak bisa memperbaikinya, teruji 2026-11-29).
+    Di sini interval speech dihitung sendiri dengan setting yang sama
+    persis dengan default internal faster-whisper, lalu tiap interval
+    diiris dan di-transcribe terpisah (vad_filter=False) dan timestamp
+    segmen + kata di-offset ke waktu video. Teruji di VM 2026-11-29
+    (model small, CPU int8): 38 interval -> 37 segmen, maks 2,1 dtk,
+    0 segmen >10 dtk, 0 tumpang tindih, 1 segmen 1 kata.
+
+    JANGAN oper clip_timestamps dict ke model.transcribe — method itu
+    mengharapkan str/List[float] dan dict akan crash (terbukti di
+    eksperimen); iris array + offset seperti di sini yang jalan.
+    Return (segmen, n_nospeech_dibuang).
+    """
+    from faster_whisper.vad import VadOptions, get_speech_timestamps
+    opts = VadOptions(threshold=0.5, min_speech_duration_ms=0,
+                      max_speech_duration_s=30, min_silence_duration_ms=160,
+                      speech_pad_ms=400)
+    speech = get_speech_timestamps(audio, vad_options=opts, sampling_rate=16000)
+    out = []
+    n_nospeech = 0
+    for iv in speech:
+        s0 = iv["start"] / 16000.0
+        chunk = audio[iv["start"]:iv["end"]]
+        segments, _info = model.transcribe(
+            chunk, language=WHISPER_LANG, vad_filter=False,
+            condition_on_previous_text=False, temperature=WHISPER_TEMPERATURES,
+            beam_size=WHISPER_BEAM, word_timestamps=True)
+        for seg in segments:
+            nsp = float(getattr(seg, "no_speech_prob", 0.0) or 0.0)
+            if nsp > NO_SPEECH_MAX:
+                n_nospeech += 1
+                continue
+            words = []
+            for w in (seg.words or []):
+                words.append({"start": round(start + s0 + float(w.start), 3),
+                              "end": round(start + s0 + float(w.end), 3),
+                              "word": str(w.word).strip()})
+            out.append({
+                "start": round(start + s0 + float(seg.start), 3),
+                "end": round(start + s0 + float(seg.end), 3),
+                "text": str(seg.text).strip(),
+                "words": words,
+                "avg_logprob": float(getattr(seg, "avg_logprob", 0.0) or 0.0),
+                "no_speech_prob": nsp,
+            })
+    return out, n_nospeech
 
 
 def _transcribe_chunk(model, wav_path, start, dur):
@@ -856,40 +923,14 @@ def _transcribe_chunk(model, wav_path, start, dur):
     try:
         audio = _load_wav_array(tmp)
         try:
-            segments, _info = model.transcribe(
-                audio, language=WHISPER_LANG, vad_filter=True,
-                condition_on_previous_text=False, temperature=WHISPER_TEMPERATURES,
-                beam_size=WHISPER_BEAM, word_timestamps=True)
+            out, n_nospeech = _transcribe_intervals(model, audio, start)
         except RuntimeError as e:
             if "cublas" not in str(e).lower() and "libcublas" not in str(e).lower():
                 raise
             log.warning("[whisper] libcublas.so.12 tidak ditemukan di GPU, "
                         "fallback ke CPU int8")
             _cpu_model = _get_model(force_cpu=True)
-            segments, _info = _cpu_model.transcribe(
-                audio, language=WHISPER_LANG, vad_filter=True,
-                condition_on_previous_text=False, temperature=WHISPER_TEMPERATURES,
-                beam_size=WHISPER_BEAM, word_timestamps=True)
-        out = []
-        n_nospeech = 0
-        for seg in segments:
-            nsp = float(getattr(seg, "no_speech_prob", 0.0) or 0.0)
-            if nsp > NO_SPEECH_MAX:
-                n_nospeech += 1
-                continue
-            words = []
-            for w in (seg.words or []):
-                words.append({"start": round(start + float(w.start), 3),
-                              "end": round(start + float(w.end), 3),
-                              "word": str(w.word).strip()})
-            out.append({
-                "start": round(start + float(seg.start), 3),
-                "end": round(start + float(seg.end), 3),
-                "text": str(seg.text).strip(),
-                "words": words,
-                "avg_logprob": float(getattr(seg, "avg_logprob", 0.0) or 0.0),
-                "no_speech_prob": nsp,
-            })
+            out, n_nospeech = _transcribe_intervals(_cpu_model, audio, start)
         if n_nospeech:
             log.info("[whisper] chunk %.0fs: %d segmen dibuang "
                      "(no_speech_prob > %s)", start, n_nospeech, NO_SPEECH_MAX)

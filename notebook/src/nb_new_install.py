@@ -20,8 +20,19 @@
 #   onnxruntime-gpu tetap TERAKHIR (lihat di bawah); Gradio sendiri
 #   tidak depend on onnxruntime (dicek di VM: ORT tetap 1.32.0 CPU
 #   setelah install gradio).
-!pip install -q rapidocr nvidia-cudnn-cu13 faster-whisper gradio==6.32.0 matplotlib nvidia-cublas-cu12
+# - hf-xet: unduh model Hugging Face berkinerja tinggi via Xet (pengganti
+#   hf_transfer yang SUDAH deprecated di huggingface_hub 2.x — terverifikasi
+#   di venv 2026-11-29: huggingface_hub 2.5.0 hanya memunculkan FutureWarning
+#   untuk HF_HUB_ENABLE_HF_TRANSFER, tanpa mempercepat unduhan; hf-xet
+#   sudah jadi dependensi huggingface_hub 2.x, dipasang eksplisit di sini
+#   sebagai pengaman). Env var di bawah harus dipasang SEBELUM import
+#   faster-whisper/huggingface_hub pertama kali — cell Whisper memasangnya
+#   lagi di _get_model sebagai pengaman. Kalau repo model belum Xet-backed,
+#   unduhan jatuh ke jalur biasa (tidak ada ruginya).
+!pip install -q rapidocr nvidia-cudnn-cu13 faster-whisper gradio==6.32.0 matplotlib nvidia-cublas-cu12 hf-xet
 !pip install -q --force-reinstall --no-deps "onnxruntime-gpu>=1.27"
+import os as _os
+_os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
 import onnxruntime as _ort
 assert "CUDAExecutionProvider" in _ort.get_available_providers(), \
     "CUDA EP tidak terdaftar setelah install — cek pip (onnxruntime CPU menimpa GPU?)"

@@ -4,6 +4,56 @@ Semua perubahan penting proyek ini, terbaru dulu. Tanggal WIB.
 
 ## 2026-11-29
 
+- **Batch 4 perubahan + cell debug log (disetujui Taufik "Kerjakan sekarang",
+  18:05 WIB; VM run dibatalkan atas permintaan Taufik 18:08 WIB — dia tes
+  sendiri di Colab)**:
+  1. **Transcribe per interval VAD** (notebook + lokal, paritas):
+     `vad_filter=True` DIGANTI `vad_mode: "per-chunk"` di
+     `_whisper_fingerprint()` — interval speech dihitung
+     `get_speech_timestamps` (default internal faster-whisper 1.2.1),
+     tiap interval diiris + di-transcribe terpisah (`vad_filter=False`) +
+     offset timestamp. Alasan: `vad_filter=True` menggabung chunk tanpa
+     jeda sebelum decode dan membentuk segmen monster 24 dtk (run 4);
+     tuning VAD (threshold/min_silence/max_speech) terbukti tidak
+     memperbaiki. Eksperimen VM 2026-11-29 (small, CPU int8): 38 interval
+     → 37 segmen, maks 2,1 dtk, 0 >10 dtk, 0 tumpang tindih. Temperature
+     `[0.0, 0.2, 0.4]`, `no_speech_max` 0.5, `drop_repeat_asr` 3,
+     `drop_failed_asr` 1, credit filter, chunking 600 dtk tetap.
+     Fingerprint berubah → transcribe ulang penuh.
+  2. **Model Colab kembali large-v3-turbo beam 5** (`profiles.yaml`
+     profil `colab` saja; `pc` + `kaggle` tetap small beam 1).
+     Fingerprint berubah → transcribe ulang penuh di Colab.
+  3. **fps OCR 0.5 → 1.0** (`profiles.yaml` colab/kaggle/pc; vm/instabox
+     tetap 0.5). Alasan: akurasi OCR diprioritaskan di atas waktu proses
+     (keputusan Taufik). Fingerprint OCR berubah → OCR ulang penuh.
+  4. **Unduh model via Xet, BUKAN hf_transfer**: `hf_transfer` SUDAH
+     deprecated di huggingface_hub 2.x — terverifikasi di venv 2026-11-29
+     (huggingface_hub 2.5.0: `HF_HUB_ENABLE_HF_TRANSFER` hanya memunculkan
+     FutureWarning, tidak mempercepat; `hf-xet` sudah jadi dependensi
+     huggingface_hub 2.x). Implementasi: paket `hf-xet` di install cell
+     (colab + kaggle) + `HF_XET_HIGH_PERFORMANCE=1` sebelum import
+     faster-whisper pertama kali (install cell + `_get_model` notebook dan
+     lokal; lokal: `requirements-local.txt`). Sumber tetap Hugging Face,
+     cache tetap disk lokal; kalau repo belum Xet-backed, unduhan jatuh ke
+     jalur biasa. Instruksi awal menyebut hf_transfer, diganti Xet sesuai
+     kata Taufik "hf_transfer atau yg paling cepat dan optimal".
+  5. **Cell debug log 3c** (`notebook/src/nb_new_debug_log.py`, colab +
+     kaggle): tee Python-level `sys.stdout`/`sys.stderr` →
+     `BASE_OUT_DIR/log-colab.txt` (Colab:
+     `/content/drive/MyDrive/duanju/suba_hardsub/log-colab.txt`); dijalankan
+     setelah validator 3b, sebelum stage cells. Append + header sesi
+     bertimestamp, flush tiap baris, idempotent (re-run tidak menumpuk
+     tee), fail-soft (Drive belum di-mount → peringatan, pipeline lanjut),
+     `stop_debug_log()` untuk berhenti. Batasan: tidak menangkap output
+     mentah subprocess di level file-descriptor. Notebook kini Colab 28
+     cell, Kaggle 27 cell.
+  - Tes: `tests/test_render.py` + `tests/test_notebook_cells.py` exit 0
+    (marker baru: LOCAL/CELL PER-CHUNK VAD OK, CELL DEBUG LOG OK;
+    coverage fps 1.0, fingerprint `vad_mode`, model colab large-turbo,
+    urutan cell debug). **Belum teruji di Colab**: per-chunk VAD +
+    temperature fallback, fps 1.0 + large-turbo, Xet download, cell debug
+    log — verifikasi ep 1 di Colab (Taufik).
+
 - **Perbaikan 6 paket pasca-run 3 (disetujui Taufik, dieksekusi + dites + push
   hari yang sama)**:
   1. **Log translate jujur** (notebook + lokal, paritas): log per-rung kini
