@@ -814,7 +814,14 @@ for _prof, _out in (("colab", "colab-suba-hardsub-v2.ipynb"),
     assert "globals().get(\"PROFILES\", {})" in _cfg_src, "guard PROFILES hilang"
     _g2 = {"__name__": "__main__"}
     exec(compile(_prof_src, "profiles-" + _prof, "exec"), _g2)
-    exec(compile(_cfg_src, "config-" + _prof, "exec"), _g2)
+    _orig_makedirs = os.makedirs
+    try:
+        # Di runner Linux CI, /content dan /kaggle tidak punya izin tulis root;
+        # nilai BASE_OUT_DIR tetap dipertahankan untuk assertion di bawah.
+        os.makedirs = lambda *a, **kw: None
+        exec(compile(_cfg_src, "config-" + _prof, "exec"), _g2)
+    finally:
+        os.makedirs = _orig_makedirs
     assert set(_g2["PROFILES"]) == {"colab", "kaggle", "pc", "vm", "instabox"}
     assert "termux" not in _g2["PROFILES"]
     assert _g2["PROFILE"] == _prof
