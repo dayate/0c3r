@@ -1,0 +1,10 @@
+PENYEBAB: collection-error
+FILE: tests/test_notebook_cells.py:281, tests/test_render.py:482
+MODUL: faster_whisper (ModuleNotFoundError: No module named 'faster_whisper')
+
+Reproduksi lokal dengan .venv-ci (pytest, pyyaml, numpy, pillow, tqdm, gradio):
+- .venv-ci\Scripts\python.exe -m pytest tests -q -> exit=2
+- ERROR collecting tests/test_notebook_cells.py (line 281: import faster_whisper.vad as _fw_vad)
+- ERROR collecting tests/test_render.py (line 482: import faster_whisper.vad as _fw_vad)
+- Catatan: kedua file juga memuat pengujian lanjutan di bawah baris 281/482; karena eksekusi berjalan di level modul saat pytest mengoleksi file, ImportError menghentikan koleksi seluruh test.
+- Catatan tambahan untuk S1-03: notebook/build_colab_nb.py belum memakai newline="\n" dan belum punya opsi --check.
