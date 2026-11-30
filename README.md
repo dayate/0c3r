@@ -106,6 +106,13 @@ API key), lalu jalankan cell 4 (OCR) → 4b (Whisper timing + fusi) → 5 (Trans
 timing-nya tetap ±1 detik. Tiap tahap menampilkan log sendiri dan boleh diulang
 tanpa mengulang pekerjaan yang sudah selesai.
 
+## Batasan
+
+1. Hanya mendukung hardsub Mandarin ke subtitle Indonesia.
+2. Untuk pemakaian pribadi atau riset. Mendistribusikan ulang video drama
+   berhak cipta bisa melanggar hukum.
+3. Hasil terjemahan mesin, perlu ditinjau manusia sebelum dipublikasikan.
+
 ## Status
 
 - Diukur di PC tanpa GPU (i5-3550, 1080x1920, 158 s): ~187 s per episode, output
