@@ -568,7 +568,8 @@ def fingerprint():
     # lama tidak boleh dipakai ulang setelah ganti engine.
     return {"profile": PROFILE, "ocr": OCR_ENGINE,
             "fps": FPS, "roi": list(ROI), "min_conf": MIN_CONF, "upscale": UPSCALE,
-            "max_width": MAX_WIDTH, "gate": TEXT_GATE, "gate_min": TEXT_GATE_MIN_BRIGHT}
+            "max_width": MAX_WIDTH, "gate": TEXT_GATE, "gate_min": TEXT_GATE_MIN_BRIGHT,
+            "batch": BATCH_SIZE}
 
 
 _SHAPE_CACHE = {}

@@ -102,7 +102,9 @@ def fingerprint():
     return {"profile": globals().get("PROFILE", "colab"),
             "ocr": globals().get("OCR_ENGINE", "rapidocr3-gpu"),
             "fps": FPS, "roi": list(ROI), "min_conf": MIN_CONF, "upscale": UPSCALE,
-            "max_width": MAX_WIDTH, "gate": TEXT_GATE, "gate_min": TEXT_GATE_MIN_BRIGHT}
+            "max_width": MAX_WIDTH, "gate": TEXT_GATE, "gate_min": TEXT_GATE_MIN_BRIGHT,
+            "dedupe": float(globals().get("FRAME_DEDUPE_THRESHOLD", 2.0)),
+            "batch": BATCH_SIZE}
 
 
 # ========================= video / ffmpeg =========================
