@@ -1,0 +1,18 @@
+# Glosarium khusus drama Han Muchen & Wen Yi.
+names:
+  韩沐宸: Han Muchen
+  温薏: Wen Yi
+overrides:
+  温薏: Wen Yi
+  瘟疫: Wen Yi   # khusus drama ini, Whisper salah dengar nama
+  韩沐宸: Han Muchen
+  闺蜜: sahabat
+role_words:
+  - "总裁"
+  - "董事长"
+  - "总经理"
+  - "副总裁"
+  - "集团"
+  - "董事"
+  - "总裁夫人"
+

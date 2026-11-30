@@ -1,36 +1,7 @@
-"""Cell 5b — Whisper timing + fusi (terpisah dari OCR).
+"""Cell 5b — Whisper timing + fusi (opsional paralel dengan OCR).
 
-Tujuan: timing yang pas dan tidak miss timing.
-OCR 1 fps memberi timing +-1 detik dan bisa melewatkan baris pendek.
-Whisper memberi timing kata yang jauh lebih rapat.
-
-Aturan (audio dan hardsub sama-sama Mandarin):
-- Teks pakai OCR, timing pakai Whisper.
-- Baris yang hanya ada di Whisper ditambahkan, ditandai source="asr".
-- Baris yang hanya ada di OCR dipertahankan, ditandai source="ocr".
-- Kalau teks OCR dan Whisper berbeda jauh di waktu yang sama,
-  segmen ditandai conflict=True, teks OCR tetap dipakai, masuk review.
-- Cell ini boleh dilewati: kalau dilewati, timing tetap memakai OCR.
-
-Setting Whisper (metode cepat 2026-11-27, direvisi 2026-11-29):
-  model dari cell config (colab: large-v3-turbo beam 5, lokal: small
-  beam 1), compute_type float16 di GPU (fallback int8 di CPU),
-  language="zh" dikunci, condition_on_previous_text=False,
-  temperature=[0.0, 0.2, 0.4], word_timestamps=True.
-  VAD dipakai untuk MEMOTONG interval speech, bukan sebagai filter
-  decode: tiap interval di-transcribe terpisah (vad_filter=False per
-  interval) lalu timestamp di-offset — karena faster-whisper 1.2.1
-  menggabung (concatenate) semua chunk speech tanpa jeda saat
-  vad_filter=True, dan model menggabung kata di seberang celah VAD
-  jadi segmen monster (ep 1: 24 dtk, celah 23 dtk di tengah segmen).
-  Teruji di VM 2026-11-29: 38 interval -> 37 segmen, maks 2,1 dtk.
-  Whisper HANYA dipakai buat timing + cadangan, teks tetap dari OCR —
-  jadi model kecil sudah cukup (4-6x lebih cepat dari large-v3-turbo
-  di CPU). large-v3-turbo tersedia lewat WHISPER_MODEL di config
-  kalau butuh akurasi penuh.
-  Di Colab cell ini jalan setelah cell OCR (berurutan); paralel
-  OCR+Whisper hanya di pipeline lokal (ThreadPoolExecutor) — di GPU
-  Whisper sudah cepat jadi antrean ini tidak terasa.
+Input: video episode + hasil OCR; output: <stem>_ocr.json (terfusi) + _zh.srt.
+Detail keputusan VAD per-interval & re-scan: lihat docs/adr/002-whisper-vad-dan-rescan.md.
 """
 import difflib
 import glob
@@ -41,6 +12,7 @@ import shutil
 import subprocess
 import time
 import wave
+from concurrent.futures import ThreadPoolExecutor
 
 from tqdm.auto import tqdm
 
@@ -72,34 +44,7 @@ NO_SPEECH_MAX = 0.5  # buang segmen ASR dengan no_speech_prob di atas ini
 DROP_REPEAT_ASR = 3  # buang rangkaian teks ASR sama >=3x berturut-turut
 
 
-# Util (didupikasi dari cell OCR supaya cell ini bisa jalan sendiri)
-def natural_key(path):
-    name = os.path.basename(path).lower()
-    return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", name)]
-
-
-def fmt_srt_time(t):
-    t = max(0.0, float(t))
-    h = int(t // 3600)
-    m = int((t % 3600) // 60)
-    s = t % 60
-    return f"{h:02d}:{m:02d}:{s:06.3f}".replace(".", ",")
-
-
-def write_srt(segs, path, key="text_id"):
-    with open(path, "w", encoding="utf-8") as f:
-        for idx, seg in enumerate(segs, 1):
-            txt = (seg.get(key) or "").strip()
-            if not txt:
-                continue
-            f.write(f"{idx}\n{fmt_srt_time(seg['start'])} --> {fmt_srt_time(seg['end'])}\n{txt}\n\n")
-
-
-def write_json_atomic(path, payload):
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+# @include srt_utils.py
 
 
 def probe(path):
@@ -179,11 +124,18 @@ def _preload_cublas():
 
 
 def _get_model(force_cpu=False):
-    # Unduh model HF berkinerja tinggi via Xet (pengganti hf_transfer
-    # yang SUDAH deprecated di huggingface_hub 2.x) — harus dipasang
-    # SEBELUM import faster-whisper/huggingface_hub pertama kali;
-    # install cell sudah memasangnya, ini pengaman saja.
+    # Unduh model HF berkinerja tinggi via Xet (pengganti hf_transfer).
     os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
+    _hf_fn = globals().get("_get_secret")
+    if callable(_hf_fn):
+        try:
+            _hf_tok = _hf_fn("HF_TOKEN")
+        except TypeError:
+            _hf_tok = _hf_fn("HF_TOKEN", "")
+        if _hf_tok:
+            os.environ["HF_TOKEN"] = str(_hf_tok).strip()
+    elif os.environ.get("HF_TOKEN"):
+        os.environ["HF_TOKEN"] = os.environ["HF_TOKEN"].strip()
     _preload_cublas()
     from faster_whisper import WhisperModel
     if force_cpu:
@@ -338,6 +290,7 @@ def fuse_segments(ocr_segs, whisper_segs):
     fused = []
     used_whisper = set()
     stats = {"timing_fixed": 0, "whisper_only": 0, "conflict": 0, "ocr_only": 0}
+    conflict_samples = []
 
     for o in ocr_segs:
         o_start, o_end = float(o["start"]), float(o["end"])
@@ -361,10 +314,19 @@ def fuse_segments(ocr_segs, whisper_segs):
                 if _overlap(o_start, o_end, wd["start"], wd["end"]) > 0:
                     word_times.append((wd["start"], wd["end"]))
         whisper_text = " ".join(whisper_texts).strip()
+        skor_cocok = _similarity(o.get("text_zh", ""), whisper_text) if whisper_text else 1.0
         conflict = False
-        if whisper_text and _similarity(o.get("text_zh", ""), whisper_text) < 0.5:
+        if whisper_text and skor_cocok < 0.5:
             conflict = True
             stats["conflict"] += 1
+            if len(conflict_samples) < 20:
+                conflict_samples.append({
+                    "start": round(o_start, 3),
+                    "end": round(o_end, 3),
+                    "text_zh": o.get("text_zh", ""),
+                    "asr_text": whisper_text,
+                    "skor_cocok": round(skor_cocok, 3),
+                })
         new_start, new_end = o_start, o_end
         if not conflict and word_times:
             ws = min(t[0] for t in word_times)
@@ -394,6 +356,7 @@ def fuse_segments(ocr_segs, whisper_segs):
         stats["whisper_only"] += 1
 
     fused.sort(key=lambda s: (float(s["start"]), float(s["end"])))
+    stats["_conflict_samples"] = conflict_samples
     return fused, stats
 
 
@@ -458,7 +421,7 @@ def rescan_misses(vid_path, fused):
                                    capture_output=True)
                 if r.returncode != 0 or not os.path.exists(fp):
                     continue
-                arr, _w, _h, cw, ch, gate = load_crop(fp)
+                arr, _w, _h, cw, ch, gate = load_crop(fp)[:6]
                 if not gate:
                     continue
                 txt, box = ocr_batch(engine, [(arr, cw, ch)])[0]
@@ -520,41 +483,15 @@ def drop_repeat_asr(segs):
 _whisper_model = None  # cache model antar episode (load sekali per sesi)
 
 
-def whisper_episode(vid_path, i=None, total=None, bar=None):
-    """Whisper + fusi satu episode (dipakai cell ini + cell GUI Gradio).
-    Return True kalau diproses, False kalau dilewati (belum OCR / sudah fusi).
-    Detail per chunk hanya ke file log (dlog); bar diperbarui live lewat
-    postfix (episode, segmen ASR, durasi ASR maks)."""
+def _transcribe_episode_asr(vid_path, stem, dur, tag="", bar=None):
+    """Ekstrak audio + transkrip semua chunk Whisper untuk satu episode."""
     global _whisper_model
-    stem = os.path.splitext(os.path.basename(vid_path))[0]
-    ep_json = os.path.join(PER_EP_DIR, f"{stem}_ocr.json")
-    whisper_json = os.path.join(PER_EP_DIR, f"{stem}_whisper.json")
-    tag = f"{i}/{total} " if i is not None else ""
-    if not os.path.exists(ep_json):
-        dlog(f"[whisper] {tag}{stem}: skip (belum OCR)")
-        if bar is not None:
-            bar.set_postfix_str(f"{stem} skip")
-        return False
-    with open(ep_json, encoding="utf-8") as f:
-        payload = json.load(f)
-    if payload.get("whisper_applied") and payload.get("whisper_fingerprint") == _whisper_fingerprint():
-        dlog(f"[whisper] {tag}{stem}: skip (fusi sudah ada)")
-        if bar is not None:
-            bar.set_postfix_str(f"{stem} skip")
-        return False
-    ocr_segs = payload.get("segments", [])
-    dur, vw, vh = probe(vid_path)
-    dlog(f"[whisper] {tag}{stem} | {dur:.1f}s {len(ocr_segs)} segmen OCR")
-    if bar is not None:
-        bar.set_postfix_str(f"{stem} {dur:.0f}s {len(ocr_segs)} segmen")
-
     if _whisper_model is None:
         _whisper_model = _get_model()
     model = _whisper_model
     wav_path = os.path.join(WORK_DIR, "audio", stem + ".wav")
     _extract_audio(vid_path, wav_path)
 
-    # Transkrip per chunk, checkpoint per chunk
     cdir = os.path.join(WORK_DIR, "chunks", stem)
     os.makedirs(cdir, exist_ok=True)
     fp = _whisper_fingerprint()
@@ -583,8 +520,8 @@ def whisper_episode(vid_path, i=None, total=None, bar=None):
         else:
             whisper_segs.extend(data.get("segments", []))
         if bar is not None:
-            _max_asr = max((float(s["end"]) - float(s["start"])
-                            for s in whisper_segs), default=0.0)
+            _max_asr = max((float(seg["end"]) - float(seg["start"])
+                            for seg in whisper_segs), default=0.0)
             bar.set_postfix_str(f"{stem} chunk {start:.0f}s "
                                 f"{len(whisper_segs)} segmen ASR maks {_max_asr:.1f}s")
     whisper_segs.sort(key=lambda x: float(x["start"]))
@@ -592,9 +529,94 @@ def whisper_episode(vid_path, i=None, total=None, bar=None):
     if _n_rep:
         dlog(f"[whisper] {tag}{stem}: {_n_rep} segmen ASR berulang "
              f"(>={DROP_REPEAT_ASR}x) dibuang")
+    return whisper_segs, fp
 
+
+def whisper_episode(vid_path, i=None, total=None, bar=None):
+    """OCR (jika mode paralel & belum ada) + Whisper + fusi satu episode.
+    Return True kalau diproses, False kalau dilewati (belum OCR / sudah fusi)."""
+    stem = os.path.splitext(os.path.basename(vid_path))[0]
+    ep_json = os.path.join(PER_EP_DIR, f"{stem}_ocr.json")
+    whisper_json = os.path.join(PER_EP_DIR, f"{stem}_whisper.json")
+    tag = f"{i}/{total} " if i is not None else ""
+    dur, vw, vh = probe(vid_path)
+
+    _ocr_stale = True
+    if os.path.exists(ep_json):
+        try:
+            with open(ep_json, encoding="utf-8") as f:
+                _old_ep = json.load(f)
+            if "fingerprint" in globals() and _old_ep.get("fingerprint") == fingerprint():
+                _ocr_stale = False
+            elif "fingerprint" not in globals():
+                _ocr_stale = False
+        except Exception:
+            _ocr_stale = True
+
+    need_parallel = (globals().get("PARALLEL_OCR_WHISPER", False)
+                     and "ocr_episode" in globals()
+                     and _ocr_stale)
+    if need_parallel:
+        dlog(f"[parallel] {tag}{stem}: mulai OCR + Whisper bersamaan")
+        try:
+            with ThreadPoolExecutor(max_workers=2) as ex:
+                f_ocr = ex.submit(ocr_episode, vid_path, i, total, None)
+                f_asr = ex.submit(_transcribe_episode_asr, vid_path, stem, dur, tag, None)
+                f_ocr.result()
+                whisper_segs, fp = f_asr.result()
+        except Exception as e:
+            msg = str(e).lower()
+            if "out of memory" in msg or "oom" in msg:
+                warn = f"  [parallel] WARNING {stem}: {e} -> ulang mode berurutan"
+                dlog(warn)
+                try:
+                    import torch
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                except Exception:
+                    pass
+                ocr_episode(vid_path, i, total, bar=bar)
+                whisper_segs, fp = _transcribe_episode_asr(vid_path, stem, dur, tag, bar=bar)
+            else:
+                raise
+        with open(ep_json, encoding="utf-8") as f:
+            payload = json.load(f)
+        ocr_segs = payload.get("segments", [])
+    else:
+        if not os.path.exists(ep_json):
+            dlog(f"[whisper] {tag}{stem}: skip (belum OCR)")
+            if bar is not None:
+                bar.set_postfix_str(f"{stem} skip")
+            return False
+        with open(ep_json, encoding="utf-8") as f:
+            payload = json.load(f)
+        if payload.get("whisper_applied") and payload.get("whisper_fingerprint") == _whisper_fingerprint():
+            dlog(f"[whisper] {tag}{stem}: skip (fusi sudah ada)")
+            if bar is not None:
+                bar.set_postfix_str(f"{stem} skip")
+            return False
+        ocr_segs = payload.get("segments", [])
+        dlog(f"[whisper] {tag}{stem} | {dur:.1f}s {len(ocr_segs)} segmen OCR")
+        if bar is not None:
+            bar.set_postfix_str(f"{stem} {dur:.0f}s {len(ocr_segs)} segmen")
+        whisper_segs, fp = _transcribe_episode_asr(vid_path, stem, dur, tag, bar=bar)
+
+    _t_fusi0 = time.time()
     fused, stats = fuse_segments(ocr_segs, whisper_segs)
+    _dt_fusi = time.time() - _t_fusi0
+    if "STAGE_TIMES" in globals():
+        STAGE_TIMES["fusi"] = float(STAGE_TIMES.get("fusi", 0.0)) + _dt_fusi
+    conflict_samples = stats.pop("_conflict_samples", [])
+    if conflict_samples:
+        fusi_path = os.path.join(PER_EP_DIR, f"{stem}_review_fusi.json")
+        write_json_atomic(fusi_path, {"episode": stem, "conflicts": conflict_samples[:20]})
+    _t_rs0 = time.time()
     fused, rstats, dropped = rescan_misses(vid_path, fused)
+    _dt_rs = time.time() - _t_rs0
+    if "STAGE_TIMES" in globals():
+        STAGE_TIMES["rescan"] = float(STAGE_TIMES.get("rescan", 0.0)) + _dt_rs
+    globals().setdefault("DROPPED", {})[stem] = len(dropped)
+    globals().setdefault("LINES", {})[stem] = len(fused)
     if rstats["rescanned"]:
         dlog(f"[whisper] {tag}{stem}: re-scan {rstats['rescanned']} "
              f"segmen Whisper-only, pulih {rstats['recovered']}, "
@@ -613,7 +635,7 @@ def whisper_episode(vid_path, i=None, total=None, bar=None):
     if "normalize_segments" in globals():
         fused, _nstats = normalize_segments(fused)
         dlog(f"[whisper] {tag}{stem}: normalisasi "
-             f"dipotong={_nstats['trimmed']} dibuang={_nstats['dropped']} "
+             f"durasi_dipangkas={_nstats['trimmed']} dibuang={_nstats['dropped']} "
              f"dibungkus={_nstats['wrapped']} dipecah={_nstats['split']}")
     else:
         _trimmed = 0
@@ -633,7 +655,7 @@ def whisper_episode(vid_path, i=None, total=None, bar=None):
     write_srt(fused, os.path.join(PER_EP_DIR, f"{stem}_zh.srt"), "text_zh")
     dlog(f"[whisper] {tag}{stem}: timing diperbaiki {stats['timing_fixed']}, "
          f"whisper-only {stats['whisper_only']}, konflik {stats['conflict']}, "
-         f"ocr-only {stats['ocr_only']}")
+         f"ocr-only {stats['ocr_only']}, rescan={rstats['rescanned']} kali {_dt_rs:.1f}s")
     if bar is not None:
         bar.set_postfix_str(f"{stem} timing {stats['timing_fixed']} "
                             f"asr-only {stats['whisper_only']}")
@@ -646,6 +668,9 @@ videos = sorted([p for p in glob.glob(os.path.join(EPISODES_DIR, "*")) if p.lowe
 dlog(f"[whisper] {len(videos)} episode (maks {MAX_EPISODES}) | model {WHISPER_MODEL}")
 
 _t_wh0 = time.time()
+_st_ref = globals().get("STAGE_TIMES") if isinstance(globals().get("STAGE_TIMES"), dict) else None
+_fusi0 = float(_st_ref.get("fusi", 0.0)) if _st_ref is not None else 0.0
+_rs0 = float(_st_ref.get("rescan", 0.0)) if _st_ref is not None else 0.0
 _n_wh_proc = 0
 _n_wh_skip = 0
 _wh_bar = tqdm(videos, desc="[whisper]", total=len(videos))
@@ -656,4 +681,9 @@ for i, vid_path in enumerate(_wh_bar, 1):
     else:
         _n_wh_skip += 1
 
-print(f"[whisper] selesai: {_n_wh_proc} diproses, {_n_wh_skip} dilewati, {time.time() - _t_wh0:.1f} dtk", flush=True)
+_dt_wh = time.time() - _t_wh0
+if _st_ref is not None:
+    _d_fusi = float(_st_ref.get("fusi", 0.0)) - _fusi0
+    _d_rs = float(_st_ref.get("rescan", 0.0)) - _rs0
+    _st_ref["whisper"] = max(0.0, _dt_wh - _d_fusi - _d_rs)
+print(f"[whisper] selesai: {_n_wh_proc} diproses, {_n_wh_skip} dilewati, {_dt_wh:.1f} dtk", flush=True)

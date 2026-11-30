@@ -1,5 +1,7 @@
 # Suba
 
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/dayate/0c3r/blob/main/notebook/colab-suba-hardsub-v2.ipynb)
+
 Hardsub drama Mandarin ke subtitle Indonesia. OCR teks Mandarin di area subtitle,
 terjemahkan, (opsional) tutup teks aslinya dengan blur, lalu bakar subtitle Indonesia
 ke video. Jalan di Colab (GPU) atau PC sendiri (CPU).
@@ -49,6 +51,28 @@ work/                    checkpoint, cache, ASS sementara (tidak di-commit)
 Sumber kebenaran adalah `notebook/src/`. Kalau ada perbedaan antara notebook
 dan `local_pipeline.py`, yang benar adalah notebook.
 
+## Quickstart
+
+1. Buka `notebook/colab-suba-hardsub-v2.ipynb` di Colab (atau `kaggle-suba-hardsub-v2.ipynb` di Kaggle).
+2. Isi secret (lihat tabel di bawah) dan path folder episode di cell konfigurasi.
+3. Taruh video di folder input (`input/` lokal, atau folder Drive/dataset).
+4. Run all.
+5. Ambil hasil di folder `merged` (video utuh) dan `episodes_hardsub_id` (per episode).
+
+## Secret yang dibutuhkan
+
+| Nama | Wajib? | Fungsi | Cara dapat |
+|---|---|---|---|
+| `CF_ACCOUNT_ID` | Opsional | Akun Cloudflare untuk Llama (terjemahan gratis) | Dashboard Cloudflare |
+| `CF_API_TOKEN` | Opsional | Token Workers AI | Dashboard Cloudflare |
+| `GEMINI_API_KEY` | Opsional | Terjemahan cadangan gratis | Google AI Studio |
+| `TIPROUTER_API_KEY` | Opsional | Cadangan terakhir (berbayar) | Akun TipRouter |
+| `HF_TOKEN` | Opsional | Unduh model Whisper lebih cepat | huggingface.co/settings/tokens |
+
+Minimal satu dari tiga provider (Cloudflare, Gemini, TipRouter) harus punya key.
+Kalau tidak ada satu pun, pipeline berhenti di tahap preflight.
+
+
 ## Lokal
 
 ```powershell
@@ -66,8 +90,9 @@ Termux sengaja tidak ada, tidak direkomendasikan). Notebook: pilih PROFILE di
 cell config, atau generate varian Kaggle dengan
 `python3 notebook/build_colab_nb.py --profile kaggle`.
 
-Env: `TIPROUTER_API_KEY` (wajib untuk translate CipRouter; tanpa ini semua baris
-masuk daftar review).
+Env: `CF_ACCOUNT_ID` + `CF_API_TOKEN` (Llama), `GEMINI_API_KEY` (Gemini),
+`TIPROUTER_API_KEY` (Step). Minimal satu provider harus punya key; tanpa key
+sama sekali semua baris masuk daftar review.
 
 Detail parameter, resume, dan angka ukur ada di [docs/GUIDE-LOCAL.md](docs/GUIDE-LOCAL.md).
 
@@ -78,17 +103,26 @@ python notebook\build_colab_nb.py
 ```
 
 Buka `notebook/colab-suba-hardsub-v2.ipynb` di Colab, isi cell konfigurasi (path Drive,
-API key), lalu jalankan cell 4 (OCR) → 4b (Whisper timing + fusi) → 5 (Translate) →
-6 (Blur + Burn). Cell Whisper boleh dilewati kalau hanya butuh SRT OCR kasar, tapi
+API key), lalu jalankan cell 3c (Preflight) → 4 (Extract info) → 5 (OCR) →
+5b (Whisper timing + fusi) → 6 (Translate) → 7 (Render) → 8 (Merge SRT). Cell 9
+dan 10 opsional. Cell Whisper boleh dilewati kalau hanya butuh SRT OCR kasar, tapi
 timing-nya tetap ±1 detik. Tiap tahap menampilkan log sendiri dan boleh diulang
 tanpa mengulang pekerjaan yang sudah selesai.
+
+## Batasan
+
+1. Hanya mendukung hardsub Mandarin ke subtitle Indonesia.
+2. Untuk pemakaian pribadi atau riset. Mendistribusikan ulang video drama
+   berhak cipta bisa melanggar hukum.
+3. Hasil terjemahan mesin, perlu ditinjau manusia sebelum dipublikasikan.
 
 ## Status
 
 - Diukur di PC tanpa GPU (i5-3550, 1080x1920, 158 s): ~187 s per episode, output
   ~4x ukuran source. Render saja 57 s dengan progress per 10%.
-- Timing subtitle mengikuti sampling 1 fps, jadi batas akurasi ±1 s. `ALWAYS_BLUR`
-  menutup risiko teks Mandarin bocor akibat OCR meleset. **Setelah cell Whisper
+- Timing subtitle mengikuti sampling 1 fps, jadi batas akurasi ±1 s. Default
+  `BLUR_MODE = "none"`, jadi `ALWAYS_BLUR` tidak berpengaruh sampai mode blur
+  diaktifkan. **Setelah cell Whisper
   dijalankan, timing dirapikan ke ~0,1–0,2 detik** (teks dari OCR, timing dari
   Whisper) dan baris yang kelewat OCR tapi terdengar di Whisper ditambahkan
   dengan penanda sumber.
@@ -100,3 +134,5 @@ tanpa mengulang pekerjaan yang sudah selesai.
 - Resume per episode sekarang memeriksa fingerprint konfigurasi (FPS, ROI,
   confidence, upscale, lebar maks, gate). Kalau konfigurasi berubah, episode
   itu diulang, bukan dipakai hasil lamanya.
+
+Lisensi: MIT. Lihat file LICENSE.

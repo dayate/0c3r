@@ -8,211 +8,52 @@ if "dlog" not in globals():
     def dlog(msg):
         return None
 
-_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
-
-
-def has_mandarin(text):
-    """True kalau teks masih berisi karakter Mandarin (belum diterjemah)."""
-    return bool(text and _CJK_RE.search(text))
-
-
-# Validator + normalisasi SRT (cadangan): kalau cell 3b belum dijalankan
-# di sesi ini — mis. runtime restart lalu cell Translate dijalankan
-# langsung — definisi di bawah dipakai supaya cell tidak crash NameError.
-# Isinya sama dengan notebook/src/nb_new_validate.py.
-# Filter kartu nama juga didefinisikan di sini supaya ep_json lama (yang
-# masih berisi kartu nama dari OCR sebelum filter) tetap dibersihkan.
-def is_name_card(text, bbox):
-    """True kalau segmen ini kartu nama/peran, bukan dialog (lihat OCR)."""
-    if not text or not bbox:
-        return False
-    x0, y0, x1, y1 = bbox
-    w, h = x1 - x0, y1 - y0
-    if h <= 0 or w >= 0.6 * h or h < 0.10:
-        return False
-    role_words = ("总裁", "董事长", "总经理", "副总裁", "集团", "董事", "总裁夫人")
-    if any(k in text for k in role_words):
-        return True
-    if len(text.strip()) <= 4:
-        return True
-    return False
-
-
-def drop_name_cards(segs):
-    """Buang segmen kartu nama/peran dari daftar. Return (segs_baru, jumlah)."""
-    kept, dropped = [], 0
-    for s in segs:
-        if is_name_card(s.get("text_zh") or "", s.get("bbox")):
-            dropped += 1
-            continue
-        kept.append(s)
-    return kept, dropped
-
-
-if "assert_valid_segments" not in globals() or "normalize_segments" not in globals():
-    def _wrap_text(text, max_len=42):
-        text = (text or "").strip()
-        if not text:
-            return []
-        lines, cur = [], ""
-        for word in text.replace("\n", " ").split(" "):
-            if not word:
-                continue
-            while len(word) > max_len:
-                if cur:
-                    lines.append(cur)
-                    cur = ""
-                lines.append(word[:max_len])
-                word = word[max_len:]
-            cand = (cur + " " + word).strip() if cur else word
-            if len(cand) <= max_len:
-                cur = cand
-            else:
-                lines.append(cur)
-                cur = word
-        if cur:
-            lines.append(cur)
-        return lines
-
-    def _is_credit_line(text):
-        """Kartu kredit (mis. '字幕by索兰娅') bukan dialog — buang.
-        Pola sempit: kata '字幕' diikuti 'by' (nama pembuat subtitle)."""
-        return "字幕by" in (text or "").lower().replace(" ", "")
-
-    def normalize_segments(segs):
-        """Rapikan segmen: potong overlap, bungkus baris > 42 char,
-        pecah segmen yang teksnya tetap > 2 baris. Return (segs, stats)."""
-        stats = {"trimmed": 0, "dropped": 0, "wrapped": 0, "split": 0}
-        ordered = sorted(segs, key=lambda s: (float(s.get("start", 0.0)),
-                                              float(s.get("end", 0.0))))
-        out = []
-        for s in ordered:
-            s = dict(s)
-            start = float(s.get("start", 0.0))
-            end = float(s.get("end", 0.0))
-            if _is_credit_line(s.get("text_zh") or ""):
-                stats["dropped"] += 1
-                continue
-            if not end > start:
-                stats["dropped"] += 1
-                continue
-            for key in ("text_zh", "text_id"):
-                txt = (s.get(key) or "").strip()
-                if not txt:
-                    continue
-                lines = _wrap_text(txt)
-                if len(lines) != len(txt.split("\n")) or any(
-                        len(l) > 42 for l in txt.split("\n")):
-                    stats["wrapped"] += 1
-                s[key] = "\n".join(lines)
-            lines_id = (s.get("text_id") or "").split("\n")
-            lines_zh = (s.get("text_zh") or "").split("\n")
-            if len(lines_id) > 2 or len(lines_zh) > 2:
-                mid = start + (end - start) / 2.0
-                first = dict(s)
-                first["end"] = round(mid, 3)
-                first["text_id"] = "\n".join(lines_id[:2])
-                first["text_zh"] = "\n".join(lines_zh[:2])
-                second = dict(s)
-                second["start"] = round(mid, 3)
-                second["text_id"] = "\n".join(lines_id[2:])
-                second["text_zh"] = "\n".join(lines_zh[2:])
-                stats["split"] += 1
-                out.extend([first, second])
-            else:
-                out.append(s)
-        fixed = []
-        for i, s in enumerate(out):
-            start = float(s["start"])
-            end = float(s["end"])
-            if i + 1 < len(out):
-                nxt = float(out[i + 1]["start"])
-                if end > nxt - 0.04:
-                    s = dict(s)
-                    s["end"] = round(nxt - 0.04, 3)
-                    end = float(s["end"])
-                    stats["trimmed"] += 1
-            if end - start < 0.2:
-                stats["dropped"] += 1
-                continue
-            if end - start > 7.0:
-                s = dict(s)
-                s["end"] = round(start + 7.0, 3)
-                stats["trimmed"] += 1
-            fixed.append(s)
-        return fixed, stats
-
-    def validate_segments(segs, check_id=True):
-        errors = []
-        prev_end = None
-        for idx, s in enumerate(segs):
-            start = float(s.get("start", 0.0))
-            end = float(s.get("end", 0.0))
-            if not end > start:
-                errors.append(f"segmen {idx}: end ({end}) tidak lebih besar dari start ({start})")
-                continue
-            if prev_end is not None and start < prev_end - 0.001:
-                errors.append(f"segmen {idx}: overlap / tidak monoton (start {start} < prev end {prev_end})")
-            prev_end = max(prev_end or 0.0, end)
-            if end - start < 0.2 - 1e-6 or end - start > 7.0:
-                errors.append(f"segmen {idx}: durasi {end - start:.2f}s di luar batas wajar")
-            for key in ("text_zh", "text_id"):
-                txt = (s.get(key) or "").strip()
-                if not txt:
-                    continue
-                if len(txt.split("\n")) > 2:
-                    errors.append(f"segmen {idx} ({key}): lebih dari 2 baris")
-                for line in txt.split("\n"):
-                    if len(line) > 42:
-                        errors.append(f"segmen {idx} ({key}): baris {len(line)} karakter, maks 42")
-            if check_id:
-                txt_id = (s.get("text_id") or "").strip()
-                zh = (s.get("text_zh") or "").strip()
-                if zh and not txt_id:
-                    errors.append(f"segmen {idx}: belum diterjemah (text_id kosong)")
-                elif txt_id and has_mandarin(txt_id):
-                    errors.append(f"segmen {idx}: SRT ID masih berisi Mandarin")
-        return errors
-
-    def assert_valid_segments(segs, where=""):
-        errors = validate_segments(segs)
-        if errors:
-            raise ValueError(f"validator SRT gagal {where}: " + "; ".join(errors[:10]))
-        return True
+# @include require.py
+# @include srt_utils.py
+# @include namecard.py
+require("has_mandarin", "Validator SRT")
+require("normalize_segments", "Validator SRT")
+require("assert_valid_segments", "Validator SRT")
 
 
 # ========================= translate =========================
-# Rantai free-first (verdict 2026-11-29, teruji 29 Nov 2026):
-#   llama-3.3-70b (Cloudflare, gratis) -> Gemini 3.5-flash-lite ->
-#   3.1-flash-lite -> flash-lite-latest (Google, gratis) ->
-#   step-3.7-flash (CipRouter, berbayar) -> daftar review.
-# Satu request per episode, cap 300 baris per request (TRANSLATE_CHUNK);
-# episode lebih panjang dipotong per 300, tiap chunk lewat rantai yang
-# sama, hasil disambung urut. Retry sekali setelah 8 dtk untuk
-# 503/500/timeout; 429 menandai provider down untuk sisa sesi (circuit
-# breaker). NAME_OVERRIDES diterapkan ke teks ZH SEBELUM dikirim ke
-# provider mana pun (di transport), bukan ke teks ZH yang disimpan.
-# Mapping posisional + validasi jumlah baris (jangan percaya nomor yang
-# dikembalikan model — llama selalu mulai dari 1 tiap request).
-# Benchmark: batch 44 tercepat + termurah di semua model; batch 8 malah
-# kehilangan 1 baris (llama 43/44). 150 baris lolos 150/150 di ketiga
-# model; 200/250/300 baris lolos 300/300 (llama 42 dtk, gemini-lite
-# 5,8 dtk, step 41,5 dtk — titik jebol tidak ketemu sampai 300).
-# Key dari Colab Secrets — tidak pernah ditulis di notebook:
-# CF_API_TOKEN, GEMINI_API_KEY, TIPROUTER_API_KEY.
-_CIPROUTER_SYSTEM = (
-    "Kamu penerjemah subtitle drama Mandarin ke bahasa Indonesia. "
-    "Terjemahkan tiap baris ke bahasa Indonesia natural untuk subtitle, "
-    "jaga nama orang (韩沐宸=Han Muchen, 温薏=Wen Yi) dan 闺蜜=sahabat. "
-    "Jawab HANYA dengan daftar bernomor, satu terjemahan per baris, "
-    "tanpa penjelasan."
-)
-# Prompt sistem yang sama dipakai ketiga provider (terverifikasi di
-# benchmark 44/150/300 baris) — jangan bikin prompt baru per provider.
-_CIPROUTER_KEY_WARNED = False  # True sesudah peringatan key hilang dicetak sekali
+# Rantai free-first (keputusan 2026-11-29): lihat docs/adr/003-translate-rantai-free-first.md
+# Ukuran nyata: lihat docs/PERFORMANCE.md
+def _build_translate_system():
+    """Bangun system prompt secara dinamis dari glosarium aktif (C4)."""
+    names = globals().get("GLOSSARY_NAMES") or {}
+    daftar = "; ".join(f"{zh} = {idn}" for zh, idn in names.items())
+    prompt_nama = f" Gunakan penulisan nama ini: {daftar}." if daftar else ""
+    return (
+        "Kamu penerjemah subtitle drama Mandarin ke bahasa Indonesia. "
+        "Terjemahkan tiap baris ke bahasa Indonesia natural untuk subtitle."
+        + prompt_nama
+        + " Jawab HANYA dengan daftar bernomor, satu terjemahan per baris, "
+        "tanpa penjelasan."
+    )
+
+
+_TIPROUTER_SYSTEM = _build_translate_system()
+# Prompt sistem yang sama dipakai ketiga provider — jangan bikin prompt baru per provider.
+_TIPROUTER_KEY_WARNED = False  # True sesudah peringatan key hilang dicetak sekali
 _CF_KEY_WARNED = False
 _GEMINI_KEY_WARNED = False
-_DOWN_PROVIDERS = set()  # model yang kena 429, jangan diulang sisa sesi
+_DOWN_UNTIL = {}
+_COUNT_429 = {}
+
+
+def mark_429(provider):
+    """Tandai provider kena 429 dengan cooldown 60 dtk (3x berturut -> sisa sesi)."""
+    n = _COUNT_429.get(provider, 0) + 1
+    _COUNT_429[provider] = n
+    cooldown = 60 if n < 3 else 10**9
+    _DOWN_UNTIL[provider] = time.time() + cooldown
+    dlog(f"  [tr] {provider} kena 429 ke-{n}, jeda {60 if n < 3 else 'sisa sesi'}")
+
+
+def is_down(provider):
+    """True kalau provider masih dalam masa jeda 429."""
+    return time.time() < _DOWN_UNTIL.get(provider, 0)
 
 
 
@@ -245,9 +86,9 @@ def _translate_via_api(url, key, model, lines, timeout, max_tokens=None, down_ke
     TIDAK menggagalkan episode — pemanggil mencoba provider berikut,
     lalu menulis barisnya ke review.
     Retry sekali setelah TRANSLATE_RETRY_DELAY detik untuk 503/500/
-    timeout; 429 menandai down_key down untuk sisa sesi (circuit breaker,
-    jangan diulang di chunk berikut)."""
-    if down_key and down_key in _DOWN_PROVIDERS:
+    timeout; 429 memanggil mark_429(down_key): jeda 60 dtk, tiga kali
+    berturut = sisa sesi."""
+    if down_key and is_down(down_key):
         return None
     if not key:
         return None
@@ -255,7 +96,7 @@ def _translate_via_api(url, key, model, lines, timeout, max_tokens=None, down_ke
     user = "Terjemahkan baris-baris ini:\n" + "\n".join(
         f"{n}. {s}" for n, s in enumerate(lines, 1))
     payload = {"model": model,
-               "messages": [{"role": "system", "content": _CIPROUTER_SYSTEM},
+               "messages": [{"role": "system", "content": _build_translate_system()},
                             {"role": "user", "content": user}],
                "temperature": 0}
     if max_tokens:
@@ -275,8 +116,7 @@ def _translate_via_api(url, key, model, lines, timeout, max_tokens=None, down_ke
         except urllib.error.HTTPError as e:
             if e.code == 429:
                 if down_key:
-                    _DOWN_PROVIDERS.add(down_key)
-                dlog(f"  [tr] {model}: 429 (rate limit) -> down sisa sesi")
+                    mark_429(down_key)
                 return None
             if e.code in (500, 502, 503, 504) and attempt == 1:
                 dlog(f"  [tr] {model}: HTTP {e.code}, retry {TRANSLATE_RETRY_DELAY} dtk")
@@ -316,14 +156,13 @@ def _translate_via_api(url, key, model, lines, timeout, max_tokens=None, down_ke
 def llama_translate(lines):
     """Cloudflare Workers AI, llama-3.3-70b-instruct-fp8-fast (gratis).
     Rung 1 rantai free-first. Key dari Colab Secrets CF_API_TOKEN —
-    kalau tidak ada, provider dilewati dengan pesan jelas (Taufik yang
+    kalau tidak ada, provider dilewati dengan pesan jelas (operator yang
     menambahkan key-nya di Colab Secrets)."""
     global _CF_KEY_WARNED
     key = _get_secret("CF_API_TOKEN")
-    if not key:
+    if not key or not CF_API_URL:
         if not _CF_KEY_WARNED:
-            dlog("  [tr] Llama: CF_API_TOKEN tidak ada di Colab Secrets "
-                 "(tambah di Colab Secrets, lalu jalankan lagi)")
+            dlog("  [tr] Llama dilewati: CF_ACCOUNT_ID atau CF_API_TOKEN tidak ada")
             _CF_KEY_WARNED = True
         return None
     return _translate_via_api(CF_API_URL, key, LLAMA_MODEL, lines,
@@ -334,7 +173,7 @@ def llama_translate(lines):
 def gemini_translate(lines, model):
     """Google Gemini, model flash-lite (gratis). Rung 2 rantai free-first.
     Key dari Colab Secrets GEMINI_API_KEY — kalau tidak ada, provider
-    dilewati dengan pesan jelas (Taufik yang menambahkan key-nya)."""
+    dilewati dengan pesan jelas (operator yang menambahkan key-nya)."""
     global _GEMINI_KEY_WARNED
     key = _get_secret("GEMINI_API_KEY")
     if not key:
@@ -347,17 +186,17 @@ def gemini_translate(lines, model):
                               TRANSLATE_TIMEOUT, down_key=model)
 
 
-def ciprouter_translate(lines, model):
-    """CipRouter API (berbayar). Rung terakhir rantai free-first.
+def tiprouter_translate(lines, model):
+    """TipRouter API (berbayar). Rung terakhir rantai free-first.
     Key dari Colab Secrets TIPROUTER_API_KEY."""
-    global _CIPROUTER_KEY_WARNED
+    global _TIPROUTER_KEY_WARNED
     key = _get_secret("TIPROUTER_API_KEY")
     if not key:
-        if not _CIPROUTER_KEY_WARNED:
-            dlog("  [tr] CipRouter: TIPROUTER_API_KEY tidak ada di Colab Secrets")
-            _CIPROUTER_KEY_WARNED = True
+        if not _TIPROUTER_KEY_WARNED:
+            dlog("  [tr] TipRouter: TIPROUTER_API_KEY tidak ada di Colab Secrets")
+            _TIPROUTER_KEY_WARNED = True
         return None
-    return _translate_via_api(CIPROUTER_URL, key, model, lines,
+    return _translate_via_api(TIPROUTER_URL, key, model, lines,
                               TRANSLATE_TIMEOUT, down_key="step")
 
 
@@ -375,38 +214,52 @@ def _clean_id(text):
     return " ".join(text.split())
 
 
-def translate_segments(segs, bar=None, stem=""):
-    """llama dulu (chunk 300), gagal -> Gemini 3.5-flash-lite ->
-    3.1-flash-lite -> flash-lite-latest, gagal -> step (chunk 300),
-    gagal -> daftar review. Return (segs, failed_list).
+def _cache_key(zh):
+    """Kunci cache berisi hash glosarium + teks Mandarin (F9)."""
+    gh = globals().get("GLOSSARY_HASH", "default")
+    return f"{gh}:{zh}"
 
-    Jaminan: tidak ada baris yang dibiarkan Mandarin di text_id.
-    Baris yang masih gagal setelah semua provider dikembalikan di failed_list
-    dan TIDAK ditulis ke SRT ID — pemanggil wajib menulis daftar review dan
-    berhenti dengan status gagal yang jelas.
-    Detail per rung hanya ke file log (dlog); bar diperbarui live lewat
-    postfix (rung, tersimpan/total).
+
+def _cache_get(zh):
+    ck = _cache_key(zh)
+    if ck in _cache:
+        return _cache[ck]
+    return _cache.get(zh)
+
+
+def translate_segments(segs, bar=None, stem=""):
+    """llama dulu (chunk 300), gagal -> Gemini -> step -> daftar review.
+    Return (segs, failed_list). Tidak membiarkan Mandarin di text_id.
     """
     todo = []
     n_passthrough = 0
+    n_noise = 0
+    min_pt = int(globals().get("PASSTHROUGH_MIN_LEN", 5))
     for s in segs:
         zh = (s.get("text_zh") or "").strip()
+        cached = _cache_get(zh) if zh else None
         if not zh:
             s["text_id"] = ""
-        elif zh in _cache:
-            s["text_id"] = _cache[zh]
+        elif cached is not None:
+            s["text_id"] = cached
         elif not has_mandarin(zh):
-            # Bukan dialog Mandarin (mis. sampah OCR latin / watermark):
-            # tidak ada yang bisa diterjemah — teruskan apa adanya supaya
-            # satu baris seperti ini tidak memblokir seluruh episode.
-            _cache[zh] = zh
-            _cache_prov[zh] = "passthrough"
+            inti = re.sub(r"[^0-9A-Za-z]", "", zh)
+            if len(inti) < min_pt:
+                s["text_id"] = ""
+                s["drop"] = True
+                n_noise += 1
+                continue
+            ck = _cache_key(zh)
+            _cache[ck] = zh
+            _cache_prov[ck] = "passthrough"
             s["text_id"] = _clean_id(zh)
             n_passthrough += 1
         else:
             todo.append(zh)
     if n_passthrough:
         dlog(f"  [tr] {n_passthrough} baris non-Mandarin diteruskan apa adanya")
+    if n_noise:
+        dlog(f"  [tr] {n_noise} baris noise non-Mandarin pendek dibuang")
 
     uniq = list(dict.fromkeys(todo))
     stats = {"llama": 0, "gemini-3.5-flash-lite": 0, "gemini-3.1-flash-lite": 0,
@@ -420,15 +273,16 @@ def translate_segments(segs, bar=None, stem=""):
         n = 0
         for zh, id_ in zip(chunk, out):
             if id_ and id_ != zh and not has_mandarin(id_):
-                _cache[zh] = id_
+                ck = _cache_key(zh)
+                _cache[ck] = id_
                 stats[prov] += 1
-                _cache_prov[zh] = prov
+                _cache_prov[ck] = prov
                 n += 1
         return n
 
     def _belum():
         return [zh for zh in uniq
-                if zh not in _cache or has_mandarin(_cache.get(zh, zh))]
+                if _cache_get(zh) is None or has_mandarin(_cache_get(zh) or zh)]
 
     def _run_rung(fn, label):
         """Satu rung rantai untuk baris yang belum masuk cache.
@@ -453,24 +307,46 @@ def translate_segments(segs, bar=None, stem=""):
         if bar is not None:
             bar.set_postfix_str(f"{stem} {label} {n_total}/{len(still)}")
 
-    # Rung 1: llama (Cloudflare, gratis).
-    _run_rung(llama_translate, "llama")
-    # Rung 2: Gemini, model per model (kuota per model terpisah).
-    for _m in GEMINI_MODELS:
-        _run_rung(lambda chunk, _m=_m: gemini_translate(chunk, _m), _m)
-    # Rung 3: step (CipRouter, berbayar) — benteng terakhir.
-    _run_rung(lambda chunk: ciprouter_translate(chunk, STEP_MODEL), "step")
+    # Cek key sekali di awal rantai terjemahan (C5): lewati semua varian
+    # provider tanpa key, dan gagal cepat jika tidak ada satu pun yang aktif.
+    if _belum():
+        aktif = []
+        if _get_secret("CF_API_TOKEN") and CF_API_URL:
+            aktif.append("llama")
+        else:
+            dlog("  [tr] Llama dilewati: CF_ACCOUNT_ID atau CF_API_TOKEN tidak ada")
+        if _get_secret("GEMINI_API_KEY"):
+            aktif.extend(GEMINI_MODELS)
+        else:
+            dlog("  [tr] Gemini (3 varian) dilewati: GEMINI_API_KEY tidak ada")
+        if _get_secret("TIPROUTER_API_KEY"):
+            aktif.append("step")
+        else:
+            dlog("  [tr] Step dilewati: TIPROUTER_API_KEY tidak ada")
+        if not aktif:
+            raise RuntimeError("Tidak ada provider terjemahan yang punya key")
+        if "llama" in aktif:
+            _run_rung(llama_translate, "llama")
+        for _m in GEMINI_MODELS:
+            if _m in aktif:
+                _run_rung(lambda chunk, _m=_m: gemini_translate(chunk, _m), _m)
+        if "step" in aktif:
+            _run_rung(lambda chunk: tiprouter_translate(chunk, STEP_MODEL), "step")
 
     for s in segs:
+        if s.get("drop"):
+            continue
         zh = (s.get("text_zh") or "").strip()
         if zh:
-            cand = _cache.get(zh)
+            cand = _cache_get(zh)
             # Jangan pernah menulis Mandarin ke text_id
             s["text_id"] = _clean_id(cand) if (cand and not has_mandarin(cand)) else ""
 
-    done = sum(1 for s in segs if s.get("text_id"))
+    done = sum(1 for s in segs if not s.get("drop") and s.get("text_id"))
     failed_final = []
     for s in segs:
+        if s.get("drop"):
+            continue
         zh = (s.get("text_zh") or "").strip()
         if zh and not s.get("text_id"):
             failed_final.append({"start": s.get("start"), "end": s.get("end"),
@@ -507,9 +383,10 @@ def translate_episode(vid_path, i=None, total=None, bar=None):
     if _n_cards:
         payload["segments"] = segs
         dlog(f"[tr] {tag}{stem}: kartu nama dibuang: {_n_cards}")
+    _gh = globals().get("GLOSSARY_HASH", "")
     missing = sum(1 for s in segs if (s.get("text_zh") or "").strip()
                   and not (s.get("text_id") or "").strip())
-    if not missing and os.path.exists(out_id_srt):
+    if not missing and os.path.exists(out_id_srt) and payload.get("glossary_hash", _gh) == _gh:
         # Sudah diterjemah, tapi: kartu nama mungkin belum dibuang dan kutip
         # belum dibersihkan. Jalankan translate_segments: semua baris dari
         # cache, jadi tidak ada terjemahan ulang — hanya cleanup yang jalan.
@@ -532,7 +409,7 @@ def translate_episode(vid_path, i=None, total=None, bar=None):
             write_json_atomic(ep_json, payload)
             write_srt(segs, out_id_srt, "text_id")
             dlog(f"[tr] {tag}{stem}: dinormalisasi ulang "
-                 f"dipotong={_nstats['trimmed']} dibuang={_nstats['dropped']} "
+                 f"teks_dipotong={_nstats['trimmed']} dibuang={_nstats['dropped']} "
                  f"dibungkus={_nstats['wrapped']} dipecah={_nstats['split']}")
         else:
             dlog(f"[tr] {tag}{stem}: skip ({len(segs)} segmen sudah diterjemah)")
@@ -553,16 +430,30 @@ def translate_episode(vid_path, i=None, total=None, bar=None):
             f"translate gagal {len(failed_final)} baris di {stem} "
             f"(lihat {review_path}); perbaiki API key / koneksi lalu jalankan "
             f"cell ini lagi — hanya baris di daftar review yang dicoba ulang")
+    # C11 + S4-02: catat non-Mandarin (termasuk noise_pendek) sebelum
+    # normalize_segments membuang segmen yang ditandai drop.
+    _nonzh = []
+    for s in segs:
+        _zh = (s.get("text_zh") or "").strip()
+        if _zh and not has_mandarin(_zh):
+            row = {"start": s.get("start"), "end": s.get("end"), "text_zh": _zh}
+            if s.get("drop"):
+                row["reason"] = "noise_pendek"
+            _nonzh.append(row)
     # Normalisasi: rapikan overlap dari fusi Whisper + bungkus baris panjang
     # sebelum SRT ditulis dan divalidasi, supaya validator tidak menolak
     # masalah yang bisa diperbaiki otomatis.
     segs, _nstats = normalize_segments(segs)
     payload["segments"] = segs
+    payload["glossary_hash"] = _gh
     dlog(f"[tr] {tag}{stem}: normalisasi "
-         f"dipotong={_nstats['trimmed']} dibuang={_nstats['dropped']} "
+         f"teks_dipotong={_nstats['trimmed']} dibuang={_nstats['dropped']} "
          f"dibungkus={_nstats['wrapped']} dipecah={_nstats['split']}")
     write_json_atomic(ep_json, payload)
     write_srt(segs, out_id_srt, "text_id")
+    if _nonzh:
+        write_json_atomic(os.path.join(PER_EP_DIR, f"{stem}_review_nonzh.json"),
+                          {"episode": stem, "non_mandarin": _nonzh})
     # Validator: tolak SRT yang tidak valid / masih berisi Mandarin
     assert_valid_segments(segs, where=f"translate {stem}")
     if bar is not None:
@@ -586,4 +477,7 @@ for i, vid_path in enumerate(_tr_bar, 1):
     else:
         _n_tr_skip += 1
 
-print(f"[tr] selesai: {_n_tr_proc} diproses, {_n_tr_skip} dilewati, {time.time() - t_tr0:.1f} dtk", flush=True)
+_dt_tr = time.time() - t_tr0
+if "STAGE_TIMES" in globals():
+    STAGE_TIMES["translate"] = _dt_tr
+print(f"[tr] selesai: {_n_tr_proc} diproses, {_n_tr_skip} dilewati, {_dt_tr:.1f} dtk", flush=True)

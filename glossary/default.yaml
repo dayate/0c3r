@@ -1,0 +1,14 @@
+# Glosarium bawaan (aman untuk semua drama).
+# Untuk drama tertentu, salin dan isi bagian names/overrides lalu set GLOSSARY_FILE.
+names: {}
+overrides:
+  闺蜜: sahabat
+role_words:
+  - "总裁"
+  - "董事长"
+  - "总经理"
+  - "副总裁"
+  - "集团"
+  - "董事"
+  - "总裁夫人"
+

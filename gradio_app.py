@@ -25,58 +25,25 @@ Jalankan:  python gradio_app.py
 Lalu buka http://127.0.0.1:7860 di browser.
 """
 
-import glob
 import os
 import shutil
 import sys
 import threading
-import time
-
-# --- Sanitasi NO_PROXY SEBELUM import gradio ---------------------------
-# httpx (dipakai Gradio saat import) membaca NO_PROXY dan gagal total
-# kalau ada entri IPv6 apa pun — telanjang "::1", "[::1]", maupun bentuk
-# penuh (ada di env beberapa VM/sandbox):
-#   httpx.InvalidURL: Invalid port: ':1]'
-# Entri IPv6 dibuang; entri normal (localhost, 127.0.0.1, host:port)
-# dipertahankan. Di PC/Colab biasa variabel ini tidak bermasalah, jadi
-# sanitasi ini no-op di sana.
-def _sanitize_no_proxy():
-    for _key in ("NO_PROXY", "no_proxy"):
-        _val = os.environ.get(_key)
-        if not _val:
-            continue
-        _kept = []
-        for _part in _val.split(","):
-            _part = _part.strip()
-            if not _part:
-                continue
-            # IPv6 apa pun (telanjang "::1", "[::1]", maupun bentuk penuh)
-            # membuat httpx 0.29 gagal parse NO_PROXY saat import gradio
-            # ("Invalid port: ':1]'" — "[::1]" dan "[fd8b:...::1]" pun kena).
-            # Buang semua entri ber-":" kecuali host:port biasa
-            # (satu ":" + port angka). Di PC/Colab biasa variabel ini tidak
-            # bermasalah, jadi sanitasi ini no-op di sana.
-            _pieces = _part.split(":")
-            if len(_pieces) > 2:
-                continue
-            if len(_pieces) == 2 and not _pieces[1].isdigit():
-                continue
-            _kept.append(_part)
-        os.environ[_key] = ",".join(_kept)
-
-
-_sanitize_no_proxy()
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
+_SHARED_PARENT = os.path.join(BASE_DIR, "notebook", "src")
+if _SHARED_PARENT not in sys.path:
+    sys.path.insert(0, _SHARED_PARENT)
+
+from shared.job_state import JobState, VIDEO_EXTS, list_video_files, sanitize_no_proxy  # noqa: E402
+
+sanitize_no_proxy()
 
 import local_pipeline as lp  # noqa: E402  (butuh BASE_DIR di sys.path dulu)
-
 import gradio as gr  # noqa: E402
 
-VIDEO_EXTS = (".mp4", ".mkv", ".webm", ".mov", ".avi")
-# Label blur: V0 = tanpa blur (default keputusan Taufik 2026-11-28).
 BLUR_CHOICES = [
     ("V0 - tanpa blur (paling cepat)", "none"),
     ("Static - 1 band blur", "static"),
@@ -84,43 +51,20 @@ BLUR_CHOICES = [
 ]
 POLL_SECONDS = 2
 
-
-# ──────────────────────── state job (dibagi thread ↔ UI) ──────────────
-_JOB = {
-    "running": False,
-    "stage": "idle",
-    "message": "Belum ada job. Pilih episode lalu tekan Run.",
-    "log_tail": "",
-    "error": None,
-    "done": False,
-    "episode": None,   # stem episode terakhir yang selesai
-    "srt": None,       # path *_id.srt terakhir
-    "mp4": None,       # path *_id_hardsub.mp4 terakhir
-    "finished": [],    # stem episode yang selesai di job ini
-}
-_JOB_LOCK = threading.Lock()
+_JOB_STATE = JobState()
 
 
 def _set_job(**kw):
-    with _JOB_LOCK:
-        _JOB.update(kw)
+    _JOB_STATE.update(**kw)
 
 
 def _job_snapshot():
-    with _JOB_LOCK:
-        return dict(_JOB)
+    return _JOB_STATE.snapshot()
 
 
-# ──────────────────────── helper path ──────────────────────────────────
 def list_episodes():
     """Nama file video di folder input profil aktif (lp.INPUT_DIR)."""
-    try:
-        paths = [p for p in glob.glob(os.path.join(lp.INPUT_DIR, "*"))
-                 if p.lower().endswith(VIDEO_EXTS)]
-    except Exception:
-        return []
-    paths.sort(key=lambda p: os.path.basename(p).lower())
-    return [os.path.basename(p) for p in paths]
+    return list_video_files(lp.INPUT_DIR)
 
 
 def result_paths(stem):

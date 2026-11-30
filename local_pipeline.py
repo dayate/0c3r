@@ -15,7 +15,7 @@ Metode cepat (2026-11-28): frame dibaca sebagai rawvideo dari pipe, jadi tidak
 ada PNG sementara di disk; frame yang ROI-nya identik dengan frame sebelumnya
 tidak di-OCR ulang. Translate = sama persis dengan Colab (2026-11-29): rantai
 free-first llama (Cloudflare) -> Gemini 3.5 -> 3.1 -> latest (Google) ->
-step-3.7-flash (CipRouter) -> review — baris yang gagal membuat episode
+step-3.7-flash (TipRouter) -> review — baris yang gagal membuat episode
 berhenti + review.json (SRT ID tetap tidak boleh berisi baris Mandarin).
 
 Whisper HANYA untuk timing, jadi model kecil ("small", beam 1/greedy) cukup —
@@ -29,7 +29,7 @@ Kerja  : ./work/frames|chunks|cache   Log: ./log.txt
 Env:
   CF_API_TOKEN     (llama, Cloudflare — gratis; tanpa ini rung llama dilewati)
   GEMINI_API_KEY   (Gemini, Google — gratis; tanpa ini rung Gemini dilewati)
-  TIPROUTER_API_KEY  (step, CipRouter — berbayar; tanpa ini semua baris masuk review.json)
+  TIPROUTER_API_KEY  (step, TipRouter — berbayar; tanpa ini semua baris masuk review.json)
 
 Contoh:  .venv\\Scripts\\python.exe local_pipeline.py --limit 1
          .venv\\Scripts\\python.exe local_pipeline.py --profile vm --limit 1
@@ -75,7 +75,7 @@ WORK_DIR = os.path.join(BASE_DIR, "work")
 FRAME_DIR = os.path.join(WORK_DIR, "frames")
 CHUNK_DIR = os.path.join(WORK_DIR, "chunks")
 CACHE_DIR = os.path.join(WORK_DIR, "cache")
-TR_CACHE_PATH = os.path.join(CACHE_DIR, "translate_cache.json")
+TR_CACHE_PATH = os.path.join(OUTPUT_DIR, "translation_cache.json")
 LOG_FILE = os.path.join(BASE_DIR, "log.txt")
 
 
@@ -207,33 +207,77 @@ BLUR_PAD_Y = 0.012
 PROGRESS_PCT = 10       # print progress ffmpeg tiap N persen
 FONT_NAME = "Arial"
 
-# Translate = sama persis dengan Colab (nb_new_config.py + nb_new_translate.py):
+# Translate = sama persis dengan Colab (cell_01_config.py + cell_06_translate.py):
 # Rantai free-first (verdict 2026-11-29): llama (Cloudflare, gratis) ->
 # Gemini 3.5-flash-lite -> 3.1-flash-lite -> flash-lite-latest (Google,
-# gratis) -> step-3.7-flash (CipRouter, berbayar) -> daftar review.
+# gratis) -> step-3.7-flash (TipRouter, berbayar) -> daftar review.
 # Satu request per episode, cap 300 baris (teruji 300/300 di ketiga model).
 # Retry sekali setelah 8 dtk (503/500/timeout); 429 = provider down sisa sesi.
 # Key dari env: CF_API_TOKEN, GEMINI_API_KEY, TIPROUTER_API_KEY.
-CF_API_URL = "https://api.cloudflare.com/client/v4/accounts/3f99d4c18e8d1ac8cee12b43dadec7f3/ai/v1/chat/completions"
+# URL Llama dibangun dari env CF_ACCOUNT_ID — account ID tidak ditulis di repo.
+CF_ACCOUNT_ID = (os.environ.get("CF_ACCOUNT_ID") or "").strip()
+CF_API_URL = (
+    f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/v1/chat/completions"
+    if CF_ACCOUNT_ID else ""
+)
 LLAMA_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
 LLAMA_MAX_TOKENS = 4096
 GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
 GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-flash-lite-latest"]
-CIPROUTER_URL = "https://api.ciprouter.com/v1/chat/completions"
+# Domain API resmi memang "ciprouter" walau nama produk TipRouter. Jangan "dikoreksi".
+TIPROUTER_URL = "https://api.ciprouter.com/v1/chat/completions"
 STEP_MODEL = "step-3.7-flash"
 TRANSLATE_CHUNK = 300    # baris per request (satu request per episode kalau <= 300)
 TRANSLATE_TIMEOUT = 120  # detik per request
 TRANSLATE_RETRY_DELAY = 8  # detik sebelum retry sekali (503/500/timeout)
-# Nama/istilah yang diganti di teks ZH SEBELUM dikirim ke LLM
-# (bukan ke teks ZH yang disimpan): model sering salah menerjemah nama
-# orang dan 闺蜜 — kasus nyata 瘟疫 diterjemah jadi "Wabah".
-# "瘟疫": homofon 温薏 yang salah didengar Whisper (2026-11-28 ep 1:
-# segmen asr '瘟疫' diterjemah 'Wabah penyakit'; nama yang benar Wen Yi).
-NAME_OVERRIDES = {"温薏": "Wen Yi", "瘟疫": "Wen Yi", "韩沐宸": "Han Muchen", "闺蜜": "sahabat"}
+GLOSSARY_FILE = os.path.join(BASE_DIR, "glossary", "default.yaml")
+_DEFAULT_ROLE_WORDS = ("总裁", "董事长", "总经理", "副总裁", "集团", "董事", "总裁夫人")
+
+
+def load_glossary(path=None):
+    """Muat glosarium YAML. Return (names, overrides, role_words)."""
+    p = path or GLOSSARY_FILE
+    if p and not os.path.isabs(p):
+        p = os.path.join(BASE_DIR, p)
+    if p and os.path.exists(p):
+        import yaml
+        with open(p, encoding="utf-8") as f:
+            g = yaml.safe_load(f) or {}
+        return (dict(g.get("names") or {}),
+                dict(g.get("overrides") or {}),
+                tuple(g.get("role_words") or _DEFAULT_ROLE_WORDS))
+    return {}, {}, _DEFAULT_ROLE_WORDS
+
+
+GLOSSARY_NAMES, NAME_OVERRIDES, ROLE_WORDS = load_glossary(GLOSSARY_FILE)
+try:
+    import hashlib as _hl
+    with open(GLOSSARY_FILE, "rb") as _gf:
+        GLOSSARY_HASH = _hl.sha256(_gf.read()).hexdigest()[:16]
+except Exception:
+    GLOSSARY_HASH = "default"
 
 MAX_OUTPUT_MB = 0       # 0 = nonaktif; >0 = peringatan keras di log kalau output lebih besar
 
 log = logging.getLogger("suba")
+
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+
+def strip_ansi(text):
+    """Buang kode warna ANSI sebelum menulis ke file log."""
+    return _ANSI_RE.sub("", text)
+
+
+class _CleanFileHandler(logging.FileHandler):
+    def emit(self, record):
+        msg = self.format(record)
+        try:
+            self.stream.write(strip_ansi(msg) + self.terminator)
+            self.flush()
+        except Exception:
+            self.handleError(record)
 
 
 def setup_logging():
@@ -242,7 +286,7 @@ def setup_logging():
     fmt = logging.Formatter("[%(asctime)s] %(levelname)-7s %(message)s", "%Y-%m-%d %H:%M:%S")
     log.setLevel(logging.INFO)
     log.handlers.clear()
-    fh = logging.FileHandler(LOG_FILE, encoding="utf-8")
+    fh = _CleanFileHandler(LOG_FILE, encoding="utf-8")
     fh.setFormatter(fmt)
     sh = logging.StreamHandler(sys.stdout)
     sh.setFormatter(fmt)
@@ -252,6 +296,7 @@ def setup_logging():
     sh.setLevel(logging.WARNING)
     log.addHandler(fh)
     log.addHandler(sh)
+    logging.getLogger("RapidOCR").setLevel(logging.ERROR)
 
 
 # ───────────────────────── util ─────────────────────────
@@ -319,10 +364,51 @@ def _is_credit_line(text):
     return "字幕by" in (text or "").lower().replace(" ", "")
 
 
+def _wrap_field(text, max_len=42):
+    """Bungkus teks kalau ada baris > max_len. Teks yang sudah rapi dibiarkan
+    apa adanya supaya normalize_segments idempoten."""
+    txt = (text or "").strip()
+    if not txt:
+        return txt, False
+    lines = txt.split("\n")
+    if len(lines) <= 2 and all(len(l) <= max_len for l in lines):
+        return txt, False
+    return "\n".join(_wrap_text(txt, max_len)), True
+
+
+def _split_segment(s):
+    """Pecah segmen yang text_id-nya lebih dari 2 baris jadi potongan
+    maksimal 2 baris (dipandu text_id, durasi sebanding karakter)."""
+    lines = [l for l in (s.get("text_id") or "").split("\n") if l.strip()]
+    if len(lines) <= 2:
+        return [s]
+    groups = [lines[i:i + 2] for i in range(0, len(lines), 2)]
+    start, end = float(s["start"]), float(s["end"])
+    left_dur = end - start
+    left_w = sum(len("".join(g)) or 1 for g in groups)
+    parts, t = [], start
+    for i, g in enumerate(groups):
+        w = len("".join(g)) or 1
+        if i == len(groups) - 1:
+            d = left_dur
+        else:
+            d = left_dur * w / left_w
+            d = max(d, 0.2)
+            d = min(d, left_dur - 0.2 * (len(groups) - i - 1))
+        d = max(d, 0.0)
+        parts.append({**s, "start": round(t, 3), "end": round(t + d, 3),
+                      "text_id": "\n".join(g),
+                      "text_zh": (s.get("text_zh") or "") if i == 0 else ""})
+        t += d
+        left_dur -= d
+        left_w -= w
+    return parts
+
+
 def normalize_segments(segs):
-    """Rapikan segmen supaya lolos validator (cermin nb_new_validate.py):
-    potong overlap, bungkus baris > 42 char, pecah segmen yang teksnya
-    tetap > 2 baris. Return (segs_baru, stats)."""
+    """Rapikan segmen supaya lolos validator (cermin cell_01b_validate.py):
+    potong overlap, bungkus baris > 42 char, pecah segmen yang text_id-nya
+    tetap > 2 baris (idempoten). Return (segs_baru, stats)."""
     stats = {"trimmed": 0, "dropped": 0, "wrapped": 0, "split": 0}
     ordered = sorted(segs, key=lambda s: (float(s.get("start", 0.0)),
                                           float(s.get("end", 0.0))))
@@ -338,30 +424,13 @@ def normalize_segments(segs):
             stats["dropped"] += 1
             continue
         for key in ("text_zh", "text_id"):
-            txt = (s.get(key) or "").strip()
-            if not txt:
-                continue
-            lines = _wrap_text(txt)
-            if len(lines) != len(txt.split("\n")) or any(
-                    len(l) > 42 for l in txt.split("\n")):
+            txt, wrapped = _wrap_field(s.get(key))
+            s[key] = txt
+            if wrapped:
                 stats["wrapped"] += 1
-            s[key] = "\n".join(lines)
-        lines_id = (s.get("text_id") or "").split("\n")
-        lines_zh = (s.get("text_zh") or "").split("\n")
-        if len(lines_id) > 2 or len(lines_zh) > 2:
-            mid = start + (end - start) / 2.0
-            first = dict(s)
-            first["end"] = round(mid, 3)
-            first["text_id"] = "\n".join(lines_id[:2])
-            first["text_zh"] = "\n".join(lines_zh[:2])
-            second = dict(s)
-            second["start"] = round(mid, 3)
-            second["text_id"] = "\n".join(lines_id[2:])
-            second["text_zh"] = "\n".join(lines_zh[2:])
-            stats["split"] += 1
-            out.extend([first, second])
-        else:
-            out.append(s)
+        parts = _split_segment(s)
+        stats["split"] += len(parts) - 1
+        out.extend(parts)
     fixed = []
     for i, s in enumerate(out):
         start = float(s["start"])
@@ -385,7 +454,7 @@ def normalize_segments(segs):
 
 
 def validate_segments(segs, check_id=True):
-    """Validator SRT (cermin notebook/src/nb_new_validate.py)."""
+    """Validator SRT (cermin notebook/src/cell_01b_validate.py)."""
     errors = []
     prev_end = None
     for idx, s in enumerate(segs):
@@ -499,7 +568,8 @@ def fingerprint():
     # lama tidak boleh dipakai ulang setelah ganti engine.
     return {"profile": PROFILE, "ocr": OCR_ENGINE,
             "fps": FPS, "roi": list(ROI), "min_conf": MIN_CONF, "upscale": UPSCALE,
-            "max_width": MAX_WIDTH, "gate": TEXT_GATE, "gate_min": TEXT_GATE_MIN_BRIGHT}
+            "max_width": MAX_WIDTH, "gate": TEXT_GATE, "gate_min": TEXT_GATE_MIN_BRIGHT,
+            "batch": BATCH_SIZE}
 
 
 _SHAPE_CACHE = {}
@@ -767,7 +837,7 @@ def extract_segments(vid_path, dur):
 
 
 # ───────────────────────── Whisper timing + fusi ─────────────────────────
-# Cermin notebook/src/nb_new_whisper.py. Whisper HANYA untuk timing:
+# Cermin notebook/src/cell_05_whisper.py. Whisper HANYA untuk timing:
 # teks pakai OCR, timing pakai Whisper. Model kecil ("small", beam 1)
 # sudah cukup untuk timestamp kata — large-v3-turbo hanya kalau butuh
 # akurasi penuh (atur WHISPER_MODEL di suba_config.json).
@@ -1228,18 +1298,23 @@ def parallel_ocr_whisper(vid_path, dur, run_ocr=True, run_whisper=True):
 
 # ───────────────────────── translate ─────────────────────────
 _cache = {}
-_cache_prov = {}  # provider per baris cache (lihat nb_new_config.py)
+_cache_prov = {}  # provider per baris cache (lihat cell_01_config.py)
 
 
 def load_cache():
     global _cache, _cache_prov
+    _legacy = os.path.join(CACHE_DIR, "translate_cache.json")
+    _src = TR_CACHE_PATH if os.path.exists(TR_CACHE_PATH) else _legacy
     try:
-        with open(TR_CACHE_PATH, encoding="utf-8") as f:
+        with open(_src, encoding="utf-8") as f:
             _cache = json.load(f)
     except Exception:
         _cache = {}
+    _prov_path = os.path.join(os.path.dirname(TR_CACHE_PATH), "translation_cache_prov.json")
+    _prov_legacy = os.path.join(CACHE_DIR, "translate_cache_prov.json")
+    _psrc = _prov_path if os.path.exists(_prov_path) else _prov_legacy
     try:
-        with open(os.path.join(CACHE_DIR, "translate_cache_prov.json"), encoding="utf-8") as f:
+        with open(_psrc, encoding="utf-8") as f:
             _cache_prov = json.load(f)
     except Exception:
         _cache_prov = {}
@@ -1247,9 +1322,10 @@ def load_cache():
 
 
 def save_cache():
-    os.makedirs(CACHE_DIR, exist_ok=True)
+    os.makedirs(os.path.dirname(TR_CACHE_PATH), exist_ok=True)
     write_json_atomic(TR_CACHE_PATH, _cache)
-    write_json_atomic(os.path.join(CACHE_DIR, "translate_cache_prov.json"), _cache_prov)
+    _prov_path = os.path.join(os.path.dirname(TR_CACHE_PATH), "translation_cache_prov.json")
+    write_json_atomic(_prov_path, _cache_prov)
 
 
 def _translate_via_api(url, key, model, lines, timeout, max_tokens=None, down_key=None):
@@ -1258,9 +1334,9 @@ def _translate_via_api(url, key, model, lines, timeout, max_tokens=None, down_ke
     TIDAK menggagalkan episode — pemanggil mencoba provider berikut,
     lalu menulis barisnya ke review.
     Retry sekali setelah TRANSLATE_RETRY_DELAY detik untuk 503/500/
-    timeout; 429 menandai down_key down untuk sisa sesi (circuit breaker,
-    jangan diulang di chunk berikut)."""
-    if down_key and down_key in _DOWN_PROVIDERS:
+    timeout; 429 memanggil mark_429(down_key): jeda 60 dtk, tiga kali
+    berturut = sisa sesi."""
+    if down_key and is_down(down_key):
         return None
     if not key:
         return None
@@ -1268,7 +1344,7 @@ def _translate_via_api(url, key, model, lines, timeout, max_tokens=None, down_ke
     user = "Terjemahkan baris-baris ini:\n" + "\n".join(
         f"{n}. {s}" for n, s in enumerate(lines, 1))
     payload = {"model": model,
-               "messages": [{"role": "system", "content": CIPROUTER_SYSTEM},
+               "messages": [{"role": "system", "content": _build_translate_system()},
                             {"role": "user", "content": user}],
                "temperature": 0}
     if max_tokens:
@@ -1288,8 +1364,7 @@ def _translate_via_api(url, key, model, lines, timeout, max_tokens=None, down_ke
         except urllib.error.HTTPError as e:
             if e.code == 429:
                 if down_key:
-                    _DOWN_PROVIDERS.add(down_key)
-                log.warning("[tr] %s: 429 (rate limit) -> down sisa sesi", model)
+                    mark_429(down_key)
                 return None
             if e.code in (500, 502, 503, 504) and attempt == 1:
                 log.warning("[tr] %s: HTTP %s, retry %s dtk",
@@ -1333,9 +1408,9 @@ def llama_translate(lines):
     ada, provider dilewati dengan pesan jelas."""
     global _CF_KEY_WARNED
     key = (os.environ.get("CF_API_TOKEN") or "").strip()
-    if not key:
+    if not key or not CF_API_URL:
         if not _CF_KEY_WARNED:
-            log.warning("[tr] Llama: CF_API_TOKEN tidak ada di env")
+            log.warning("[tr] Llama dilewati: CF_ACCOUNT_ID atau CF_API_TOKEN tidak ada")
             _CF_KEY_WARNED = True
         return None
     return _translate_via_api(CF_API_URL, key, LLAMA_MODEL, lines,
@@ -1358,17 +1433,17 @@ def gemini_translate(lines, model):
                               TRANSLATE_TIMEOUT, down_key=model)
 
 
-def ciprouter_translate(lines, model):
-    """CipRouter API (berbayar). Rung terakhir rantai free-first.
+def tiprouter_translate(lines, model):
+    """TipRouter API (berbayar). Rung terakhir rantai free-first.
     Key dari env TIPROUTER_API_KEY."""
-    global _CIPROUTER_KEY_WARNED
+    global _TIPROUTER_KEY_WARNED
     key = (os.environ.get("TIPROUTER_API_KEY") or "").strip()
     if not key:
-        if not _CIPROUTER_KEY_WARNED:
-            log.warning("[tr] CipRouter: TIPROUTER_API_KEY tidak ada")
-            _CIPROUTER_KEY_WARNED = True
+        if not _TIPROUTER_KEY_WARNED:
+            log.warning("[tr] TipRouter: TIPROUTER_API_KEY tidak ada")
+            _TIPROUTER_KEY_WARNED = True
         return None
-    return _translate_via_api(CIPROUTER_URL, key, model, lines,
+    return _translate_via_api(TIPROUTER_URL, key, model, lines,
                               TRANSLATE_TIMEOUT, down_key="step")
 
 
@@ -1382,19 +1457,39 @@ def apply_name_overrides(text):
     return text
 
 
-# Prompt = salinan persis dari Colab (nb_new_translate.py). Prompt sistem
-# yang sama dipakai ketiga provider — jangan bikin prompt baru per provider.
-CIPROUTER_SYSTEM = (
-    "Kamu penerjemah subtitle drama Mandarin ke bahasa Indonesia. "
-    "Terjemahkan tiap baris ke bahasa Indonesia natural untuk subtitle, "
-    "jaga nama orang (韩沐宸=Han Muchen, 温薏=Wen Yi) dan 闺蜜=sahabat. "
-    "Jawab HANYA dengan daftar bernomor, satu terjemahan per baris, "
-    "tanpa penjelasan."
-)
-_CIPROUTER_KEY_WARNED = False  # True sesudah peringatan key hilang dicetak sekali
+def _build_translate_system():
+    names = globals().get("GLOSSARY_NAMES") or {}
+    daftar = "; ".join(f"{zh} = {idn}" for zh, idn in names.items())
+    prompt_nama = f" Gunakan penulisan nama ini: {daftar}." if daftar else ""
+    return (
+        "Kamu penerjemah subtitle drama Mandarin ke bahasa Indonesia. "
+        "Terjemahkan tiap baris ke bahasa Indonesia natural untuk subtitle."
+        + prompt_nama
+        + " Jawab HANYA dengan daftar bernomor, satu terjemahan per baris, "
+        "tanpa penjelasan."
+    )
+
+
+TIPROUTER_SYSTEM = _build_translate_system()
+_TIPROUTER_KEY_WARNED = False  # True sesudah peringatan key hilang dicetak sekali
 _CF_KEY_WARNED = False
 _GEMINI_KEY_WARNED = False
-_DOWN_PROVIDERS = set()  # model yang kena 429, jangan diulang sisa sesi
+_DOWN_UNTIL = {}
+_COUNT_429 = {}
+
+
+def mark_429(provider):
+    """Tandai provider kena 429 dengan cooldown 60 dtk (3x berturut -> sisa sesi)."""
+    n = _COUNT_429.get(provider, 0) + 1
+    _COUNT_429[provider] = n
+    cooldown = 60 if n < 3 else 10**9
+    _DOWN_UNTIL[provider] = time.time() + cooldown
+    log.warning("[tr] %s kena 429 ke-%d, jeda %s", provider, n,
+                "60 dtk" if n < 3 else "sisa sesi")
+
+
+def is_down(provider):
+    return time.time() < _DOWN_UNTIL.get(provider, 0)
 
 
 def _clean_id(text):
@@ -1414,7 +1509,7 @@ def is_name_card(text, bbox):
     w, h = x1 - x0, y1 - y0
     if h <= 0 or w >= 0.6 * h or h < 0.10:
         return False
-    role_words = ("总裁", "董事长", "总经理", "副总裁", "集团", "董事", "总裁夫人")
+    role_words = globals().get("ROLE_WORDS", ())
     if any(k in text for k in role_words):
         return True
     if len(text.strip()) <= 4:
@@ -1433,31 +1528,38 @@ def drop_name_cards(segs):
     return kept, dropped
 
 
+def _cache_key(zh):
+    """Kunci cache berisi hash glosarium + teks Mandarin (F9)."""
+    gh = globals().get("GLOSSARY_HASH", "default")
+    return f"{gh}:{zh}"
+
+
+def _cache_get(zh):
+    ck = _cache_key(zh)
+    if ck in _cache:
+        return _cache[ck]
+    return _cache.get(zh)
+
+
 def translate_segments(segs):
     """llama dulu (chunk 300), gagal -> Gemini 3.5-flash-lite ->
     3.1-flash-lite -> flash-lite-latest, gagal -> step (chunk 300),
-    gagal -> daftar review. Sama persis dengan Colab (nb_new_translate.py).
+    gagal -> daftar review. Sama persis dengan Colab.
     Return (segs, failed_list).
-
-    Jaminan: tidak ada baris yang dibiarkan Mandarin di text_id.
-    Baris yang masih gagal setelah semua provider dikembalikan di failed_list
-    dan TIDAK ditulis ke SRT ID — pemanggil wajib menulis daftar review dan
-    berhenti dengan status gagal yang jelas.
     """
     todo = []
     n_passthrough = 0
     for s in segs:
         zh = (s.get("text_zh") or "").strip()
+        cached = _cache_get(zh) if zh else None
         if not zh:
             s["text_id"] = ""
-        elif zh in _cache:
-            s["text_id"] = _cache[zh]
+        elif cached is not None:
+            s["text_id"] = cached
         elif not has_mandarin(zh):
-            # Bukan dialog Mandarin (mis. sampah OCR latin / watermark):
-            # tidak ada yang bisa diterjemah — teruskan apa adanya supaya
-            # satu baris seperti ini tidak memblokir seluruh episode.
-            _cache[zh] = zh
-            _cache_prov[zh] = "passthrough"
+            ck = _cache_key(zh)
+            _cache[ck] = zh
+            _cache_prov[ck] = "passthrough"
             s["text_id"] = _clean_id(zh)
             n_passthrough += 1
         else:
@@ -1477,15 +1579,16 @@ def translate_segments(segs):
         n = 0
         for zh, id_ in zip(chunk, out):
             if id_ and id_ != zh and not has_mandarin(id_):
-                _cache[zh] = id_
+                ck = _cache_key(zh)
+                _cache[ck] = id_
                 stats[prov] += 1
-                _cache_prov[zh] = prov
+                _cache_prov[ck] = prov
                 n += 1
         return n
 
     def _belum():
         return [zh for zh in uniq
-                if zh not in _cache or has_mandarin(_cache.get(zh, zh))]
+                if _cache_get(zh) is None or has_mandarin(_cache_get(zh) or zh)]
 
     def _run_rung(fn, label):
         """Satu rung rantai untuk baris yang belum masuk cache.
@@ -1509,13 +1612,13 @@ def translate_segments(segs):
     # Rung 2: Gemini, model per model (kuota per model terpisah).
     for _m in GEMINI_MODELS:
         _run_rung(lambda chunk, _m=_m: gemini_translate(chunk, _m), _m)
-    # Rung 3: step (CipRouter, berbayar) — benteng terakhir.
-    _run_rung(lambda chunk: ciprouter_translate(chunk, STEP_MODEL), "step")
+    # Rung 3: step (TipRouter, berbayar) — benteng terakhir.
+    _run_rung(lambda chunk: tiprouter_translate(chunk, STEP_MODEL), "step")
 
     for s in segs:
         zh = (s.get("text_zh") or "").strip()
         if zh:
-            cand = _cache.get(zh)
+            cand = _cache_get(zh)
             # Jangan pernah menulis Mandarin ke text_id
             s["text_id"] = _clean_id(cand) if (cand and not has_mandarin(cand)) else ""
 

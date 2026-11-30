@@ -32,11 +32,14 @@ defaults:
   max_width: 1080
   batch_size: 8
   min_dur: 0.35
-  blur_mode: none         # default V0 sejak 2026-11-28 (keputusan Taufik)
+  blur_mode: none         # default V0 sejak 2026-11-28 (keputusan operator)
   blur_radius: 20
   blur_time_pad: 0.4
   always_blur: true
   crf: 26                 # 26 = ~28% lebih kecil dari 23 (diukur lokal); 23 = kualitas lama
+  # PARALLEL_OCR_WHISPER: di Colab T4 (2 vCPU) terukur paralel 55,0 vs berurutan 58,0 dtk/mnt
+  # (Whisper GPU hanya 8,6 dtk/mnt, tersembunyi di balik OCR — lihat docs/PERFORMANCE.md).
+  parallel_ocr_whisper: true
 
 profiles:
   colab:
@@ -78,7 +81,7 @@ profiles:
 
   pc:
     platform: local
-    note: "PC Taufik (i5-3550, tanpa GPU). OCR 1,0 fps + Whisper small, jalan paralel."
+    note: "PC lokal (i5-3550, tanpa GPU). OCR 1,0 fps + Whisper small, jalan paralel."
     episodes_dir: input
     base_out_dir: output
     fps: 1.0

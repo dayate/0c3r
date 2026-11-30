@@ -9,172 +9,12 @@ if "dlog" not in globals():
     def dlog(msg):
         return None
 
+# @include require.py
+# @include srt_utils.py
+# @include namecard.py
+require("normalize_segments", "Validator SRT")
+require("assert_valid_segments", "Validator SRT")
 
-def is_name_card(text, bbox):
-    """True kalau segmen ini kartu nama/peran, bukan dialog (lihat OCR)."""
-    if not text or not bbox:
-        return False
-    x0, y0, x1, y1 = bbox
-    w, h = x1 - x0, y1 - y0
-    if h <= 0 or w >= 0.6 * h or h < 0.10:
-        return False
-    role_words = ("总裁", "董事长", "总经理", "副总裁", "集团", "董事", "总裁夫人")
-    if any(k in text for k in role_words):
-        return True
-    if len(text.strip()) <= 4:
-        return True
-    return False
-
-
-def drop_name_cards(segs):
-    """Buang segmen kartu nama/peran dari daftar. Return (segs_baru, jumlah)."""
-    kept, dropped = [], 0
-    for s in segs:
-        if is_name_card(s.get("text_zh") or "", s.get("bbox")):
-            dropped += 1
-            continue
-        kept.append(s)
-    return kept, dropped
-
-
-# Validator SRT (cadangan): kalau cell 3b belum dijalankan di sesi ini,
-# definisi di bawah dipakai supaya cell tidak crash NameError.
-# Isinya sama dengan notebook/src/nb_new_validate.py.
-if "assert_valid_segments" not in globals() or "normalize_segments" not in globals():
-    _CJK_RE = _re.compile(r"[\u4e00-\u9fff]")
-
-    def _has_mandarin(text):
-        return bool(text and _CJK_RE.search(text))
-
-    def _wrap_text(text, max_len=42):
-        text = (text or "").strip()
-        if not text:
-            return []
-        lines, cur = [], ""
-        for word in text.replace("\n", " ").split(" "):
-            if not word:
-                continue
-            while len(word) > max_len:
-                if cur:
-                    lines.append(cur)
-                    cur = ""
-                lines.append(word[:max_len])
-                word = word[max_len:]
-            cand = (cur + " " + word).strip() if cur else word
-            if len(cand) <= max_len:
-                cur = cand
-            else:
-                lines.append(cur)
-                cur = word
-        if cur:
-            lines.append(cur)
-        return lines
-
-    def _is_credit_line(text):
-        """Kartu kredit (mis. '字幕by索兰娅') bukan dialog — buang.
-        Pola sempit: kata '字幕' diikuti 'by' (nama pembuat subtitle)."""
-        return "字幕by" in (text or "").lower().replace(" ", "")
-
-    def normalize_segments(segs):
-        """Rapikan segmen: potong overlap, bungkus baris > 42 char,
-        pecah segmen yang teksnya tetap > 2 baris. Return (segs, stats)."""
-        stats = {"trimmed": 0, "dropped": 0, "wrapped": 0, "split": 0}
-        ordered = sorted(segs, key=lambda s: (float(s.get("start", 0.0)),
-                                              float(s.get("end", 0.0))))
-        out = []
-        for s in ordered:
-            s = dict(s)
-            start = float(s.get("start", 0.0))
-            end = float(s.get("end", 0.0))
-            if _is_credit_line(s.get("text_zh") or ""):
-                stats["dropped"] += 1
-                continue
-            if not end > start:
-                stats["dropped"] += 1
-                continue
-            for key in ("text_zh", "text_id"):
-                txt = (s.get(key) or "").strip()
-                if not txt:
-                    continue
-                lines = _wrap_text(txt)
-                if len(lines) != len(txt.split("\n")) or any(
-                        len(l) > 42 for l in txt.split("\n")):
-                    stats["wrapped"] += 1
-                s[key] = "\n".join(lines)
-            lines_id = (s.get("text_id") or "").split("\n")
-            lines_zh = (s.get("text_zh") or "").split("\n")
-            if len(lines_id) > 2 or len(lines_zh) > 2:
-                mid = start + (end - start) / 2.0
-                first = dict(s)
-                first["end"] = round(mid, 3)
-                first["text_id"] = "\n".join(lines_id[:2])
-                first["text_zh"] = "\n".join(lines_zh[:2])
-                second = dict(s)
-                second["start"] = round(mid, 3)
-                second["text_id"] = "\n".join(lines_id[2:])
-                second["text_zh"] = "\n".join(lines_zh[2:])
-                stats["split"] += 1
-                out.extend([first, second])
-            else:
-                out.append(s)
-        fixed = []
-        for i, s in enumerate(out):
-            start = float(s["start"])
-            end = float(s["end"])
-            if i + 1 < len(out):
-                nxt = float(out[i + 1]["start"])
-                if end > nxt - 0.04:
-                    s = dict(s)
-                    s["end"] = round(nxt - 0.04, 3)
-                    end = float(s["end"])
-                    stats["trimmed"] += 1
-            if end - start < 0.2:
-                stats["dropped"] += 1
-                continue
-            if end - start > 7.0:
-                s = dict(s)
-                s["end"] = round(start + 7.0, 3)
-                stats["trimmed"] += 1
-            fixed.append(s)
-        return fixed, stats
-
-    def validate_segments(segs, check_id=True):
-        errors = []
-        prev_end = None
-        for idx, s in enumerate(segs):
-            start = float(s.get("start", 0.0))
-            end = float(s.get("end", 0.0))
-            if not end > start:
-                errors.append(f"segmen {idx}: end ({end}) tidak lebih besar dari start ({start})")
-                continue
-            if prev_end is not None and start < prev_end - 0.001:
-                errors.append(f"segmen {idx}: overlap / tidak monoton (start {start} < prev end {prev_end})")
-            prev_end = max(prev_end or 0.0, end)
-            if end - start < 0.2 - 1e-6 or end - start > 7.0:
-                errors.append(f"segmen {idx}: durasi {end - start:.2f}s di luar batas wajar")
-            for key in ("text_zh", "text_id"):
-                txt = (s.get(key) or "").strip()
-                if not txt:
-                    continue
-                if len(txt.split("\n")) > 2:
-                    errors.append(f"segmen {idx} ({key}): lebih dari 2 baris")
-                for line in txt.split("\n"):
-                    if len(line) > 42:
-                        errors.append(f"segmen {idx} ({key}): baris {len(line)} karakter, maks 42")
-            if check_id:
-                txt_id = (s.get("text_id") or "").strip()
-                zh = (s.get("text_zh") or "").strip()
-                if zh and not txt_id:
-                    errors.append(f"segmen {idx}: belum diterjemah (text_id kosong)")
-                elif txt_id and _has_mandarin(txt_id):
-                    errors.append(f"segmen {idx}: SRT ID masih berisi Mandarin")
-        return errors
-
-    def assert_valid_segments(segs, where=""):
-        errors = validate_segments(segs)
-        if errors:
-            raise ValueError(f"validator SRT gagal {where}: " + "; ".join(errors[:10]))
-        return True
 
 # ========================= ffmpeg progress =========================
 def run_ffmpeg(cmd, dur, tag, bar=None, stem=""):
@@ -196,7 +36,8 @@ def run_ffmpeg(cmd, dur, tag, bar=None, stem=""):
             continue
         if dur > 0 and sec * 100 / dur >= nxt:
             _pct = min(100, int(sec * 100 / dur))
-            dlog(f"  [{tag}] {_pct}% ({sec:.1f}s)")
+            _elapsed = time.time() - t0
+            dlog(f"  [{tag}] {_pct}% posisi video ({_elapsed:.1f}s berlalu)")
             if bar is not None:
                 bar.set_postfix_str(f"{stem} {_pct}% {sec:.1f}s")
             nxt += step
@@ -260,6 +101,13 @@ def build_blur(segs, band, vw, vh, mode):
         r = max(2, min(BLUR_RADIUS, h // 2 - 1))
         return (f"boxblur=luma_radius={r}:luma_power=3:"
                 f"chroma_radius={max(1, r // 2)}:chroma_power=2")
+
+    if mode == "dynamic":
+        max_seg = globals().get("BLUR_MAX_SEGMENTS", 120)
+        if len(segs) > max_seg:
+            dlog(f"  [blur] WARNING {len(segs)} segmen > {max_seg}: "
+                 "mode dynamic dialihkan ke static untuk cegah kehabisan memori")
+            mode = "static"
 
     if mode == "dynamic":
         chain, cur = [], "[0:v]"
@@ -368,6 +216,18 @@ def subtitle_margin_v(mode, band, vw, vh, font_size):
     return max(8, int(round((1 - center_y) * vh - font_size * 0.55)))
 
 
+def source_bitrate(path):
+    """Baca bitrate video source (bps) via ffprobe; fallback 800 kbps."""
+    try:
+        out = subprocess.check_output([
+            "ffprobe", "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "stream=bit_rate", "-of", "csv=p=0", path],
+            text=True)
+        return int(out.strip())
+    except Exception:
+        return 800_000
+
+
 def render_hardsub(vid_path, out_mp4, segs, vw, vh, mode=None, bar=None, stem=""):
     mode = mode or BLUR_MODE
     stem = stem or os.path.splitext(os.path.basename(vid_path))[0]
@@ -414,10 +274,29 @@ def render_hardsub(vid_path, out_mp4, segs, vw, vh, mode=None, bar=None, stem=""
         cmd = ["ffmpeg", "-y", "-v", "error", "-i", vid_path, "-vf", vf, "-map", "0:v:0",
                "-map", "0:a?", "-c:a", "copy"]
 
+    codec = str(globals().get("VIDEO_CODEC", "hevc")).lower()
+    bfactor = float(globals().get("BITRATE_FACTOR", 0) or 0)
+    cq_cfg = globals().get("NVENC_CQ", None)
+    cq = int(cq_cfg) if cq_cfg is not None else (28 if codec == "hevc" else 24)
+
     variants = []
-    if use_nvenc:
-        variants.append(["-c:v", "hevc_nvenc", "-preset", "p5", "-cq", "28"])
-    variants.append(["-c:v", "libx264", "-preset", "veryfast", "-crf", str(CRF)])
+    if bfactor > 0:
+        src_br = source_bitrate(vid_path)
+        target_br = max(400_000, int(src_br * bfactor))
+        br_flags = ["-b:v", str(target_br),
+                    "-maxrate", str(int(target_br * 1.5)),
+                    "-bufsize", str(int(target_br * 3))]
+        if use_nvenc:
+            nv_enc = "hevc_nvenc" if codec == "hevc" else "h264_nvenc"
+            variants.append(["-c:v", nv_enc, "-preset", "p5", "-rc", "vbr", "-cq", str(cq)] + br_flags)
+        variants.append(["-c:v", "libx264", "-preset", "veryfast", "-crf", str(CRF)] + br_flags)
+    else:
+        # Mode kualitas konstan sesuai riset: hevc_nvenc p5 CQ 28 (~20.6 MB/ep)
+        # atau libx264 veryfast CRF 26 (~16.7 MB/ep), tanpa paksaan -b:v 0 / cap bitrate.
+        if use_nvenc:
+            nv_enc = "hevc_nvenc" if codec == "hevc" else "h264_nvenc"
+            variants.append(["-c:v", nv_enc, "-preset", "p5", "-cq", str(cq)])
+        variants.append(["-c:v", "libx264", "-preset", "veryfast", "-crf", str(CRF)])
 
     for enc in variants:
         full = cmd + enc + ["-movflags", "+faststart", out_mp4]
@@ -426,6 +305,10 @@ def render_hardsub(vid_path, out_mp4, segs, vw, vh, mode=None, bar=None, stem=""
             bar.set_postfix_str(f"{stem} {enc[1]}")
         rc, err, t_enc = run_ffmpeg(full, dur, "render", bar=bar, stem=stem)
         if rc == 0 and os.path.exists(out_mp4) and os.path.getsize(out_mp4) > 0:
+            src_mb = os.path.getsize(vid_path) / 1e6
+            out_mb = os.path.getsize(out_mp4) / 1e6
+            ratio = (out_mb / src_mb) if src_mb > 0 else 0.0
+            dlog(f"  [render] ukuran output {out_mb:.1f} MB (source {src_mb:.1f} MB, {ratio:.1f}x)")
             dlog(f"  [render] OK {t_enc:.1f}s ({os.path.getsize(out_mp4) / 1048576:.1f} MB)")
             if bar is not None:
                 bar.set_postfix_str(f"{stem} OK {os.path.getsize(out_mp4) / 1048576:.1f} MB {t_enc:.1f}s")
@@ -490,5 +373,8 @@ for i, vid_path in enumerate(_rn_bar, 1):
     else:
         _n_rn_skip += 1
 
+_dt_rn = time.time() - t_all
+if "STAGE_TIMES" in globals():
+    STAGE_TIMES["render"] = _dt_rn
 print(f"[render] selesai: {_n_rn_proc} dirender, {_n_rn_skip} dilewati, "
-      f"{(time.time() - t_all) / 60:.1f} menit", flush=True)
+      f"{_dt_rn / 60:.1f} menit", flush=True)

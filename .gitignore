@@ -1,4 +1,4 @@
-﻿# Python virtual environment
+# Python virtual environment
 .venv/
 
 # Python bytecode cache
@@ -8,12 +8,15 @@ __pycache__/
 output/
 work/
 
-# Test files and notebooks (kept for reference but not source)
+# Test files and notebooks (kept for reference except generated release notebooks)
 test/
 *.ipynb
+!notebook/colab-suba-hardsub-v2.ipynb
+!notebook/kaggle-suba-hardsub-v2.ipynb
 
 # Large media files (video input/output)
 *.mp4
+!tests/fixtures/sample_zh.mp4
 
 # Log files
 log.txt

@@ -6,7 +6,7 @@
 > di notebook; di lokal timing tetap mengikuti OCR (±1 detik).
 
 Versi lokal dari pipeline Colab (`notebook/` → `colab-suba-hardsub-v2.ipynb`).
-OCR gratis (RapidOCR/ONNX), terjemah lewat CipRouter API (sama persis dengan Colab),
+OCR gratis (RapidOCR/ONNX), terjemah lewat TipRouter API (sama persis dengan Colab),
 hardsub MP4 + SRT. Blur area subtitle opsional — default profil `pc` = `none`.
 
 ## Spesifikasi & hasil ukur (PC ini)
@@ -20,7 +20,7 @@ hardsub MP4 + SRT. Blur area subtitle opsional — default profil `pc` = `none`.
 | Waktu proses (run 2026-11-29) | extract 0,9 s, OCR 94,2 s, Whisper 109,6 s, rescan ±78 s, translate 168 s, render 33,3 s — **total 8,1 menit** |
 | Output | 9,3 MB (1,7x source), 720x1280, libx264 veryfast CRF 26 |
 
-Translate kini memakai CipRouter (bukan translator gratis), jadi waktunya tergantung
+Translate kini memakai TipRouter (bukan translator gratis), jadi waktunya tergantung
 jaringan/API: run itu 168 s karena satu batch kena 504 lalu diulang lewat `auto`.
 Jalankan bertahap (`--limit`) karena script bisa resume.
 

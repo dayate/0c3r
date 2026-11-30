@@ -1,4 +1,12 @@
-import json, os
+import hashlib, json, os, time
+
+STAGE_TIMES = {
+    "extract": 0.0, "ocr": 0.0, "whisper": 0.0,
+    "rescan": 0.0, "fusi": 0.0, "translate": 0.0, "render": 0.0,
+}
+_PIPELINE_T0 = time.time()
+DROPPED = {}
+LINES = {}
 
 # ================= PILIH PROFIL =================
 # Profil menyesuaikan device: colab / kaggle / pc / vm / instabox.
@@ -22,10 +30,9 @@ MAX_EPISODES = 200
 # --- Parameter OCR ---
 FPS = 1.0               # semua profil 1,0 fps sejak 2026-11-29 (akurasi OCR
                         # diprioritaskan di atas waktu proses, keputusan
-                        # Taufik; dulu 0,5 fps sejak 2026-11-28, D8 ditutup)
+                        # operator; dulu 0,5 fps sejak 2026-11-28, D8 ditutup)
 # Mesin OCR (dari profil, lihat profiles.yaml):
-#   rapidocr3-gpu = RapidOCR 3.x + onnxruntime-gpu, colab/kaggle (tes: 8,4x
-#     lebih cepat dari CPU, 0,62 vs 5,25 dtk/frame, teks identik).
+#   rapidocr3-gpu = RapidOCR 3.x + onnxruntime-gpu, colab/kaggle (angka nyata: lihat docs/PERFORMANCE.md).
 #   rapidocr1-cpu = rapidocr-onnxruntime 1.2.3 CPU, pc/vm/instabox.
 OCR_ENGINE = "rapidocr3-gpu"
 ROI = (0.05, 0.55, 0.95, 0.93)   # (x_min, y_min, x_max, y_max) rasio 0.0 - 1.0
@@ -36,6 +43,8 @@ BATCH_SIZE = 8          # frame per panggilan OCR (det per frame, rec satu batch
 MIN_DUR = 0.35          # segmen lebih pendek dari ini dibuang
 TEXT_GATE = True        # skip frame tanpa teks putih terang (hemat ~70% OCR)
 TEXT_GATE_MIN_BRIGHT = 0.05
+FRAME_DEDUPE_THRESHOLD = 2.0  # ambang selisih piksel ROI grayscale 64x16 untuk dedupe
+PARALLEL_OCR_WHISPER = True   # Colab 2 vCPU terukur: paralel 55,0 vs berurutan 58,0 dtk/mnt (lihat docs/PERFORMANCE.md)
 CHUNK_SECONDS = 600     # checkpoint OCR per chunk, aman di-interrupt
 
 # --- Parameter Whisper (timing) ---
@@ -61,15 +70,19 @@ RESCAN_MIN_DUR = 0.2    # segmen Whisper-only lebih pendek dari ini tidak di-res
 # "none"    = tanpa blur (V0) — subtitle ID dibakar apa adanya, paling cepat
 # "static"  = 1 band vertikal FIXED + time-gate (blur hanya nyala saat ada teks) -> murah
 # "dynamic" = box per segmen (tinggi dikunci ke band) -> presisi, tapi N crop+blur+overlay
-# Default none (V0) sejak 2026-11-28, keputusan Taufik setelah perbandingan
+# Default none (V0) sejak 2026-11-28, keputusan operator setelah perbandingan
 # V0/static/box: V0 tercepat (32,3 dtk vs static 41,2 di T4) dan teks Mandarin
 # yang bertabrakan dengan sub ID diterima sebagai trade-off.
 BLUR_MODE = "none"
 ALWAYS_BLUR = True      # True: band selalu blur (OCR miss tidak bikin Mandarin bocor)
+BLUR_MAX_SEGMENTS = 120 # batas segmen untuk mode dynamic; di atas ini jatuh ke static
 OUTPUT_720P = False     # output ukuran asli (1080p), keputusan 2026-11-29:
                         # Colab HEVC CQ 28, lokal H.264 CRF 26; 720p lama
                         # (sisi panjang 1280) sudah digantikan output native
-CRF = 26                # fallback libx264 (Colab tanpa NVENC); dari profiles.yaml
+VIDEO_CODEC = "hevc"    # pilihan: hevc (sesuai riset & input HEVC), h264 (kompatibilitas WA/Android)
+NVENC_CQ = None         # None = otomatis (28 untuk hevc, 24 untuk h264) sesuai riset kualitas-ukuran
+BITRATE_FACTOR = 0      # 0 = mode kualitas konstan CQ/CRF (tanpa batas bitrate); >0 = batasi target bitrate
+CRF = 26                # fallback libx264 (lokal/Colab tanpa NVENC); profiles.yaml dapat menimpa
 BLUR_RADIUS = 20        # 12 terlalu lemah: glyph putih di latar gelap masih
                         # kelihatan sebagai bercak; 20 + power 3 menghilangkannya
 BLUR_TIME_PAD = 0.4     # dynamic: jendela blur diperlebar ±0.4 detik supaya
@@ -82,31 +95,72 @@ FONT_NAME = "Noto Sans"
 # --- Parameter Translate (rantai free-first, verdict 2026-11-29) ---
 # Rantai: llama-3.3-70b (Cloudflare, gratis) -> Gemini 3.5-flash-lite ->
 # 3.1-flash-lite -> flash-lite-latest (Google, gratis) -> step-3.7-flash
-# (CipRouter, berbayar) -> daftar review. Satu request per episode, cap
+# (TipRouter, berbayar) -> daftar review. Satu request per episode, cap
 # 300 baris per request (teruji 300/300 di ketiga model; episode lebih
 # panjang dipotong per 300, tiap chunk lewat rantai yang sama). Retry
-# sekali setelah 8 dtk (503/500/timeout); 429 = provider down untuk sisa
-# sesi. Key dari Colab Secrets — tidak pernah ditulis di notebook:
+# sekali setelah 8 dtk (503/500/timeout); 429 = jeda 60 dtk, tiga kali
+# berturut = sisa sesi (mark_429 di cell translate). Key dari Colab Secrets
+# — tidak pernah ditulis di notebook:
 # CF_API_TOKEN (Cloudflare), GEMINI_API_KEY (Google), TIPROUTER_API_KEY
-# (CipRouter, sudah ada). Taufik yang menambahkan key yang belum ada.
-CF_API_URL = "https://api.cloudflare.com/client/v4/accounts/3f99d4c18e8d1ac8cee12b43dadec7f3/ai/v1/chat/completions"
+# (TipRouter, sudah ada). operator yang menambahkan key yang belum ada.
+# URL Llama dibangun dari Colab Secret CF_ACCOUNT_ID (lihat _get_secret di
+# bawah) — account ID tidak ditulis di repo.
+CF_API_URL = ""
 LLAMA_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
 LLAMA_MAX_TOKENS = 4096
 GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
 GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-flash-lite-latest"]
-CIPROUTER_URL = "https://api.ciprouter.com/v1/chat/completions"
+# Domain API resmi memang "ciprouter" walau nama produk TipRouter. Jangan "dikoreksi".
+TIPROUTER_URL = "https://api.ciprouter.com/v1/chat/completions"
 STEP_MODEL = "step-3.7-flash"
 TRANSLATE_CHUNK = 300    # baris per request (satu request per episode kalau <= 300)
 TRANSLATE_TIMEOUT = 120  # detik per request
 TRANSLATE_RETRY_DELAY = 8  # detik sebelum retry sekali (503/500/timeout)
-# Nama/istilah yang diganti di teks ZH SEBELUM dikirim ke translator
-# (bukan ke teks ZH yang disimpan): model sering salah menerjemah nama
-# orang dan 闺蜜 — kasus nyata 瘟疫 diterjemah jadi "Wabah".
-# "瘟疫": homofon 温薏 yang salah didengar Whisper (2026-11-28 ep 1:
-# segmen asr '瘟疫' diterjemah 'Wabah penyakit'; nama yang benar Wen Yi).
-NAME_OVERRIDES = {"温薏": "Wen Yi", "瘟疫": "Wen Yi", "韩沐宸": "Han Muchen", "闺蜜": "sahabat"}
-# API key: pakai Colab Secret "TIPROUTER_API_KEY" / env var, atau tempel di sini
-TIPROUTER_API_KEY = ""   # <-- tempel di sini kalau tidak pakai Colab secret
+PASSTHROUGH_MIN_LEN = 5  # baris non-Mandarin lebih pendek dari ini dibuang sebagai noise OCR
+# Glosarium per drama (YAML): pisahkan nama/istilah khusus drama dari kode.
+GLOSSARY_FILE = "glossary/default.yaml"
+_DEFAULT_ROLE_WORDS = ("总裁", "董事长", "总经理", "副总裁", "集团", "董事", "总裁夫人")
+
+
+def _resolve_glossary_path(path):
+    if not path:
+        return ""
+    if os.path.exists(path):
+        return path
+    # Coba relatif terhadap root repo kalau dijalankan dari subfolder (mis. notebook/)
+    for base in (os.getcwd(), os.path.dirname(os.getcwd())):
+        cand = os.path.join(base, path)
+        if os.path.exists(cand):
+            return cand
+    return path
+
+
+def load_glossary(path=None):
+    """Muat glosarium YAML. Return (names, overrides, role_words)."""
+    p = _resolve_glossary_path(path or GLOSSARY_FILE)
+    if p and os.path.exists(p):
+        import yaml
+        with open(p, encoding="utf-8") as f:
+            g = yaml.safe_load(f) or {}
+        return (dict(g.get("names") or {}),
+                dict(g.get("overrides") or {}),
+                tuple(g.get("role_words") or _DEFAULT_ROLE_WORDS))
+    return {}, {}, _DEFAULT_ROLE_WORDS
+
+
+def glossary_hash(path=None):
+    """Hash SHA-256 isi file glosarium untuk fingerprint resume."""
+    p = _resolve_glossary_path(path or GLOSSARY_FILE)
+    if p and os.path.exists(p):
+        with open(p, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()[:16]
+    return "default"
+
+
+GLOSSARY_NAMES, NAME_OVERRIDES, ROLE_WORDS = load_glossary(GLOSSARY_FILE)
+GLOSSARY_HASH = glossary_hash(GLOSSARY_FILE)
+# API key hanya dari Colab Secret / env var (lihat _get_secret).
+TIPROUTER_API_KEY = ""   # JANGAN tulis key di sini; pakai Colab Secrets atau env var
 # ===================================================
 
 # --- Terapkan profil (menimpa nilai default di atas) ---
@@ -145,23 +199,25 @@ def apply_notebook_profile(name):
     HARDSUB_EP_DIR = os.path.join(BASE_OUT_DIR, "episodes_hardsub_id")
     MERGED_DIR = os.path.join(BASE_OUT_DIR, "merged")
     WORK_DIR = os.path.join(BASE_OUT_DIR, "work")
-    CACHE_PATH = os.path.join(WORK_DIR, "translate_cache.json")
-    CACHE_PROV_PATH = os.path.join(WORK_DIR, "translate_cache_prov.json")
+    CACHE_PATH = os.path.join(BASE_OUT_DIR, "translation_cache.json")
+    _legacy_cache = os.path.join(WORK_DIR, "translate_cache.json")
+    CACHE_PROV_PATH = os.path.join(BASE_OUT_DIR, "translation_cache_prov.json")
+    _legacy_prov = os.path.join(WORK_DIR, "translate_cache_prov.json")
     for d in (PER_EP_DIR, HARDSUB_EP_DIR, MERGED_DIR, WORK_DIR):
         os.makedirs(d, exist_ok=True)
     _cache = {}
-    if os.path.exists(CACHE_PATH):
+    _load_cpath = CACHE_PATH if os.path.exists(CACHE_PATH) else _legacy_cache
+    if os.path.exists(_load_cpath):
         try:
-            with open(CACHE_PATH, encoding="utf-8") as f:
+            with open(_load_cpath, encoding="utf-8") as f:
                 _cache = json.load(f)
         except Exception:
             _cache = {}
-    # Provider per baris cache: "llama" / "gemini-*" / "step" / "passthrough" /
-    # tidak ada (= cache lama, provider tidak tercatat).
     _cache_prov = {}
-    if os.path.exists(CACHE_PROV_PATH):
+    _load_ppath = CACHE_PROV_PATH if os.path.exists(CACHE_PROV_PATH) else _legacy_prov
+    if os.path.exists(_load_ppath):
         try:
-            with open(CACHE_PROV_PATH, encoding="utf-8") as f:
+            with open(_load_ppath, encoding="utf-8") as f:
                 _cache_prov = json.load(f)
         except Exception:
             _cache_prov = {}
@@ -184,6 +240,18 @@ def _get_secret(name, fallback=""):
 
 TIPROUTER_API_KEY = _get_secret("TIPROUTER_API_KEY", TIPROUTER_API_KEY)
 
+# Token HF opsional: hilangkan warning unauthenticated & percepat unduh Whisper.
+_hf_tok = _get_secret("HF_TOKEN")
+if _hf_tok:
+    os.environ["HF_TOKEN"] = _hf_tok
+
+# Account ID Cloudflare dari secret, bukan dari repo. Tanpa ini Llama dilewati.
+CF_ACCOUNT_ID = _get_secret("CF_ACCOUNT_ID")
+CF_API_URL = (
+    f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/v1/chat/completions"
+    if CF_ACCOUNT_ID else ""
+)
+
 # _cache / _cache_prov dimuat di apply_notebook_profile() di atas.
 
 
@@ -202,4 +270,4 @@ print("Per-episode SRT/JSON :", PER_EP_DIR)
 print("Hardsub ID dir       :", HARDSUB_EP_DIR)
 print("Merged dir           :", MERGED_DIR)
 print("Blur mode            :", BLUR_MODE, "| always:", ALWAYS_BLUR)
-print("Cache terjemahan     :", len(_cache), "entri")
+print("cache terjemahan dimuat:", len(_cache), "entri")

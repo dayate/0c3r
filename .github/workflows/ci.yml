@@ -1,0 +1,19 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements-ci.txt
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: pip install -r requirements-ci.txt
+      - run: python -m pytest tests -q -rs
+      - name: Notebook hasil build harus sama dengan yang di-commit
+        run: |
+          python notebook/build_colab_nb.py --check
+          python notebook/build_colab_nb.py --profile kaggle --check

@@ -3,7 +3,7 @@ import json, os, subprocess, sys, tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import local_pipeline as lp
-_real_llm_translate = lp.ciprouter_translate  # simpan sebelum tes-tes di bawah men-stub-nya
+_real_llm_translate = lp.tiprouter_translate  # simpan sebelum tes-tes di bawah men-stub-nya
 _real_llama_translate = lp.llama_translate
 _real_gemini_translate = lp.gemini_translate
 
@@ -50,7 +50,7 @@ fc2, _ = lp.build_blur(segs, band, 640, 360, "static")
 assert "enable=" in fc2
 print("FILTER OK")
 
-# --- translate: LLM CipRouter (sama dengan Colab), batch step ---
+# --- translate: LLM TipRouter (sama dengan Colab), batch step ---
 lp.TR_CACHE_PATH = os.path.join(td, "cache.json")
 lp._cache.clear()
 lp._cache_prov.clear()
@@ -66,7 +66,7 @@ segs2, failed2 = lp.translate_segments(segs2)
 assert failed2 == [], failed2
 assert calls == [["你好", "再见"]], calls
 assert segs2[0]["text_id"] == "Halo" and segs2[2]["text_id"] == "Halo"
-assert lp._cache_prov.get("你好") == "llama", lp._cache_prov
+assert lp._cache_prov.get(lp._cache_key("你好")) == "llama", lp._cache_prov
 print("TRANSLATE OK")
 
 # --- translate: llama gagal -> Gemini 3.5-flash-lite ambil alih ---
@@ -89,7 +89,7 @@ segs3, failed3 = lp.translate_segments(segs3)
 assert failed3 == [], failed3
 assert segs3[0]["text_id"] == "Tes", segs3
 assert calls2 == ["llama", "gemini-3.5-flash-lite"], calls2
-assert lp._cache_prov.get("测试") == "gemini-3.5-flash-lite", lp._cache_prov
+assert lp._cache_prov.get(lp._cache_key("测试")) == "gemini-3.5-flash-lite", lp._cache_prov
 print("TRANSLATE FALLBACK OK")
 
 # --- translate: llama + Gemini gagal semua -> step (berbayar) ---
@@ -101,13 +101,13 @@ lp.gemini_translate = lambda lines, model: (calls_s.append(model), None)[1]
 def fake_step_last(lines, model):
     calls_s.append("step")
     return ["Tes" for _ in lines]
-lp.ciprouter_translate = fake_step_last
+lp.tiprouter_translate = fake_step_last
 segs_s = [{"text_zh": "测试"}]
 segs_s, failed_s = lp.translate_segments(segs_s)
 assert failed_s == [], failed_s
 assert segs_s[0]["text_id"] == "Tes", segs_s
 assert calls_s == list(lp.GEMINI_MODELS) + ["step"], calls_s
-assert lp._cache_prov.get("测试") == "step", lp._cache_prov
+assert lp._cache_prov.get(lp._cache_key("测试")) == "step", lp._cache_prov
 print("TRANSLATE STEP LAST OK")
 
 # --- translate: gagal di semua rung -> masuk daftar gagal, text_id kosong ---
@@ -115,7 +115,7 @@ lp._cache.clear()
 lp._cache_prov.clear()
 lp.llama_translate = lambda lines: None
 lp.gemini_translate = lambda lines, model: None
-lp.ciprouter_translate = lambda lines, model: None
+lp.tiprouter_translate = lambda lines, model: None
 segs4 = [{"text_zh": "你好"}]
 segs4, failed4 = lp.translate_segments(segs4)
 assert len(failed4) == 1 and failed4[0]["text_zh"] == "你好", failed4
@@ -142,12 +142,12 @@ def _step_rec(lines, model):
 
 lp.llama_translate = _llama_rec
 lp.gemini_translate = _gemini_rec
-lp.ciprouter_translate = _step_rec
+lp.tiprouter_translate = _step_rec
 segs_p = [{"text_zh": "ALSURR 120."}, {"text_zh": "你好"}]
 segs_p, failed_p = lp.translate_segments(segs_p)
 assert len(failed_p) == 1 and failed_p[0]["text_zh"] == "你好", failed_p
 assert segs_p[0]["text_id"] == "ALSURR 120.", segs_p
-assert lp._cache_prov.get("ALSURR 120.") == "passthrough"
+assert lp._cache_prov.get(lp._cache_key("ALSURR 120.")) == "passthrough"
 assert calls_p == [("llama", ["你好"]), ("gemini-3.5-flash-lite", ["你好"]),
                    ("gemini-3.1-flash-lite", ["你好"]), ("gemini-flash-lite-latest", ["你好"]),
                    ("step", ["你好"])], calls_p
@@ -287,6 +287,8 @@ def _fake_urlopen2(req, timeout=None):
     return _FakeResp2()
 _real2 = _urlreq2.urlopen
 _rk2 = os.environ.get("TIPROUTER_API_KEY")
+_old_ovr = (lp.GLOSSARY_NAMES, lp.NAME_OVERRIDES)
+lp.GLOSSARY_NAMES, lp.NAME_OVERRIDES, _ = lp.load_glossary(os.path.join(os.path.dirname(lp.__file__), "glossary", "han-muchen-drama.yaml"))
 os.environ["TIPROUTER_API_KEY"] = "test-key"
 try:
     _urlreq2.urlopen = _fake_urlopen2
@@ -303,16 +305,17 @@ assert "Han Muchen" in _seen2["data"] and "韩沐宸" not in _seen2["data"], _se
 _seen_payload = json.loads(_seen2["data"])
 assert _seen_payload["model"] == lp.STEP_MODEL, _seen_payload
 assert _seen_payload["temperature"] == 0, _seen_payload
-assert _seen_payload["messages"][0]["content"] == lp.CIPROUTER_SYSTEM, _seen_payload
+assert _seen_payload["messages"][0]["content"] == lp._build_translate_system(), _seen_payload
 assert "1. 韩沐宸你好" not in _seen_payload["messages"][1]["content"], _seen_payload
 assert "1. Han Muchen你好" in _seen_payload["messages"][1]["content"], _seen_payload
 assert lp.apply_name_overrides("温薏和闺蜜") == "Wen Yi和sahabat"
 assert lp.apply_name_overrides("瘟疫") == "Wen Yi"
+lp.GLOSSARY_NAMES, lp.NAME_OVERRIDES = _old_ovr
 print("TRANSLATE NAME OVERRIDE OK")
 
 # --- translate: 429 -> provider down sisa sesi (circuit breaker) ---
 # Kembalikan provider asli (tes sebelumnya men-stub semuanya).
-lp.llama_translate, lp.gemini_translate, lp.ciprouter_translate = (
+lp.llama_translate, lp.gemini_translate, lp.tiprouter_translate = (
     _real_llama_translate, _real_gemini_translate, _real_llm_translate)
 import urllib.error as _urlerr_lp
 _calls429 = {"n": 0}
@@ -321,6 +324,10 @@ def _fake_urlopen429(req, timeout=None):
     raise _urlerr_lp.HTTPError(req.full_url, 429, "Too Many Requests", {}, None)
 _rk_cf = os.environ.get("CF_API_TOKEN")
 os.environ["CF_API_TOKEN"] = "test-cf-key"
+# CF_API_URL dibangun dari env CF_ACCOUNT_ID saat modul diimpor; set langsung.
+_cf_url_lp = lp.CF_API_URL
+lp.CF_API_URL = ("https://api.cloudflare.com/client/v4/accounts/"
+                 "test-cf-account/ai/v1/chat/completions")
 try:
     _urlreq2.urlopen = _fake_urlopen429
     assert lp.llama_translate(["你好"]) is None
@@ -331,7 +338,8 @@ finally:
         del os.environ["CF_API_TOKEN"]
     else:
         os.environ["CF_API_TOKEN"] = _rk_cf
-    lp._DOWN_PROVIDERS.clear()
+    lp._DOWN_UNTIL.clear()
+    lp._COUNT_429.clear()
 assert _calls429["n"] == 1, _calls429
 print("TRANSLATE 429 BREAKER OK")
 
@@ -356,6 +364,7 @@ finally:
         del os.environ["CF_API_TOKEN"]
     else:
         os.environ["CF_API_TOKEN"] = _rk_cf2
+    lp.CF_API_URL = _cf_url_lp
 assert _out503 == ["Halo Han Muchen"], _out503
 assert _calls503["n"] == 2, _calls503
 print("TRANSLATE RETRY 503 OK")
@@ -370,7 +379,7 @@ lp._cache.clear()
 lp._cache_prov.clear()
 lp.llama_translate = lambda lines: None
 lp.gemini_translate = lambda lines, model: None
-lp.ciprouter_translate = lambda lines, model: ['"Sudah dipikirkan dengan baik"']
+lp.tiprouter_translate = lambda lines, model: ['"Sudah dipikirkan dengan baik"']
 segs5 = [{"text_zh": "我想好了"}]
 segs5, failed5 = lp.translate_segments(segs5)
 assert failed5 == [], failed5
@@ -465,64 +474,60 @@ assert _n_rep == 3, (_n_rep, _kept)
 assert [s["text"] for s in _kept] == ["我只想要把你弄得很快", "换一句", "换一句", "别的"], _kept
 print("LOCAL DROP REPEAT ASR OK")
 
-# --- filter no_speech: segmen ASR dengan no_speech_prob > 0.5 dibuang ---
-# _transcribe_chunk kini memanggil get_speech_timestamps dulu (per-chunk
-# VAD, 2026-11-29); WAV tes berupa nada konstan yang VAD asli anggap
-# sunyi -> stub VAD mengembalikan 1 interval selebar audio supaya stub
-# model tetap terpanggil. Stub dipulihkan setelah tes per-chunk di bawah.
-import faster_whisper.vad as _fw_vad
-_orig_gst = _fw_vad.get_speech_timestamps
-_fw_vad.get_speech_timestamps = lambda audio, vad_options=None, sampling_rate=16000: [
-    {"start": 0, "end": len(audio)}]
-import wave as _wave, struct as _struct
-_nswav = os.path.join(td, "nospeech.wav")
-with _wave.open(_nswav, "wb") as _wf:
-    _wf.setnchannels(1); _wf.setsampwidth(2); _wf.setframerate(16000)
-    _wf.writeframes(_struct.pack("<16000h", *([1000] * 16000)))
-class _NsModel:
-    def transcribe(self, audio, **kw):
-        assert kw.get("vad_filter") is False, kw
-        assert kw.get("temperature") == [0.0, 0.2, 0.4], kw
-        class _S:
-            def __init__(self, s, e, txt, nsp):
-                self.start, self.end, self.text = s, e, txt
-                self.words = []
-                self.avg_logprob = -0.1
-                self.no_speech_prob = nsp
-        return [_S(0.0, 1.0, "你好", 0.9), _S(1.0, 2.0, "再见", 0.4)], {}
-lp._cpu_model = None  # pastikan stub dipakai, bukan model CPU fallback
-_ns = lp._transcribe_chunk(_NsModel(), _nswav, 0.0, 1.0)
-assert len(_ns) == 1 and _ns[0]["text"] == "再见", _ns
-assert _ns[0]["no_speech_prob"] == 0.4, _ns
-print("LOCAL NO SPEECH FILTER OK")
+def test_local_whisper_vad_filters(tmp_path):
+    """Filter no_speech & per-chunk VAD lokal (butuh faster_whisper)."""
+    import pytest
+    _fw_vad = pytest.importorskip("faster_whisper.vad")
+    _orig_gst = _fw_vad.get_speech_timestamps
+    try:
+        _fw_vad.get_speech_timestamps = lambda audio, vad_options=None, sampling_rate=16000: [
+            {"start": 0, "end": len(audio)}]
+        import wave as _wave, struct as _struct
+        _nswav = str(tmp_path / "nospeech.wav")
+        with _wave.open(_nswav, "wb") as _wf:
+            _wf.setnchannels(1); _wf.setsampwidth(2); _wf.setframerate(16000)
+            _wf.writeframes(_struct.pack("<16000h", *([1000] * 16000)))
+        class _NsModel:
+            def transcribe(self, audio, **kw):
+                assert kw.get("vad_filter") is False, kw
+                assert kw.get("temperature") == [0.0, 0.2, 0.4], kw
+                class _S:
+                    def __init__(self, s, e, txt, nsp):
+                        self.start, self.end, self.text = s, e, txt
+                        self.words = []
+                        self.avg_logprob = -0.1
+                        self.no_speech_prob = nsp
+                return [_S(0.0, 1.0, "你好", 0.9), _S(1.0, 2.0, "再见", 0.4)], {}
+        lp._cpu_model = None
+        _ns = lp._transcribe_chunk(_NsModel(), _nswav, 0.0, 1.0)
+        assert len(_ns) == 1 and _ns[0]["text"] == "再见", _ns
+        assert _ns[0]["no_speech_prob"] == 0.4, _ns
 
-# --- per-chunk VAD: tiap interval VAD di-transcribe terpisah (vad_filter
-# False), timestamp di-offset ke waktu video; model tidak pernah mendengar
-# audio gabungan (monster 24 dtk run 4 tidak bisa terbentuk). ---
-_fw_vad.get_speech_timestamps = lambda audio, vad_options=None, sampling_rate=16000: [
-    {"start": 0, "end": 8000}, {"start": 8000, "end": 16000}]
-class _ChunkModel:
-    def __init__(self):
-        self.calls = []
-    def transcribe(self, audio, **kw):
-        assert kw.get("vad_filter") is False, kw
-        self.calls.append(len(audio))
-        class _S:
-            def __init__(self, s, e, txt):
-                self.start, self.end, self.text = s, e, txt
-                self.words = []
-                self.avg_logprob = -0.1
-                self.no_speech_prob = 0.0
-        return [_S(0.0, len(audio) / 16000.0, "halo")], {}
-_cm = _ChunkModel()
-lp._cpu_model = None
-_pc = lp._transcribe_chunk(_cm, _nswav, 0.0, 1.0)
-assert _cm.calls == [8000, 8000], _cm.calls
-assert len(_pc) == 2, _pc
-assert _pc[0]["start"] == 0.0 and _pc[0]["end"] == 0.5, _pc
-assert _pc[1]["start"] == 0.5 and _pc[1]["end"] == 1.0, _pc
-_fw_vad.get_speech_timestamps = _orig_gst  # pulihkan VAD asli
-print("LOCAL PER-CHUNK VAD OK")
+        _fw_vad.get_speech_timestamps = lambda audio, vad_options=None, sampling_rate=16000: [
+            {"start": 0, "end": 8000}, {"start": 8000, "end": 16000}]
+        class _ChunkModel:
+            def __init__(self):
+                self.calls = []
+            def transcribe(self, audio, **kw):
+                assert kw.get("vad_filter") is False, kw
+                self.calls.append(len(audio))
+                class _S:
+                    def __init__(self, s, e, txt):
+                        self.start, self.end, self.text = s, e, txt
+                        self.words = []
+                        self.avg_logprob = -0.1
+                        self.no_speech_prob = 0.0
+                return [_S(0.0, len(audio) / 16000.0, "halo")], {}
+        _cm = _ChunkModel()
+        lp._cpu_model = None
+        _pc = lp._transcribe_chunk(_cm, _nswav, 0.0, 1.0)
+        assert _cm.calls == [8000, 8000], _cm.calls
+        assert len(_pc) == 2, _pc
+        assert _pc[0]["start"] == 0.0 and _pc[0]["end"] == 0.5, _pc
+        assert _pc[1]["start"] == 0.5 and _pc[1]["end"] == 1.0, _pc
+    finally:
+        _fw_vad.get_speech_timestamps = _orig_gst
+        lp._cpu_model = None
 
 # --- paralel: OCR + Whisper jalan berbarengan, bukan antre ---
 import time as _time

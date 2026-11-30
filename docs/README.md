@@ -4,17 +4,22 @@
 > opsional (default `none`), translate rantai free-first (llama → Gemini → step). Lihat [../README.md](../README.md)
 > untuk kondisi saat ini. Dokumen di bawah adalah catatan keputusan MVP awal.
 
-Dokumen di folder ini menjabarkan keputusan MVP dan kebutuhan teknis awal. **PRD.md di root tetap sumber konteks produk; dokumen MVP di sini mempersempit dan mengklarifikasi keputusan yang sudah diberikan pengguna.**
+Dokumen di folder ini menjabarkan keputusan MVP dan kebutuhan teknis awal. **[PRD.md](PRD.md) tetap sumber konteks produk; dokumen MVP di sini mempersempit dan mengklarifikasi keputusan yang sudah diberikan pengguna.**
 
 ## Dokumen
 
 | Dokumen | Tujuan |
 |---|---|
+| [PRD.md](PRD.md) | Konteks produk dan kebutuhan awal |
 | [SPEC-MVP.md](SPEC-MVP.md) | Scope MVP, keputusan produk, alur, acceptance criteria, yang ditunda |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Komponen, alur data, tiga jalur, pemrosesan Colab dan lokal |
 | [PERFORMANCE.md](PERFORMANCE.md) | Riset performa, bukti eksternal, batas klaim dan hal yang belum terukur |
 | [BENCHMARK-PLAN.md](BENCHMARK-PLAN.md) | Protokol untuk mengukur end-to-end dan menguji target pada T4 |
-| [REVIEW-2026-11-27.md](REVIEW-2026-11-27.md) | Review kode HEAD `6a59846`: temuan P0/P1/P2, bukti, urutan perbaikan |
+| [BASELINE.md](BASELINE.md) | Angka baseline sebelum perbaikan dan hasil test awal |
+| [ANALISA-HASIL-COLAB-2026-11-30.md](ANALISA-HASIL-COLAB-2026-11-30.md) | Analisa lengkap hasil uji Colab T4 10 episode dan audit QA |
+| [PLAN-2026-11-30.md](PLAN-2026-11-30.md) | Rencana implementasi perbaikan Suba Fase A–G |
+| [PLAN-SPRINT-PENUTUP.md](PLAN-SPRINT-PENUTUP.md) | Papan tiket sprint penutup sebelum merge ke `main` |
+| [adr/](adr/) | Catatan keputusan arsitektur (ADR) |
 
 ## Keputusan MVP aktif
 
