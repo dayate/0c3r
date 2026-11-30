@@ -8,20 +8,20 @@
 | Tahap | Baseline (9 ep, 22,0 mnt) | Sesudah (10 ep, 24,6 mnt) | Target | Status |
 |---|---:|---:|---:|---|
 | Extract | 274,5 dtk | **1,3 dtk** | < 30 dtk | Tercapai (211x lebih cepat) |
-| OCR | 671,3 dtk | **885,2 dtk** | ~250 dtk | Belum tercapai (~0,99 dtk/frame berteks; 894/1477 frame berteks, 20 dedupe) |
+| OCR | 671,3 dtk | **885,2 dtk** | ~250 dtk | Belum tercapai (~1,03 dtk/frame berteks; 856/1.478 frame berteks, 20 dedupe) |
 | Whisper (+ fusi/rescan) | ~597 dtk | **1310,7 dtk** (wall OCR+Whisper) | ~600–700 dtk | Belum tercapai |
 | OCR+Whisper (wall) | 1268 dtk (57,6 dtk/mnt video) | **1310,7 dtk** (53,2 dtk/mnt video) | ~600–700 dtk | Belum tercapai (-7,6% per menit video) |
 | Translate | 96,7 dtk | **62,6 dtk** | ~97 dtk | Tercapai (0 baris gagal) |
 | Render (`h264_nvenc`) | 278,2 dtk (21,1 dtk/mnt) | **309,4 dtk** (20,9 dtk/mnt) | ~280 dtk | Sesuai |
 | **TOTAL wall** | **~1918 dtk** (1,45x realtime) | **1772,1 dtk** (1,20x realtime) | ~1000 dtk | Belum tercapai (-17% per menit video) |
-| Output / source | 3,1x (lokal) | **1,0x – 1,6x** (77,0 MB / 58,9 MB = **1,31x**) | < 2,0x | Tercapai |
+| Output / source | 3,1x (lokal) | **1,0x – 1,6x** (77,0 MB / 60,7 MB = **1,27x**) | < 2,0x | Tercapai (catatan: kualitas visual E6 awal turun di 272 kbps, diperbaiki ke CQ di `f622b2c`) |
 | Baris dibuang ASR | 28 + 2 | **38 + 2** (6,5% dari 587) | catat saja | Mayoritas lirik lagu BGM & halusinasi YouTube |
 | Episode < 70% median | 3–4 (01, 09, 10, 13) | **3** (01: 64%, 09: 57%, 10: 59%; median 23,5/mnt) | catat saja | Konsisten dengan batch baseline |
 
 **Diagnosa jujur penyebab OCR+Whisper dan Total belum mencapai target ~1000 dtk:**
-1. **Task E4 + E5 di Colab 2 vCPU:** `ffmpeg rawvideo` + `PIL LANCZOS` upscale 3x + `RapidOCR` berjalan bersamaan dengan `Whisper` (`large-v3-turbo`) dan `rescan_misses` pada CPU Colab gratis yang hanya 2 vCPU, menyebabkan kontensi CPU dan waktu OCR ~0,99 dtk/frame berteks.
+1. **Task E4 + E5 di Colab 2 vCPU:** `ffmpeg rawvideo` + `PIL LANCZOS` upscale 3x + `RapidOCR` berjalan bersamaan dengan `Whisper` (`large-v3-turbo`) dan `rescan_misses` pada CPU Colab gratis yang hanya 2 vCPU, menyebabkan kontensi CPU dan waktu OCR ~1,03 dtk/frame berteks.
 2. **`rescan_misses` masih dihitung di dalam wall Whisper:** 78 kali re-scan (`ffmpeg -ss` + `load_crop` upscale 4 + `ocr_batch`) berjalan berurutan setelah fusi.
-3. **Sisi yang berhasil penuh:** Extract turun dari 274,5 dtk ke **1,3 dtk**, Translate turun ke **62,6 dtk** (0 gagal), dan rasio ukuran video `h264_nvenc` turun ke **1,31x** (1,0x–1,6x per episode).
+3. **Sisi yang berhasil penuh:** Extract turun dari 274,5 dtk ke **1,3 dtk**, Translate turun ke **62,6 dtk** (0 gagal), sedangkan ukuran output kecil di run pertama (`1,27x`) ternyata mengorbankan kualitas gambar (sudah diperbaiki ke mode CQ konstan di `f622b2c`).
 
 ## 1. Kesimpulan utama
 
@@ -72,7 +72,7 @@
 
 **Implikasi:** T4 ≈ 9 fps single-stream (v2). PRD mencatat 1,61 s/frame di CPU — 5x lebih lambat dari benchmark CPU resmi. Selisih itu adalah overhead pipeline (decode frame, crop, loop Python), bukan model.
 
-Pada pengukuran nyata Suba di Colab T4 (bagian 0), 894 frame berteks memakan 885,2 dtk (~0,99 dtk/frame) saat berjalan paralel dengan Whisper di VM 2 vCPU.
+Pada pengukuran nyata Suba di Colab T4 (bagian 0), 856 frame berteks memakan 885,2 dtk (~1,03 dtk/frame) saat berjalan paralel dengan Whisper di VM 2 vCPU.
 
 ### 2.5 DeepL
 

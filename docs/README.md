@@ -16,6 +16,7 @@ Dokumen di folder ini menjabarkan keputusan MVP dan kebutuhan teknis awal. **[PR
 | [PERFORMANCE.md](PERFORMANCE.md) | Riset performa, bukti eksternal, batas klaim dan hal yang belum terukur |
 | [BENCHMARK-PLAN.md](BENCHMARK-PLAN.md) | Protokol untuk mengukur end-to-end dan menguji target pada T4 |
 | [BASELINE.md](BASELINE.md) | Angka baseline sebelum perbaikan dan hasil test awal |
+| [ANALISA-HASIL-COLAB-2026-11-30.md](ANALISA-HASIL-COLAB-2026-11-30.md) | Analisa lengkap hasil uji Colab T4 10 episode dan audit QA |
 | [adr/](adr/) | Catatan keputusan arsitektur (ADR) |
 
 ## Keputusan MVP aktif
