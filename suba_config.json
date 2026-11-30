@@ -4,16 +4,12 @@
   "MAX_CHUNK_DURATION": 600,
   "SUPPORTED_LANGUAGES": {
     "source": [
-      "en",
-      "ko",
       "zh"
     ],
     "target": [
       "id"
     ],
     "subtitles": [
-      "ko",
-      "en",
       "zh"
     ]
   },
@@ -33,5 +29,5 @@
     "terms": {},
     "honorifics": {}
   },
-  "BASE_DIR": "D:\\01_Development\\01_Workspace\\_AI_Dev\\HERMES\\Suba\\suba"
+  "BASE_DIR": ""
 }
