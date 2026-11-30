@@ -2,6 +2,15 @@
 
 Semua perubahan penting proyek ini, terbaru dulu. Tanggal WIB.
 
+## v0.1.0 (2026-12-01)
+
+Rilis publik pertama (`perbaikan-log-nyata` → `main`), mencakup Fase A–G dan Sprint Penutup:
+- **Fase A–B (Fondasi & Logging):** kredensial dipindah ke Colab Secrets, `dlog()` menulis log bersih ke Drive tanpa spam stdout/ANSI.
+- **Fase C (Translate & QA):** glosarium YAML (`glossary/default.yaml`), skip Gemini sekali tanpa key, cooldown 429 (`60` dtk, `3x` beruntun), penolak Mandarin bocor, laporan kepadatan & `_review_*.json`.
+- **Fase D–E (Preflight, Performa & Render):** guard CUDA/disk/key preflight, extract tanpa PNG, `TEXT_GATE` + dedupe + paralel OCR/Whisper, output `1080x1920` `hevc_nvenc -preset p5 -cq 28` (Colab) / `libx264 CRF 26` (lokal).
+- **Fase F–G & Sprint Penutup (S1–S5):** refactor modul `notebook/src/shared/*`, CI GitHub Actions hijau (`build_colab_nb.py --check`, `requirements-ci.txt`), pemisahan timer `rescan`+`fusi`, filter noise non-Mandarin pendek (`PASSTHROUGH_MIN_LEN=5`), `tools/check_render.py`, `SECURITY.md`, fixture `tests/fixtures/sample_zh.mp4`.
+- **Hasil ukur Colab T4 (`docs/PERFORMANCE.md`):** Extract `274,5 → 1,3 dtk`; paralel OCR+Whisper+Rescan `1.353,7 dtk` (`55,0 dtk/mnt`, `rescan 420,1 dtk`) vs berurutan `58,0 dtk/mnt` (`Whisper GPU` murni `8,6 dtk/mnt`); total wall `1.915,4 dtk` (10 ep, `1,30x` realtime); ASR dibuang `37/586` (`6,3%`) + `19` noise pendek dibuang; render HEVC Ep 1 `21,6 MB` (`3,8x` source), merged `254,8 MB`.
+
 ## 2026-11-30
 
 - **Progress dynamic + log detail pindah ke file (feedback operator 30 Nov:
