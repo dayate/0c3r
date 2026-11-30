@@ -16,3 +16,4 @@ jobs:
           python notebook/build_colab_nb.py
           python notebook/build_colab_nb.py --profile kaggle
           git diff --exit-code -- notebook/*.ipynb
+

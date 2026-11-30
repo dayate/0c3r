@@ -63,3 +63,4 @@ class JobState:
             snap = dict(self._data)
             snap["finished"] = list(self._data.get("finished") or [])
             return snap
+

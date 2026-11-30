@@ -61,3 +61,4 @@ def drop_name_cards(segs):
             continue
         kept.append(s)
     return kept, dropped
+

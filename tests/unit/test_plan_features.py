@@ -222,3 +222,4 @@ def test_e2_e3_e7_and_f2_f9(tmp_path):
 
     # F2 unified namecard check
     assert is_name_card("总裁", [0.05, 0.50, 0.12, 0.65], role_words=("总裁",))
+

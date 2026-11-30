@@ -1,4 +1,4 @@
-﻿"""Smoke test notebook cells (config -> OCR defs -> translate -> render) di folder temp."""
+"""Smoke test notebook cells (config -> OCR defs -> translate -> render) di folder temp."""
 import json, os, subprocess, sys, tempfile
 import yaml
 from PIL import Image

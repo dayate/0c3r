@@ -185,3 +185,4 @@ def assert_valid_segments(segs, where=""):
     if errors:
         raise ValueError(f"validator SRT gagal {where}: " + "; ".join(errors[:10]))
     return True
+
