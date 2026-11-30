@@ -233,6 +233,8 @@ def translate_segments(segs, bar=None, stem=""):
     """
     todo = []
     n_passthrough = 0
+    n_noise = 0
+    min_pt = int(globals().get("PASSTHROUGH_MIN_LEN", 5))
     for s in segs:
         zh = (s.get("text_zh") or "").strip()
         cached = _cache_get(zh) if zh else None
@@ -241,6 +243,12 @@ def translate_segments(segs, bar=None, stem=""):
         elif cached is not None:
             s["text_id"] = cached
         elif not has_mandarin(zh):
+            inti = re.sub(r"[^0-9A-Za-z]", "", zh)
+            if len(inti) < min_pt:
+                s["text_id"] = ""
+                s["drop"] = True
+                n_noise += 1
+                continue
             ck = _cache_key(zh)
             _cache[ck] = zh
             _cache_prov[ck] = "passthrough"
@@ -250,6 +258,8 @@ def translate_segments(segs, bar=None, stem=""):
             todo.append(zh)
     if n_passthrough:
         dlog(f"  [tr] {n_passthrough} baris non-Mandarin diteruskan apa adanya")
+    if n_noise:
+        dlog(f"  [tr] {n_noise} baris noise non-Mandarin pendek dibuang")
 
     uniq = list(dict.fromkeys(todo))
     stats = {"llama": 0, "gemini-3.5-flash-lite": 0, "gemini-3.1-flash-lite": 0,
@@ -324,15 +334,19 @@ def translate_segments(segs, bar=None, stem=""):
             _run_rung(lambda chunk: tiprouter_translate(chunk, STEP_MODEL), "step")
 
     for s in segs:
+        if s.get("drop"):
+            continue
         zh = (s.get("text_zh") or "").strip()
         if zh:
             cand = _cache_get(zh)
             # Jangan pernah menulis Mandarin ke text_id
             s["text_id"] = _clean_id(cand) if (cand and not has_mandarin(cand)) else ""
 
-    done = sum(1 for s in segs if s.get("text_id"))
+    done = sum(1 for s in segs if not s.get("drop") and s.get("text_id"))
     failed_final = []
     for s in segs:
+        if s.get("drop"):
+            continue
         zh = (s.get("text_zh") or "").strip()
         if zh and not s.get("text_id"):
             failed_final.append({"start": s.get("start"), "end": s.get("end"),
@@ -416,6 +430,16 @@ def translate_episode(vid_path, i=None, total=None, bar=None):
             f"translate gagal {len(failed_final)} baris di {stem} "
             f"(lihat {review_path}); perbaiki API key / koneksi lalu jalankan "
             f"cell ini lagi — hanya baris di daftar review yang dicoba ulang")
+    # C11 + S4-02: catat non-Mandarin (termasuk noise_pendek) sebelum
+    # normalize_segments membuang segmen yang ditandai drop.
+    _nonzh = []
+    for s in segs:
+        _zh = (s.get("text_zh") or "").strip()
+        if _zh and not has_mandarin(_zh):
+            row = {"start": s.get("start"), "end": s.get("end"), "text_zh": _zh}
+            if s.get("drop"):
+                row["reason"] = "noise_pendek"
+            _nonzh.append(row)
     # Normalisasi: rapikan overlap dari fusi Whisper + bungkus baris panjang
     # sebelum SRT ditulis dan divalidasi, supaya validator tidak menolak
     # masalah yang bisa diperbaiki otomatis.
@@ -427,9 +451,6 @@ def translate_episode(vid_path, i=None, total=None, bar=None):
          f"dibungkus={_nstats['wrapped']} dipecah={_nstats['split']}")
     write_json_atomic(ep_json, payload)
     write_srt(segs, out_id_srt, "text_id")
-    # C11: catat segmen non-Mandarin yang lolos (tanpa menolak segmen).
-    _nonzh = [{"start": s.get("start"), "end": s.get("end"), "text_zh": (s.get("text_zh") or "").strip()}
-              for s in segs if (s.get("text_zh") or "").strip() and not has_mandarin(s.get("text_zh"))]
     if _nonzh:
         write_json_atomic(os.path.join(PER_EP_DIR, f"{stem}_review_nonzh.json"),
                           {"episode": stem, "non_mandarin": _nonzh})

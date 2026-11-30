@@ -116,6 +116,7 @@ STEP_MODEL = "step-3.7-flash"
 TRANSLATE_CHUNK = 300    # baris per request (satu request per episode kalau <= 300)
 TRANSLATE_TIMEOUT = 120  # detik per request
 TRANSLATE_RETRY_DELAY = 8  # detik sebelum retry sekali (503/500/timeout)
+PASSTHROUGH_MIN_LEN = 5  # baris non-Mandarin lebih pendek dari ini dibuang sebagai noise OCR
 # Glosarium per drama (YAML): pisahkan nama/istilah khusus drama dari kode.
 GLOSSARY_FILE = "glossary/default.yaml"
 _DEFAULT_ROLE_WORDS = ("总裁", "董事长", "总经理", "副总裁", "集团", "董事", "总裁夫人")

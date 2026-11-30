@@ -317,3 +317,31 @@ def test_gemini_dilewati_sekali_tanpa_key(monkeypatch, tmp_path):
     assert sum("Gemini" in l and "dilewati" in l for l in log) == 1
     assert not any("gemini" in m for m in panggil)
 
+
+def test_s4_02_filter_noise_non_mandarin(tmp_path):
+    """S4-02: baris non-Mandarin < PASSTHROUGH_MIN_LEN ditandai drop dan tidak diteruskan."""
+    ns = {"__name__": "__main__"}
+    cfg_txt = expand_includes((SRC / "cell_01_config.py").read_text(encoding="utf-8"), SHARED)
+    cfg_txt = cfg_txt.replace('EPISODES_DIR = "/content/drive/MyDrive/duanju/episodes"', f'EPISODES_DIR = r"{tmp_path}"')
+    cfg_txt = cfg_txt.replace('BASE_OUT_DIR = "/content/drive/MyDrive/duanju/suba_hardsub"', f'BASE_OUT_DIR = r"{tmp_path}"')
+    exec(compile(cfg_txt, "cfg", "exec"), ns)
+    ns["MAX_EPISODES"] = 0
+    _exec_cell("cell_01b_validate.py", ns)
+    _exec_cell("cell_06_translate.py", ns)
+
+    segs = [
+        {"start": 0.1, "end": 0.8, "text_zh": "C", "text_id": ""},
+        {"start": 1.0, "end": 1.8, "text_zh": "0000", "text_id": ""},
+        {"start": 2.0, "end": 2.8, "text_zh": "GLLI", "text_id": ""},
+        {"start": 3.0, "end": 4.0, "text_zh": "Hello world", "text_id": ""},
+    ]
+    out_segs, failed = ns["translate_segments"](segs)
+    assert not failed
+    assert [s["text_id"] for s in out_segs[:3]] == ["", "", ""]
+    assert all(s.get("drop") is True for s in out_segs[:3])
+    assert out_segs[3]["text_id"] == "Hello world"
+
+    cleaned, nstats = ns["normalize_segments"](out_segs)
+    assert nstats["dropped"] == 3
+    assert [s["text_id"] for s in cleaned] == ["Hello world"]
+

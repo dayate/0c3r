@@ -98,7 +98,7 @@ def normalize_segments(segs):
         s = dict(s)
         start = float(s.get("start", 0.0))
         end = float(s.get("end", 0.0))
-        if _is_credit_line(s.get("text_zh") or ""):
+        if _is_credit_line(s.get("text_zh") or "") or s.get("drop"):
             stats["dropped"] += 1
             continue
         if not end > start:
