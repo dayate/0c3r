@@ -78,7 +78,9 @@ os.makedirs(_per_ep, exist_ok=True)
 _ocr_fp = {"profile": g["PROFILE"], "ocr": g["OCR_ENGINE"], "fps": g["FPS"],
            "roi": list(g["ROI"]), "min_conf": g["MIN_CONF"], "upscale": g["UPSCALE"],
            "max_width": g["MAX_WIDTH"], "gate": g["TEXT_GATE"],
-           "gate_min": g["TEXT_GATE_MIN_BRIGHT"]}
+           "gate_min": g["TEXT_GATE_MIN_BRIGHT"],
+           "dedupe": float(g["FRAME_DEDUPE_THRESHOLD"]),
+           "batch": g["BATCH_SIZE"]}
 _skip_json = os.path.join(_per_ep, stem + "_ocr.json")
 _extract_whisper_fp_fn = g["_whisper_fingerprint"]
 _fp_ext = g["_whisper_fingerprint"]()
