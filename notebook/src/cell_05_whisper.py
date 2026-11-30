@@ -541,9 +541,21 @@ def whisper_episode(vid_path, i=None, total=None, bar=None):
     tag = f"{i}/{total} " if i is not None else ""
     dur, vw, vh = probe(vid_path)
 
+    _ocr_stale = True
+    if os.path.exists(ep_json):
+        try:
+            with open(ep_json, encoding="utf-8") as f:
+                _old_ep = json.load(f)
+            if "fingerprint" in globals() and _old_ep.get("fingerprint") == fingerprint():
+                _ocr_stale = False
+            elif "fingerprint" not in globals():
+                _ocr_stale = False
+        except Exception:
+            _ocr_stale = True
+
     need_parallel = (globals().get("PARALLEL_OCR_WHISPER", False)
                      and "ocr_episode" in globals()
-                     and not os.path.exists(ep_json))
+                     and _ocr_stale)
     if need_parallel:
         dlog(f"[parallel] {tag}{stem}: mulai OCR + Whisper bersamaan")
         try:
@@ -595,12 +607,8 @@ def whisper_episode(vid_path, i=None, total=None, bar=None):
         fusi_path = os.path.join(PER_EP_DIR, f"{stem}_review_fusi.json")
         write_json_atomic(fusi_path, {"episode": stem, "conflicts": conflict_samples[:20]})
     fused, rstats, dropped = rescan_misses(vid_path, fused)
-    if "DROPPED" not in globals():
-        DROPPED = {}
-    if "LINES" not in globals():
-        LINES = {}
-    DROPPED[stem] = len(dropped)
-    LINES[stem] = len(fused)
+    globals().setdefault("DROPPED", {})[stem] = len(dropped)
+    globals().setdefault("LINES", {})[stem] = len(fused)
     if rstats["rescanned"]:
         dlog(f"[whisper] {tag}{stem}: re-scan {rstats['rescanned']} "
              f"segmen Whisper-only, pulih {rstats['recovered']}, "

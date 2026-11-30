@@ -223,3 +223,35 @@ def test_e2_e3_e7_and_f2_f9(tmp_path):
     # F2 unified namecard check
     assert is_name_card("总裁", [0.05, 0.50, 0.12, 0.65], role_words=("总裁",))
 
+
+def test_c8_whisper_episode_updates_global_dropped_and_lines(tmp_path):
+    """Regresi Colab: DROPPED & LINES dari config tidak boleh memicu UnboundLocalError."""
+    per_ep = tmp_path / "per_episode"
+    work = tmp_path / "work"
+    per_ep.mkdir()
+    work.mkdir()
+    vid = tmp_path / "ep1.mp4"
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=24",
+                    "-t", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(vid)], check=True)
+    (per_ep / "ep1_ocr.json").write_text(json.dumps({
+        "episode": "ep1",
+        "segments": [{"start": 0.1, "end": 0.8, "text_zh": "你好", "bbox": [0.2, 0.6, 0.8, 0.8]}],
+    }), encoding="utf-8")
+
+    ns = {"__name__": "__main__"}
+    cfg_txt = expand_includes((SRC / "cell_01_config.py").read_text(encoding="utf-8"), SHARED)
+    cfg_txt = cfg_txt.replace('EPISODES_DIR = "/content/drive/MyDrive/duanju/episodes"', f'EPISODES_DIR = r"{tmp_path}"')
+    cfg_txt = cfg_txt.replace('BASE_OUT_DIR = "/content/drive/MyDrive/duanju/suba_hardsub"', f'BASE_OUT_DIR = r"{tmp_path}"')
+    exec(compile(cfg_txt, "cfg", "exec"), ns)
+    ns["PER_EP_DIR"] = str(per_ep)
+    ns["WORK_DIR"] = str(work)
+    ns["MAX_EPISODES"] = 0
+    ns["PARALLEL_OCR_WHISPER"] = False
+    _exec_cell("cell_01b_validate.py", ns)
+    _exec_cell("cell_04_ocr.py", ns)
+    _exec_cell("cell_05_whisper.py", ns)
+    ns["get_engine"] = lambda: object()
+    ns["_transcribe_episode_asr"] = lambda *a, **kw: ([], ns["_whisper_fingerprint"]())
+    assert ns["whisper_episode"](str(vid), 1, 1) is True
+    assert ns["DROPPED"]["ep1"] == 0 and ns["LINES"]["ep1"] == 1
+

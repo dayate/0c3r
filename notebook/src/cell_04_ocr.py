@@ -419,6 +419,8 @@ def ocr_episode(vid_path, i=None, total=None, bar=None):
     if bar is not None:
         bar.set_postfix_str(f"{stem} {dur:.0f}s")
     segs, totals = ocr_segments(vid_path, dur, bar=bar)
+    if "STAGE_TIMES" in globals():
+        STAGE_TIMES["ocr"] = STAGE_TIMES.get("ocr", 0.0) + totals["ocr"]
     write_json_atomic(ep_json, {
         "episode": stem, "video_file": os.path.basename(vid_path),
         "duration": round(dur, 3), "width": vw, "height": vh,
