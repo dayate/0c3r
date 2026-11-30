@@ -275,18 +275,32 @@ def render_hardsub(vid_path, out_mp4, segs, vw, vh, mode=None, bar=None, stem=""
                "-map", "0:a?", "-c:a", "copy"]
 
     codec = str(globals().get("VIDEO_CODEC", "h264")).lower()
-    bfactor = float(globals().get("BITRATE_FACTOR", 1.5))
-    src_br = source_bitrate(vid_path)
-    target_br = max(400_000, int(src_br * bfactor))
-    br_flags = ["-b:v", str(target_br),
-                "-maxrate", str(int(target_br * 1.5)),
-                "-bufsize", str(int(target_br * 3))]
+    bfactor = float(globals().get("BITRATE_FACTOR", 0) or 0)
+    cq_cfg = globals().get("NVENC_CQ", None)
+    cq = int(cq_cfg) if cq_cfg is not None else (24 if codec == "hevc" else 21)
 
     variants = []
-    if use_nvenc:
-        nv_enc = "hevc_nvenc" if codec == "hevc" else "h264_nvenc"
-        variants.append(["-c:v", nv_enc, "-preset", "p5"] + br_flags)
-    variants.append(["-c:v", "libx264", "-preset", "veryfast", "-crf", str(CRF)] + br_flags)
+    if bfactor > 0:
+        src_br = source_bitrate(vid_path)
+        target_br = max(400_000, int(src_br * bfactor))
+        br_flags = ["-b:v", str(target_br),
+                    "-maxrate", str(int(target_br * 1.5)),
+                    "-bufsize", str(int(target_br * 3))]
+        if use_nvenc:
+            nv_enc = "hevc_nvenc" if codec == "hevc" else "h264_nvenc"
+            variants.append(["-c:v", nv_enc, "-preset", "p5", "-rc", "vbr", "-cq", str(cq)] + br_flags)
+        variants.append(["-c:v", "libx264", "-preset", "veryfast", "-crf", str(CRF)] + br_flags)
+    else:
+        # Mode kualitas konstan (default): jaga kualitas output tetap setara input,
+        # tanpa membatasi bitrate agar adegan detail tidak pecah.
+        if use_nvenc:
+            if codec == "hevc":
+                variants.append(["-c:v", "hevc_nvenc", "-preset", "p5", "-rc", "vbr",
+                                 "-cq", str(cq), "-b:v", "0"])
+            else:
+                variants.append(["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr",
+                                 "-cq", str(cq), "-b:v", "0", "-profile:v", "high"])
+        variants.append(["-c:v", "libx264", "-preset", "veryfast", "-crf", str(CRF)])
 
     for enc in variants:
         full = cmd + enc + ["-movflags", "+faststart", out_mp4]

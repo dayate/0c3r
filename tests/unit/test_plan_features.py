@@ -224,6 +224,37 @@ def test_e2_e3_e7_and_f2_f9(tmp_path):
     assert is_name_card("总裁", [0.05, 0.50, 0.12, 0.65], role_words=("总裁",))
 
 
+def test_render_constant_quality_default_no_bitrate_cap(monkeypatch, tmp_path):
+    """Default BITRATE_FACTOR=0 harus pakai CQ/CRF murni tanpa -b:v pembatas."""
+    ns = {"__name__": "__main__"}
+    cfg_txt = expand_includes((SRC / "cell_01_config.py").read_text(encoding="utf-8"), SHARED)
+    cfg_txt = cfg_txt.replace('EPISODES_DIR = "/content/drive/MyDrive/duanju/episodes"', f'EPISODES_DIR = r"{tmp_path}"')
+    cfg_txt = cfg_txt.replace('BASE_OUT_DIR = "/content/drive/MyDrive/duanju/suba_hardsub"', f'BASE_OUT_DIR = r"{tmp_path}"')
+    exec(compile(cfg_txt, "cfg", "exec"), ns)
+    _exec_cell("cell_01b_validate.py", ns)
+    _exec_cell("cell_07_render.py", ns)
+
+    assert ns["BITRATE_FACTOR"] == 0
+    cmds = []
+    ns["has_nvenc"] = lambda: True
+    ns["probe"] = lambda p: (1.0, 640, 360)
+
+    def _fake_run(cmd, dur, tag, bar=None, stem=""):
+        cmds.append(cmd)
+        Path(cmd[-1]).write_bytes(b"ok")
+        return 0, "", 0.1
+
+    ns["run_ffmpeg"] = _fake_run
+    vid = tmp_path / "in.mp4"
+    vid.write_bytes(b"src")
+    out = tmp_path / "out.mp4"
+    enc, _ = ns["render_hardsub"](str(vid), str(out), [{"start": 0.1, "end": 0.9, "text_zh": "你好", "text_id": "Halo"}], 640, 360, mode="none")
+    assert enc == "h264_nvenc"
+    assert "-cq" in cmds[0] and "21" in cmds[0]
+    assert "-rc" in cmds[0] and "vbr" in cmds[0]
+    assert "-maxrate" not in cmds[0]
+
+
 def test_c8_whisper_episode_updates_global_dropped_and_lines(tmp_path):
     """Regresi Colab: DROPPED & LINES dari config tidak boleh memicu UnboundLocalError."""
     per_ep = tmp_path / "per_episode"
