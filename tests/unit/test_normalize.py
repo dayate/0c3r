@@ -1,4 +1,4 @@
-"""Test normalisasi segmen (nb_new_validate.py).
+"""Test normalisasi segmen (shared/validate.py).
 
 Jaring pengaman untuk C2: idempoten, tidak ada overlap, dan tidak ada
 text_id kosong setelah segmen dipecah.
@@ -7,8 +7,8 @@ import copy
 import importlib.util
 from pathlib import Path
 
-_SRC = Path(__file__).resolve().parents[2] / "notebook" / "src"
-_spec = importlib.util.spec_from_file_location("nb_new_validate", _SRC / "nb_new_validate.py")
+_SHARED = Path(__file__).resolve().parents[2] / "notebook" / "src" / "shared"
+_spec = importlib.util.spec_from_file_location("shared_validate", _SHARED / "validate.py")
 _v = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_v)
 

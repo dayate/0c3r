@@ -66,7 +66,7 @@ segs2, failed2 = lp.translate_segments(segs2)
 assert failed2 == [], failed2
 assert calls == [["你好", "再见"]], calls
 assert segs2[0]["text_id"] == "Halo" and segs2[2]["text_id"] == "Halo"
-assert lp._cache_prov.get("你好") == "llama", lp._cache_prov
+assert lp._cache_prov.get(lp._cache_key("你好")) == "llama", lp._cache_prov
 print("TRANSLATE OK")
 
 # --- translate: llama gagal -> Gemini 3.5-flash-lite ambil alih ---
@@ -89,7 +89,7 @@ segs3, failed3 = lp.translate_segments(segs3)
 assert failed3 == [], failed3
 assert segs3[0]["text_id"] == "Tes", segs3
 assert calls2 == ["llama", "gemini-3.5-flash-lite"], calls2
-assert lp._cache_prov.get("测试") == "gemini-3.5-flash-lite", lp._cache_prov
+assert lp._cache_prov.get(lp._cache_key("测试")) == "gemini-3.5-flash-lite", lp._cache_prov
 print("TRANSLATE FALLBACK OK")
 
 # --- translate: llama + Gemini gagal semua -> step (berbayar) ---
@@ -107,7 +107,7 @@ segs_s, failed_s = lp.translate_segments(segs_s)
 assert failed_s == [], failed_s
 assert segs_s[0]["text_id"] == "Tes", segs_s
 assert calls_s == list(lp.GEMINI_MODELS) + ["step"], calls_s
-assert lp._cache_prov.get("测试") == "step", lp._cache_prov
+assert lp._cache_prov.get(lp._cache_key("测试")) == "step", lp._cache_prov
 print("TRANSLATE STEP LAST OK")
 
 # --- translate: gagal di semua rung -> masuk daftar gagal, text_id kosong ---
@@ -147,7 +147,7 @@ segs_p = [{"text_zh": "ALSURR 120."}, {"text_zh": "你好"}]
 segs_p, failed_p = lp.translate_segments(segs_p)
 assert len(failed_p) == 1 and failed_p[0]["text_zh"] == "你好", failed_p
 assert segs_p[0]["text_id"] == "ALSURR 120.", segs_p
-assert lp._cache_prov.get("ALSURR 120.") == "passthrough"
+assert lp._cache_prov.get(lp._cache_key("ALSURR 120.")) == "passthrough"
 assert calls_p == [("llama", ["你好"]), ("gemini-3.5-flash-lite", ["你好"]),
                    ("gemini-3.1-flash-lite", ["你好"]), ("gemini-flash-lite-latest", ["你好"]),
                    ("step", ["你好"])], calls_p
@@ -287,6 +287,8 @@ def _fake_urlopen2(req, timeout=None):
     return _FakeResp2()
 _real2 = _urlreq2.urlopen
 _rk2 = os.environ.get("TIPROUTER_API_KEY")
+_old_ovr = (lp.GLOSSARY_NAMES, lp.NAME_OVERRIDES)
+lp.GLOSSARY_NAMES, lp.NAME_OVERRIDES, _ = lp.load_glossary(os.path.join(os.path.dirname(lp.__file__), "glossary", "han-muchen-drama.yaml"))
 os.environ["TIPROUTER_API_KEY"] = "test-key"
 try:
     _urlreq2.urlopen = _fake_urlopen2
@@ -303,11 +305,12 @@ assert "Han Muchen" in _seen2["data"] and "韩沐宸" not in _seen2["data"], _se
 _seen_payload = json.loads(_seen2["data"])
 assert _seen_payload["model"] == lp.STEP_MODEL, _seen_payload
 assert _seen_payload["temperature"] == 0, _seen_payload
-assert _seen_payload["messages"][0]["content"] == lp.TIPROUTER_SYSTEM, _seen_payload
+assert _seen_payload["messages"][0]["content"] == lp._build_translate_system(), _seen_payload
 assert "1. 韩沐宸你好" not in _seen_payload["messages"][1]["content"], _seen_payload
 assert "1. Han Muchen你好" in _seen_payload["messages"][1]["content"], _seen_payload
 assert lp.apply_name_overrides("温薏和闺蜜") == "Wen Yi和sahabat"
 assert lp.apply_name_overrides("瘟疫") == "Wen Yi"
+lp.GLOSSARY_NAMES, lp.NAME_OVERRIDES = _old_ovr
 print("TRANSLATE NAME OVERRIDE OK")
 
 # --- translate: 429 -> provider down sisa sesi (circuit breaker) ---
@@ -335,7 +338,8 @@ finally:
         del os.environ["CF_API_TOKEN"]
     else:
         os.environ["CF_API_TOKEN"] = _rk_cf
-    lp._DOWN_PROVIDERS.clear()
+    lp._DOWN_UNTIL.clear()
+    lp._COUNT_429.clear()
 assert _calls429["n"] == 1, _calls429
 print("TRANSLATE 429 BREAKER OK")
 

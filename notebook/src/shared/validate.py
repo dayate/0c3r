@@ -1,22 +1,3 @@
-"""Validator + normalisasi SRT / segmen Suba.
-
-Dipakai setelah translate dan sebelum render: menolak hasil yang tidak
-memenuhi aturan keterbacaan atau masih berisi Mandarin di SRT Indonesia.
-
-Aturan (SPEC-MVP A5):
-- start < end, timestamp monoton naik, tidak overlap dengan segmen berikut
-- durasi tampil 0,2-7,0 detik (batas bawah 0,2: fusi Whisper bisa
-  menghasilkan segmen pendek yang sah; 0,35 di OCR tetap berlaku di sana)
-- maksimum 2 baris, maksimum 42 karakter per baris
-- SRT ID: 0 baris berisi karakter Mandarin
-
-`normalize_segments` memperbaiki masalah yang BISA diperbaiki sebelum
-validator menolak: overlap antar segmen (biasa muncul dari fusi Whisper —
-timing OCR digeser ke timing kata Whisper, dan segmen Whisper-only
-disisipkan di antara segmen OCR), dan baris teks yang lebih dari 42
-karakter (dibungkus di batas kata). Validator tetap menolak masalah
-yang TIDAK bisa diperbaiki otomatis, mis. teks belum diterjemah.
-"""
 import re
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
@@ -29,43 +10,8 @@ def has_mandarin(text):
     return bool(text and _CJK_RE.search(text))
 
 
-def is_name_card(text, bbox):
-    """True kalau segmen ini kartu nama/peran, bukan dialog.
-
-    Kartu perkenalan di duanju vertikal: nama besar + jabatan kecil di
-    sampingnya (mis. 韩沐宸 / 丰宸集团总裁), ditulis tegak di kiri layar.
-    Ciri: bbox tegak (lebar jauh lebih kecil dari tinggi) DAN teksnya
-    berisi kata jabatan, atau teksnya sangat pendek (nama saja).
-    Dialog sungguhan hampir selalu horizontal, jadi aturan ini aman.
-    """
-    if not text or not bbox:
-        return False
-    x0, y0, x1, y1 = bbox
-    w, h = x1 - x0, y1 - y0
-    if h <= 0 or w >= 0.6 * h or h < 0.10:
-        return False
-    role_words = ("总裁", "董事长", "总经理", "副总裁", "集团", "董事", "总裁夫人")
-    if any(k in text for k in role_words):
-        return True
-    if len(text.strip()) <= 4:
-        return True
-    return False
-
-
-def drop_name_cards(segs):
-    """Buang segmen kartu nama/peran dari daftar. Return (segs_baru, jumlah)."""
-    kept, dropped = [], 0
-    for s in segs:
-        if is_name_card(s.get("text_zh") or "", s.get("bbox")):
-            dropped += 1
-            continue
-        kept.append(s)
-    return kept, dropped
-
-
 def _wrap_text(text, max_len=MAX_CHARS_PER_LINE):
-    """Bungkus teks di batas kata jadi baris-baris <= max_len karakter.
-    Teks Mandarin tanpa spasi dibungkus per karakter."""
+    """Bungkus teks di batas kata jadi baris-baris <= max_len karakter."""
     text = (text or "").strip()
     if not text:
         return []
@@ -73,7 +19,6 @@ def _wrap_text(text, max_len=MAX_CHARS_PER_LINE):
     for word in text.replace("\n", " ").split(" "):
         if not word:
             continue
-        # Kata yang sendiri lebih panjang dari batas: potong per karakter
         while len(word) > max_len:
             if cur:
                 lines.append(cur)
@@ -92,14 +37,12 @@ def _wrap_text(text, max_len=MAX_CHARS_PER_LINE):
 
 
 def _is_credit_line(text):
-    """Kartu kredit (mis. '字幕by索兰娅') bukan dialog — buang.
-    Pola sempit: kata '字幕' diikuti 'by' (nama pembuat subtitle)."""
+    """Kartu kredit (mis. '字幕by索兰娅') bukan dialog — buang."""
     return "字幕by" in (text or "").lower().replace(" ", "")
 
 
 def _wrap_field(text, max_len=MAX_CHARS_PER_LINE):
-    """Bungkus teks kalau ada baris > max_len. Teks yang sudah rapi dibiarkan
-    apa adanya supaya normalize_segments idempoten."""
+    """Bungkus teks kalau ada baris > max_len; teks rapi dibiarkan (idempoten)."""
     txt = (text or "").strip()
     if not txt:
         return txt, False
@@ -110,11 +53,7 @@ def _wrap_field(text, max_len=MAX_CHARS_PER_LINE):
 
 
 def _split_segment(s):
-    """Pecah segmen yang text_id-nya lebih dari 2 baris jadi potongan
-    maksimal 2 baris. Dipandu text_id karena itu yang dirender; durasi
-    dibagi sebanding jumlah karakter, tiap potongan minimal MIN_DUR.
-    text_zh hanya ditempel di potongan pertama (validator tidak mewajibkan
-    text_zh terisi, jadi potongan lain text_zh = "")."""
+    """Pecah segmen dengan text_id > 2 baris jadi potongan maks 2 baris."""
     lines = [l for l in (s.get("text_id") or "").split("\n") if l.strip()]
     if len(lines) <= 2:
         return [s]
@@ -150,13 +89,6 @@ def normalize_segments(segs):
     3. Durasi dibagi sebanding jumlah karakter, tiap potongan minimal MIN_DUR.
     4. text_zh hanya di potongan pertama; potongan lain text_zh = "".
     5. Idempoten: memanggil dua kali memberi hasil yang sama.
-
-    - Urutkan berdasarkan start.
-    - Potong end segmen yang overlap dengan segmen berikutnya
-      (end = start berikutnya - 0,04). Segmen yang setelah dipotong
-      durasinya < 0,2 detik dibuang (biasanya duplikat / fragmen).
-    - Bungkus teks (text_zh dan text_id) ke maks 42 karakter/baris.
-    - Kartu kredit (mis. '字幕by索兰娅') dibuang, bukan dialog.
     """
     stats = {"trimmed": 0, "dropped": 0, "wrapped": 0, "split": 0}
     ordered = sorted(segs, key=lambda s: (float(s.get("start", 0.0)),
@@ -172,7 +104,6 @@ def normalize_segments(segs):
         if not end > start:
             stats["dropped"] += 1
             continue
-        # Bungkus teks dulu supaya panjang baris tidak mempengaruhi durasi
         for key in ("text_zh", "text_id"):
             txt, wrapped = _wrap_field(s.get(key))
             s[key] = txt
@@ -181,7 +112,6 @@ def normalize_segments(segs):
         parts = _split_segment(s)
         stats["split"] += len(parts) - 1
         out.extend(parts)
-    # Potong overlap: end segmen tidak boleh melewati start segmen berikut
     fixed = []
     for i, s in enumerate(out):
         start = float(s["start"])
@@ -238,6 +168,16 @@ def validate_segments(segs, check_id=True):
             elif txt_id and has_mandarin(txt_id):
                 errors.append(f"segmen {idx}: SRT ID masih berisi Mandarin")
     return errors
+
+
+def collect_non_mandarin(segs):
+    """Kumpulkan segmen yang text_zh-nya tidak berisi karakter Mandarin (C11)."""
+    out = []
+    for s in segs:
+        zh = (s.get("text_zh") or "").strip()
+        if zh and not has_mandarin(zh):
+            out.append({"start": s.get("start"), "end": s.get("end"), "text_zh": zh})
+    return out
 
 
 def assert_valid_segments(segs, where=""):

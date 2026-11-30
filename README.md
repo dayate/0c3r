@@ -1,5 +1,7 @@
 # Suba
 
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/dayate/0c3r/blob/main/notebook/colab-suba-hardsub-v2.ipynb)
+
 Hardsub drama Mandarin ke subtitle Indonesia. OCR teks Mandarin di area subtitle,
 terjemahkan, (opsional) tutup teks aslinya dengan blur, lalu bakar subtitle Indonesia
 ke video. Jalan di Colab (GPU) atau PC sendiri (CPU).

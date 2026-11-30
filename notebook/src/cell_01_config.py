@@ -1,4 +1,9 @@
-import json, os
+import hashlib, json, os, time
+
+STAGE_TIMES = {"extract": 0.0, "ocr": 0.0, "whisper": 0.0, "translate": 0.0, "render": 0.0}
+_PIPELINE_T0 = time.time()
+DROPPED = {}
+LINES = {}
 
 # ================= PILIH PROFIL =================
 # Profil menyesuaikan device: colab / kaggle / pc / vm / instabox.
@@ -36,6 +41,8 @@ BATCH_SIZE = 8          # frame per panggilan OCR (det per frame, rec satu batch
 MIN_DUR = 0.35          # segmen lebih pendek dari ini dibuang
 TEXT_GATE = True        # skip frame tanpa teks putih terang (hemat ~70% OCR)
 TEXT_GATE_MIN_BRIGHT = 0.05
+FRAME_DEDUPE_THRESHOLD = 2.0  # ambang selisih piksel ROI grayscale 64x16 untuk dedupe
+PARALLEL_OCR_WHISPER = True   # jalankan OCR dan Whisper bersamaan per episode
 CHUNK_SECONDS = 600     # checkpoint OCR per chunk, aman di-interrupt
 
 # --- Parameter Whisper (timing) ---
@@ -66,9 +73,12 @@ RESCAN_MIN_DUR = 0.2    # segmen Whisper-only lebih pendek dari ini tidak di-res
 # yang bertabrakan dengan sub ID diterima sebagai trade-off.
 BLUR_MODE = "none"
 ALWAYS_BLUR = True      # True: band selalu blur (OCR miss tidak bikin Mandarin bocor)
+BLUR_MAX_SEGMENTS = 120 # batas segmen untuk mode dynamic; di atas ini jatuh ke static
 OUTPUT_720P = False     # output ukuran asli (1080p), keputusan 2026-11-29:
                         # Colab HEVC CQ 28, lokal H.264 CRF 26; 720p lama
                         # (sisi panjang 1280) sudah digantikan output native
+VIDEO_CODEC = "h264"    # pilihan: h264 (aman di Android/WA), hevc
+BITRATE_FACTOR = 1.5    # target bitrate = source_bitrate * BITRATE_FACTOR (min 400 kbps)
 CRF = 26                # fallback libx264 (Colab tanpa NVENC); dari profiles.yaml
 BLUR_RADIUS = 20        # 12 terlalu lemah: glyph putih di latar gelap masih
                         # kelihatan sebagai bercak; 20 + power 3 menghilangkannya
@@ -101,12 +111,48 @@ STEP_MODEL = "step-3.7-flash"
 TRANSLATE_CHUNK = 300    # baris per request (satu request per episode kalau <= 300)
 TRANSLATE_TIMEOUT = 120  # detik per request
 TRANSLATE_RETRY_DELAY = 8  # detik sebelum retry sekali (503/500/timeout)
-# Nama/istilah yang diganti di teks ZH SEBELUM dikirim ke translator
-# (bukan ke teks ZH yang disimpan): model sering salah menerjemah nama
-# orang dan 闺蜜 — kasus nyata 瘟疫 diterjemah jadi "Wabah".
-# "瘟疫": homofon 温薏 yang salah didengar Whisper (2026-11-28 ep 1:
-# segmen asr '瘟疫' diterjemah 'Wabah penyakit'; nama yang benar Wen Yi).
-NAME_OVERRIDES = {"温薏": "Wen Yi", "瘟疫": "Wen Yi", "韩沐宸": "Han Muchen", "闺蜜": "sahabat"}
+# Glosarium per drama (YAML): pisahkan nama/istilah khusus drama dari kode.
+GLOSSARY_FILE = "glossary/default.yaml"
+_DEFAULT_ROLE_WORDS = ("总裁", "董事长", "总经理", "副总裁", "集团", "董事", "总裁夫人")
+
+
+def _resolve_glossary_path(path):
+    if not path:
+        return ""
+    if os.path.exists(path):
+        return path
+    # Coba relatif terhadap root repo kalau dijalankan dari subfolder (mis. notebook/)
+    for base in (os.getcwd(), os.path.dirname(os.getcwd())):
+        cand = os.path.join(base, path)
+        if os.path.exists(cand):
+            return cand
+    return path
+
+
+def load_glossary(path=None):
+    """Muat glosarium YAML. Return (names, overrides, role_words)."""
+    p = _resolve_glossary_path(path or GLOSSARY_FILE)
+    if p and os.path.exists(p):
+        import yaml
+        with open(p, encoding="utf-8") as f:
+            g = yaml.safe_load(f) or {}
+        return (dict(g.get("names") or {}),
+                dict(g.get("overrides") or {}),
+                tuple(g.get("role_words") or _DEFAULT_ROLE_WORDS))
+    return {}, {}, _DEFAULT_ROLE_WORDS
+
+
+def glossary_hash(path=None):
+    """Hash SHA-256 isi file glosarium untuk fingerprint resume."""
+    p = _resolve_glossary_path(path or GLOSSARY_FILE)
+    if p and os.path.exists(p):
+        with open(p, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()[:16]
+    return "default"
+
+
+GLOSSARY_NAMES, NAME_OVERRIDES, ROLE_WORDS = load_glossary(GLOSSARY_FILE)
+GLOSSARY_HASH = glossary_hash(GLOSSARY_FILE)
 # API key: pakai Colab Secret "TIPROUTER_API_KEY" / env var, atau tempel di sini
 TIPROUTER_API_KEY = ""   # <-- tempel di sini kalau tidak pakai Colab secret
 # ===================================================
@@ -147,23 +193,25 @@ def apply_notebook_profile(name):
     HARDSUB_EP_DIR = os.path.join(BASE_OUT_DIR, "episodes_hardsub_id")
     MERGED_DIR = os.path.join(BASE_OUT_DIR, "merged")
     WORK_DIR = os.path.join(BASE_OUT_DIR, "work")
-    CACHE_PATH = os.path.join(WORK_DIR, "translate_cache.json")
-    CACHE_PROV_PATH = os.path.join(WORK_DIR, "translate_cache_prov.json")
+    CACHE_PATH = os.path.join(BASE_OUT_DIR, "translation_cache.json")
+    _legacy_cache = os.path.join(WORK_DIR, "translate_cache.json")
+    CACHE_PROV_PATH = os.path.join(BASE_OUT_DIR, "translation_cache_prov.json")
+    _legacy_prov = os.path.join(WORK_DIR, "translate_cache_prov.json")
     for d in (PER_EP_DIR, HARDSUB_EP_DIR, MERGED_DIR, WORK_DIR):
         os.makedirs(d, exist_ok=True)
     _cache = {}
-    if os.path.exists(CACHE_PATH):
+    _load_cpath = CACHE_PATH if os.path.exists(CACHE_PATH) else _legacy_cache
+    if os.path.exists(_load_cpath):
         try:
-            with open(CACHE_PATH, encoding="utf-8") as f:
+            with open(_load_cpath, encoding="utf-8") as f:
                 _cache = json.load(f)
         except Exception:
             _cache = {}
-    # Provider per baris cache: "llama" / "gemini-*" / "step" / "passthrough" /
-    # tidak ada (= cache lama, provider tidak tercatat).
     _cache_prov = {}
-    if os.path.exists(CACHE_PROV_PATH):
+    _load_ppath = CACHE_PROV_PATH if os.path.exists(CACHE_PROV_PATH) else _legacy_prov
+    if os.path.exists(_load_ppath):
         try:
-            with open(CACHE_PROV_PATH, encoding="utf-8") as f:
+            with open(_load_ppath, encoding="utf-8") as f:
                 _cache_prov = json.load(f)
         except Exception:
             _cache_prov = {}
@@ -185,6 +233,11 @@ def _get_secret(name, fallback=""):
 
 
 TIPROUTER_API_KEY = _get_secret("TIPROUTER_API_KEY", TIPROUTER_API_KEY)
+
+# Token HF opsional: hilangkan warning unauthenticated & percepat unduh Whisper.
+_hf_tok = _get_secret("HF_TOKEN")
+if _hf_tok:
+    os.environ["HF_TOKEN"] = _hf_tok
 
 # Account ID Cloudflare dari secret, bukan dari repo. Tanpa ini Llama dilewati.
 CF_ACCOUNT_ID = _get_secret("CF_ACCOUNT_ID")
@@ -211,4 +264,4 @@ print("Per-episode SRT/JSON :", PER_EP_DIR)
 print("Hardsub ID dir       :", HARDSUB_EP_DIR)
 print("Merged dir           :", MERGED_DIR)
 print("Blur mode            :", BLUR_MODE, "| always:", ALWAYS_BLUR)
-print("Cache terjemahan     :", len(_cache), "entri")
+print("cache terjemahan dimuat:", len(_cache), "entri")

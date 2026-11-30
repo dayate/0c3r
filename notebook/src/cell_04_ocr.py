@@ -1,13 +1,8 @@
-"""Cell 5 — OCR (Mandarin) dari frame hasil cell Extract.
+"""Cell 5 — OCR (Mandarin) via pipe rawvideo (tanpa tulis frame JPG ke disk).
 
-Frame dibaca dari LOCAL_DIR/frames/<stem>/chunk_XXXXXX/ (disk lokal, hasil
-cell Extract) — cell ini TIDAK lagi mengekstrak frame sendiri. Resume via
-checkpoint JSON per chunk (work/chunks/<stem>/chunk_XXXXXX.json); chunk yang
-selesai dilewati, chunk yang fingerprint-nya beda diulang.
-
-Resume level episode: kalau <stem>_ocr.json sudah ada di work/per_ep dan
-fingerprint-nya cocok, episode dilewati; kalau config berubah atau JSON
-rusak, OCR diulang.
+Frame didekode langsung per frame dari ffmpeg (rawvideo rgb24) lewat pipe,
+dipotong ke ROI, disaring dengan text gate, lalu didedupe sebelum masuk
+RapidOCR. Resume via checkpoint JSON per chunk dan per episode.
 """
 import glob, json, os, re, shutil, subprocess, time
 
@@ -22,34 +17,8 @@ if "dlog" not in globals():
 import numpy as np
 from PIL import Image
 
-# ========================= util =========================
-def natural_key(path):
-    name = os.path.basename(path).lower()
-    return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", name)]
-
-
-def fmt_srt_time(t):
-    t = max(0.0, float(t))
-    h = int(t // 3600)
-    m = int((t % 3600) // 60)
-    s = t % 60
-    return f"{h:02d}:{m:02d}:{s:06.3f}".replace(".", ",")
-
-
-def write_srt(segs, path, key="text_id"):
-    with open(path, "w", encoding="utf-8") as f:
-        for idx, seg in enumerate(segs, 1):
-            txt = (seg.get(key) or "").strip()
-            if not txt:
-                continue
-            f.write(f"{idx}\n{fmt_srt_time(seg['start'])} --> {fmt_srt_time(seg['end'])}\n{txt}\n\n")
-
-
-def write_json_atomic(path, payload):
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+# @include srt_utils.py
+# @include namecard.py
 
 
 _engine = None
@@ -119,6 +88,8 @@ def get_engine():
         from rapidocr import RapidOCR
         _engine = RapidOCR(params={"EngineConfig.onnxruntime.use_cuda": use_cuda})
         _silence_rapidocr()  # setelah konstruksi (konstruktor me-reset level)
+        import onnxruntime as ort
+        dlog(f"[ocr] ONNX providers tersedia: {ort.get_available_providers()}")
     return _engine
 
 
@@ -163,10 +134,35 @@ def has_nvenc():
         return False
 
 
+_SHAPE_CACHE = {}
+
+
+def _frame_shape(vid_path):
+    """Lebar, tinggi frame asli yang dikeluarkan ffmpeg rawvideo (cached)."""
+    if vid_path in _SHAPE_CACHE:
+        return _SHAPE_CACHE[vid_path]
+    _, w, h = probe(vid_path)
+    r = subprocess.run(["ffmpeg", "-v", "error", "-i", vid_path, "-frames:v", "1",
+                        "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"],
+                       capture_output=True)
+    n = len(r.stdout)
+    if w and h and w * h * 3 == n:
+        shape = (w, h)
+    elif w and h and h * w * 3 == n:
+        shape = (h, w)
+    else:
+        raise RuntimeError(f"ukuran frame tidak dikenali ({n} bytes): {vid_path}")
+    _SHAPE_CACHE[vid_path] = shape
+    return shape
+
+
 # ========================= OCR =========================
-def load_crop(path):
-    """Frame -> (array ROI siap OCR, w, h, crop_w, crop_h, ada_teks)."""
-    img = Image.open(path).convert("RGB")
+def load_crop(source):
+    """Path file atau RGB ndarray -> (array ROI siap OCR, w, h, crop_w, crop_h, ada_teks, thumb_64x16)."""
+    if isinstance(source, (str, os.PathLike)):
+        img = Image.open(source).convert("RGB")
+    else:
+        img = Image.fromarray(source)
     w, h = img.size
     if MAX_WIDTH and w > MAX_WIDTH:
         img = img.resize((MAX_WIDTH, int(h * MAX_WIDTH / w)), Image.LANCZOS)
@@ -182,10 +178,21 @@ def load_crop(path):
         bright = ((mx > 235) & ((mx - mn) < 40)).mean() * 100
         gate = bright >= TEXT_GATE_MIN_BRIGHT
 
+    # Thumbnail ROI grayscale 64x16 untuk dedupe frame identik (E3)
+    thumb = np.asarray(crop.convert("L").resize((64, 16), Image.BILINEAR), dtype=np.uint8)
     arr = np.asarray(crop)
     if UPSCALE > 1:
         arr = np.asarray(Image.fromarray(arr).resize((cw * UPSCALE, ch * UPSCALE), Image.LANCZOS))
-    return arr, w, h, cw, ch, gate
+    return arr, w, h, cw, ch, gate, thumb
+
+
+def roi_sama(a, b, ambang=None):
+    """a, b: array ROI grayscale 64x16. True kalau hampir identik (E3)."""
+    if a is None or b is None or a.shape != b.shape:
+        return False
+    if ambang is None:
+        ambang = float(globals().get("FRAME_DEDUPE_THRESHOLD", 2.0))
+    return float(np.mean(np.abs(a.astype(np.int16) - b.astype(np.int16)))) < ambang
 
 
 def _bbox(quads, up, cw, ch):
@@ -203,18 +210,7 @@ def ocr_batch(engine, frames):
     """frames: [(arr, cw, ch)] -> [(text, bbox|None)].
     API RapidOCR 3.x: out = engine(arr) -> RapidOCROutput (.txts/.scores/
     .boxes ndarray (n,4,2)). Frame tanpa teks mengembalikan txts/scores
-    None (bukan list kosong) — dijaga dengan `or ()`.
-    (Dulu 1.2.3: text_detector + text_recognizer terpisah. 3.x lebih akurat:
-    PP-OCRv6, frame 43 episode 1 conf 0.995 vs 0.72 di 1.2.3; di GPU T4
-    0,62 dtk/frame vs 5,25 dtk/frame CPU — tes 2026-11-27.)"""
-def ocr_batch(engine, frames):
-    """frames: [(arr, cw, ch)] -> [(text, bbox|None)].
-    API RapidOCR 3.x: out = engine(arr) -> RapidOCROutput (.txts/.scores/
-    .boxes ndarray (n,4,2)). Frame tanpa teks mengembalikan txts/scores
-    None (bukan list kosong) — dijaga dengan `or ()`.
-    (Dulu 1.2.3: text_detector + text_recognizer terpisah. 3.x lebih akurat:
-    PP-OCRv6, frame 43 episode 1 conf 0.995 vs 0.72 di 1.2.3; di GPU T4
-    0,62 dtk/frame vs 5,25 dtk/frame CPU — tes 2026-11-27.)"""
+    None (bukan list kosong) — dijaga dengan `or ()`."""
     results = []
     for arr, cw, ch in frames:
         out = engine(arr)
@@ -252,90 +248,66 @@ def _merge_boxes(boxes):
     return [round(x0, 4), round(y0, 4), round(x1, 4), round(y1, 4)]
 
 
-_ROLE_WORDS = ("总裁", "董事长", "总经理", "副总裁", "集团", "董事", "总裁夫人")
-
-
-def _is_name_card_det(text, quad, cw, ch):
-    """Kartu nama/peran, dicek per deteksi (dipakai ocr_batch).
-    Bentuk dihitung dari quad MENTAH (piksel array), bukan bbox
-    ternormalisasi: normalisasi ROI (lebar 0,9 vs tinggi 0,38) mengubah
-    aspek box tegak jadi hampir persegi (w/h 0,57 di piksel -> ~1,0
-    ternormalisasi), sehingga tes tegak is_name_card lolos begitu saja.
-    Tinggi minimal tetap dicek dalam koordinat ternormalisasi (>= 10%)."""
-    if not text or quad is None:
-        return False
-    xs = [float(p[0]) for p in quad]
-    ys = [float(p[1]) for p in quad]
-    qw, qh = max(xs) - min(xs), max(ys) - min(ys)
-    if qh <= 0 or qw >= 0.6 * qh:
-        return False
-    h_norm = (qh / UPSCALE / ch) * (ROI[3] - ROI[1])
-    if h_norm < 0.10:
-        return False
-    if any(k in text for k in _ROLE_WORDS):
-        return True
-    if len(text.strip()) <= 4:
-        return True
-    return False
-
-
-def is_name_card(text, bbox):
-    """True kalau segmen ini kartu nama/peran, bukan dialog.
-
-    Kartu perkenalan di duanju vertikal: nama besar + jabatan kecil di
-    sampingnya (mis. 韩沐宸 / 丰宸集团总裁), ditulis tegak di kiri layar.
-    Ciri: bbox tegak (lebar jauh lebih kecil dari tinggi) DAN teksnya
-    berisi kata jabatan, atau teksnya sangat pendek (nama saja).
-    Dialog sungguhan hampir selalu horizontal, jadi aturan ini aman.
-    """
-    if not text or not bbox:
-        return False
-    x0, y0, x1, y1 = bbox
-    w, h = x1 - x0, y1 - y0
-    if h <= 0 or w >= 0.6 * h or h < 0.10:
-        return False
-    if any(k in text for k in _ROLE_WORDS):
-        return True
-    if len(text.strip()) <= 4:
-        return True
-    return False
-
-
-def drop_name_cards(segs):
-    """Buang segmen kartu nama/peran dari daftar. Return (segs_baru, jumlah)."""
-    kept, dropped = [], 0
-    for s in segs:
-        if is_name_card(s.get("text_zh") or "", s.get("bbox")):
-            dropped += 1
-            continue
-        kept.append(s)
-    return kept, dropped
-
-
-def ocr_chunk(frame_dir, start, dur, out_json, bar=None, stem=""):
-    """OCR satu chunk dari frame JPG hasil cell Extract (disk lokal).
-    Simpan checkpoint, return (segments, detik_ocr). Detail per chunk
-    hanya ke file log (dlog); bar diperbarui live lewat postfix
-    (episode, chunk, segmen, detik)."""
-    frames = sorted(glob.glob(os.path.join(frame_dir, "f_*.jpg")))
-    if not frames:
-        raise RuntimeError(
-            f"frame chunk {start:.0f}s tidak ada di {frame_dir} — "
-            "jalankan cell Extract dulu")
+def ocr_chunk(vid_path, start, dur, out_json, bar=None, stem=""):
+    """Decode rawvideo + OCR satu chunk tanpa tulis JPG (E2/E3/E4)."""
+    w, h = _frame_shape(vid_path)
+    nbytes = w * h * 3
+    cmd = ["ffmpeg", "-v", "error", "-ss", f"{start:.3f}", "-t", f"{dur:.3f}",
+           "-i", vid_path, "-vf", f"fps={FPS}", "-f", "rawvideo",
+           "-pix_fmt", "rgb24", "pipe:1"]
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
     engine = get_engine()
     t0 = time.time()
     parsed = []
-    for i in range(0, len(frames), BATCH_SIZE):
-        batch = frames[i:i + BATCH_SIZE]
-        prepared, keep = [], []
-        for f in batch:
-            arr, w, h, cw, ch, gate = load_crop(f)
-            prepared.append((arr, cw, ch))
-            keep.append((f, w, h, gate))
-        outs = ocr_batch(engine, prepared) if any(k[3] for k in keep) else [("", None)] * len(batch)
-        for (f, w, h, gate), (txt, box) in zip(keep, outs):
-            parsed.append((txt if gate else "", box, w, h))
+    buf = []
+    frame_berteks = 0
+    n_dedupe = 0
+    nframes = 0
+    prev_thumb, prev_out = None, ("", None)
+
+    def flush():
+        nonlocal prev_out
+        if not buf:
+            return
+        # E2: hanya frame yang lolos text gate yang masuk engine(...)
+        gated = [(idx, b) for idx, b in enumerate(buf) if b[5]]
+        outs = [("", None)] * len(buf)
+        if gated:
+            got = ocr_batch(engine, [(b[0], b[1], b[2]) for _, b in gated])
+            for (idx, _), res in zip(gated, got):
+                outs[idx] = res
+        for (_arr, _cw, _ch, fw, fh, gate), (txt, box) in zip(buf, outs):
+            out = (txt if gate else "", box)
+            parsed.append((out[0], out[1], fw, fh))
+            prev_out = out
+        buf.clear()
+
+    try:
+        while True:
+            raw = p.stdout.read(nbytes)
+            if len(raw) < nbytes:
+                break
+            nframes += 1
+            arr, fw, fh, cw, ch, gate, thumb = load_crop(
+                np.frombuffer(raw, np.uint8).reshape(h, w, 3))
+            if gate:
+                frame_berteks += 1
+            if prev_thumb is not None and roi_sama(thumb, prev_thumb):
+                flush()
+                n_dedupe += 1
+                parsed.append((prev_out[0] if gate else "", prev_out[1], fw, fh))
+                continue
+            prev_thumb = thumb
+            buf.append((arr, cw, ch, fw, fh, gate))
+            if len(buf) >= BATCH_SIZE:
+                flush()
+        flush()
+    finally:
+        p.stdout.close()
+        rc = p.wait()
+    if rc != 0:
+        raise RuntimeError(f"ffmpeg decode gagal: {os.path.basename(vid_path)} chunk {start:.0f}s")
     t_ocr = time.time() - t0
 
     segs, cur_text, cur_start, cur_boxes = [], None, None, []
@@ -361,25 +333,26 @@ def ocr_chunk(frame_dir, start, dur, out_json, bar=None, stem=""):
                      "text_zh": cur_text, "bbox": _merge_boxes(cur_boxes)})
 
     segs = [s for s in segs if (s["end"] - s["start"]) >= MIN_DUR]
-    # Kartu nama/peran bukan dialog: buang supaya tidak diterjemah dan
-    # dibakar jadi subtitle (mis. "Presiden Direktur Grup Fengchen 1").
     segs, n_cards = drop_name_cards(segs)
     if n_cards:
         dlog(f"  [ocr] chunk {start:.0f}-{start + dur:.0f}s kartu nama dibuang: {n_cards}")
-    write_json_atomic(out_json, {"start": start, "end": start + dur, "frames": len(frames),
+    write_json_atomic(out_json, {"start": start, "end": start + dur, "frames": nframes,
+                                 "berteks": frame_berteks, "dedupe": n_dedupe,
                                  "fingerprint": fingerprint(), "segments": segs})
-    dlog(f"  [ocr] chunk {start:.0f}-{start + dur:.0f}s frames={len(frames)} segmen={len(segs)} "
-         f"ocr={t_ocr:.1f}s")
+    dlog(f"  [ocr] chunk {start:.0f}-{start + dur:.0f}s frames={nframes} "
+         f"berteks={frame_berteks} dedupe={n_dedupe} segmen={len(segs)} ocr={t_ocr:.1f}s")
     if bar is not None:
         bar.set_postfix_str(f"{stem} chunk {start:.0f}s {len(segs)} segmen {t_ocr:.1f}s")
     return segs, t_ocr
 
 
 def ocr_segments(vid_path, dur, bar=None):
-    """OCR per chunk dari frame hasil cell Extract; chunk selesai dilewati saat resume."""
-    if "frame_dir_for" not in globals():
-        raise RuntimeError(
-            "cell Extract belum dijalankan di sesi ini — jalankan cell Extract dulu")
+    """OCR per chunk langsung dari video (rawvideo pipe); chunk selesai dilewati saat resume."""
+    src_vid = vid_path
+    if "local_episode_path" in globals():
+        cand = local_episode_path(vid_path)
+        if os.path.exists(cand):
+            src_vid = cand
     stem = os.path.splitext(os.path.basename(vid_path))[0]
     cdir = os.path.join(WORK_DIR, "chunks", stem)
     os.makedirs(cdir, exist_ok=True)
@@ -405,8 +378,7 @@ def ocr_segments(vid_path, dur, bar=None):
             except Exception:
                 data = None
         if data is None:
-            got, to = ocr_chunk(frame_dir_for(stem, start), start, cend - start, cpath,
-                                bar=bar, stem=stem)
+            got, to = ocr_chunk(src_vid, start, cend - start, cpath, bar=bar, stem=stem)
             segs.extend(got)
             totals["ocr"] += to
         else:
@@ -420,7 +392,7 @@ def ocr_segments(vid_path, dur, bar=None):
 
 
 def ocr_episode(vid_path, i=None, total=None, bar=None):
-    """OCR satu episode (dipakai cell ini + cell GUI Gradio).
+    """OCR satu episode (dipakai cell ini + cell Whisper paralel + GUI Gradio).
     Return (segs, dur, vw, vh)."""
     stem = os.path.splitext(os.path.basename(vid_path))[0]
     ep_json = os.path.join(PER_EP_DIR, f"{stem}_ocr.json")
@@ -430,8 +402,6 @@ def ocr_episode(vid_path, i=None, total=None, bar=None):
         try:
             with open(ep_json, encoding="utf-8") as f:
                 _old = json.load(f)
-            # Resume per episode: cek fingerprint konfigurasi. Kalau berubah,
-            # hasil lama tidak dipakai — episode diulang dari awal.
             if _old.get("fingerprint") == fingerprint():
                 dlog(f"[ocr] {tag}{stem}: skip (json ada, config sama)")
                 if bar is not None:
@@ -441,6 +411,9 @@ def ocr_episode(vid_path, i=None, total=None, bar=None):
             dlog(f"[ocr] {tag}{stem}: config berubah, ulang OCR")
         except Exception:
             dlog(f"[ocr] {tag}{stem}: json rusak, ulang OCR")
+    check_dir = globals().get("WORK_DIR") or "."
+    if os.path.exists(check_dir) and shutil.disk_usage(check_dir).free / 1e9 < 3.0:
+        raise RuntimeError(f"Disk bebas di {check_dir} < 3 GB — hentikan sebelum OCR {stem}")
     dur, vw, vh = probe(vid_path)
     dlog(f"[ocr] {tag}{stem} | {dur:.1f}s {vw}x{vh}")
     if bar is not None:
@@ -461,14 +434,21 @@ def ocr_episode(vid_path, i=None, total=None, bar=None):
 exts = (".mp4", ".mkv", ".webm", ".mov", ".avi")
 videos = sorted([p for p in glob.glob(os.path.join(EPISODES_DIR, "*")) if p.lower().endswith(exts)],
                 key=natural_key)[:MAX_EPISODES]
-dlog(f"[ocr] {len(videos)} episode (maks {MAX_EPISODES})")
 
 _t_ocr0 = time.time()
 _n_ocr_seg = 0
-_ocr_bar = tqdm(videos, desc="[ocr]", total=len(videos))
-for i, vid_path in enumerate(_ocr_bar, 1):
-    _ocr_bar.set_postfix_str(os.path.basename(vid_path))
-    _segs, _d, _w, _h = ocr_episode(vid_path, i, len(videos), bar=_ocr_bar)
-    _n_ocr_seg += len(_segs)
-
-print(f"[ocr] selesai: {len(videos)} episode, {_n_ocr_seg} segmen, {time.time() - _t_ocr0:.1f} dtk", flush=True)
+if MAX_EPISODES > 0 and globals().get("PARALLEL_OCR_WHISPER", False):
+    dlog(f"[ocr] mode paralel aktif ({len(videos)} episode): dijalankan bersamaan di cell Whisper")
+    _ocr_summary = f"[ocr] mode paralel aktif ({len(videos)} episode): lanjut ke cell Whisper (5b)"
+else:
+    dlog(f"[ocr] {len(videos)} episode (maks {MAX_EPISODES})")
+    _ocr_bar = tqdm(videos, desc="[ocr]", total=len(videos))
+    for i, vid_path in enumerate(_ocr_bar, 1):
+        _ocr_bar.set_postfix_str(os.path.basename(vid_path))
+        _segs, _d, _w, _h = ocr_episode(vid_path, i, len(videos), bar=_ocr_bar)
+        _n_ocr_seg += len(_segs)
+    _dt_ocr = time.time() - _t_ocr0
+    if "STAGE_TIMES" in globals():
+        STAGE_TIMES["ocr"] = _dt_ocr
+    _ocr_summary = f"[ocr] selesai: {len(videos)} episode, {_n_ocr_seg} segmen, {_dt_ocr:.1f} dtk"
+print(_ocr_summary, flush=True)

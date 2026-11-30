@@ -24,92 +24,36 @@ BLUR_MODE). Launch dijaga flag GRADIO_AUTOLAUNCH supaya cell bisa
 di-exec/dites tanpa launch (set GRADIO_AUTOLAUNCH=False sebelum exec).
 """
 
-import glob
 import os
 import shutil
 import threading
-import time
 
-# --- Sanitasi NO_PROXY SEBELUM import gradio ---------------------------
-# httpx (dipakai Gradio saat import) membaca NO_PROXY dan gagal total
-# kalau ada entri IPv6 apa pun — telanjang "::1", "[::1]", maupun bentuk
-# penuh (ada di env beberapa VM/sandbox):
-# httpx.InvalidURL: Invalid port: ':1]'
-# Entri IPv6 dibuang; entri normal dipertahankan. Di Colab biasa
-# ini no-op.
-def _sanitize_no_proxy():
-    for _key in ("NO_PROXY", "no_proxy"):
-        _val = os.environ.get(_key)
-        if not _val:
-            continue
-        _kept = []
-        for _part in _val.split(","):
-            _part = _part.strip()
-            if not _part:
-                continue
-            # IPv6 apa pun (telanjang "::1", "[::1]", maupun bentuk penuh)
-            # membuat httpx 0.29 gagal parse NO_PROXY saat import gradio
-            # ("Invalid port: ':1]'" — "[::1]" dan "[fd8b:...::1]" pun kena).
-            # Buang semua entri ber-":" kecuali host:port biasa
-            # (satu ":" + port angka). Di Colab biasa ini no-op.
-            _pieces = _part.split(":")
-            if len(_pieces) > 2:
-                continue
-            if len(_pieces) == 2 and not _pieces[1].isdigit():
-                continue
-            _kept.append(_part)
-        os.environ[_key] = ",".join(_kept)
-
-
-_sanitize_no_proxy()
+# @include job_state.py
+sanitize_no_proxy()
 
 import gradio as gr
 
-VIDEO_EXTS = (".mp4", ".mkv", ".webm", ".mov", ".avi")
-# Label blur: V0 = tanpa blur (default keputusan operator 2026-11-28).
 BLUR_CHOICES = [
     ("V0 - tanpa blur (paling cepat)", "none"),
     ("Static - 1 band blur", "static"),
     ("Dynamic - box per segmen", "dynamic"),
 ]
 POLL_SECONDS = 2
-# Tahap berurutan per episode (dipakai status + progress).
 STAGES = ["extract", "ocr", "whisper", "translate", "render"]
 
-# ── state job (dibagi thread worker ↔ UI) ──
-_JOB = {
-    "running": False,
-    "stage": "idle",
-    "message": "Belum ada job. Pilih episode lalu tekan Run.",
-    "error": None,
-    "done": False,
-    "episode": None,   # stem episode terakhir yang selesai
-    "srt": None,       # path *_id.srt terakhir
-    "mp4": None,       # path *_id_hardsub.mp4 terakhir
-    "finished": [],    # stem episode yang selesai di job ini
-}
-_JOB_LOCK = threading.Lock()
+_JOB_STATE = JobState()
 
 
 def _set_job(**kw):
-    with _JOB_LOCK:
-        _JOB.update(kw)
+    _JOB_STATE.update(**kw)
 
 
 def _job_snapshot():
-    with _JOB_LOCK:
-        return dict(_JOB)
+    return _JOB_STATE.snapshot()
 
 
 def _list_episodes():
-    """Nama file video di folder episode Drive (EPISODES_DIR)."""
-    try:
-        paths = [p for p in glob.glob(os.path.join(EPISODES_DIR, "*"))
-                 if p.lower().endswith(VIDEO_EXTS)]
-    except Exception:
-        return []
-    paths.sort(key=lambda p: os.path.basename(p).lower())
-    return [os.path.basename(p) for p in paths]
+    return list_video_files(EPISODES_DIR)
 
 
 def _result_paths(stem):
