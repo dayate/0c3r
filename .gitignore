@@ -16,6 +16,7 @@ test/
 
 # Large media files (video input/output)
 *.mp4
+!tests/fixtures/sample_zh.mp4
 
 # Log files
 log.txt
