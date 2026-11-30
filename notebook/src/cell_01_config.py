@@ -154,8 +154,8 @@ def glossary_hash(path=None):
 
 GLOSSARY_NAMES, NAME_OVERRIDES, ROLE_WORDS = load_glossary(GLOSSARY_FILE)
 GLOSSARY_HASH = glossary_hash(GLOSSARY_FILE)
-# API key: pakai Colab Secret "TIPROUTER_API_KEY" / env var, atau tempel di sini
-TIPROUTER_API_KEY = ""   # <-- tempel di sini kalau tidak pakai Colab secret
+# API key hanya dari Colab Secret / env var (lihat _get_secret).
+TIPROUTER_API_KEY = ""   # JANGAN tulis key di sini; pakai Colab Secrets atau env var
 # ===================================================
 
 # --- Terapkan profil (menimpa nilai default di atas) ---
