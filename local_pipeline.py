@@ -224,6 +224,7 @@ LLAMA_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
 LLAMA_MAX_TOKENS = 4096
 GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
 GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-flash-lite-latest"]
+# Domain API resmi memang "ciprouter" walau nama produk TipRouter. Jangan "dikoreksi".
 TIPROUTER_URL = "https://api.ciprouter.com/v1/chat/completions"
 STEP_MODEL = "step-3.7-flash"
 TRANSLATE_CHUNK = 300    # baris per request (satu request per episode kalau <= 300)
