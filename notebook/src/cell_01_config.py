@@ -29,8 +29,7 @@ FPS = 1.0               # semua profil 1,0 fps sejak 2026-11-29 (akurasi OCR
                         # diprioritaskan di atas waktu proses, keputusan
                         # operator; dulu 0,5 fps sejak 2026-11-28, D8 ditutup)
 # Mesin OCR (dari profil, lihat profiles.yaml):
-#   rapidocr3-gpu = RapidOCR 3.x + onnxruntime-gpu, colab/kaggle (tes: 8,4x
-#     lebih cepat dari CPU, 0,62 vs 5,25 dtk/frame, teks identik).
+#   rapidocr3-gpu = RapidOCR 3.x + onnxruntime-gpu, colab/kaggle (angka nyata: lihat docs/PERFORMANCE.md).
 #   rapidocr1-cpu = rapidocr-onnxruntime 1.2.3 CPU, pc/vm/instabox.
 OCR_ENGINE = "rapidocr3-gpu"
 ROI = (0.05, 0.55, 0.95, 0.93)   # (x_min, y_min, x_max, y_max) rasio 0.0 - 1.0
@@ -96,8 +95,9 @@ FONT_NAME = "Noto Sans"
 # (TipRouter, berbayar) -> daftar review. Satu request per episode, cap
 # 300 baris per request (teruji 300/300 di ketiga model; episode lebih
 # panjang dipotong per 300, tiap chunk lewat rantai yang sama). Retry
-# sekali setelah 8 dtk (503/500/timeout); 429 = provider down untuk sisa
-# sesi. Key dari Colab Secrets — tidak pernah ditulis di notebook:
+# sekali setelah 8 dtk (503/500/timeout); 429 = jeda 60 dtk, tiga kali
+# berturut = sisa sesi (mark_429 di cell translate). Key dari Colab Secrets
+# — tidak pernah ditulis di notebook:
 # CF_API_TOKEN (Cloudflare), GEMINI_API_KEY (Google), TIPROUTER_API_KEY
 # (TipRouter, sudah ada). operator yang menambahkan key yang belum ada.
 # URL Llama dibangun dari Colab Secret CF_ACCOUNT_ID (lihat _get_secret di
