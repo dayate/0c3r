@@ -288,3 +288,32 @@ def test_c8_whisper_episode_updates_global_dropped_and_lines(tmp_path):
     assert ns["whisper_episode"](str(vid), 1, 1) is True
     assert ns["DROPPED"]["ep1"] == 0 and ns["LINES"]["ep1"] == 1
 
+
+def test_gemini_dilewati_sekali_tanpa_key(monkeypatch, tmp_path):
+    """C5: tanpa GEMINI_API_KEY, ketiga varian Gemini dilewati dengan satu pesan log."""
+    ns = {"__name__": "__main__"}
+    cfg_txt = expand_includes((SRC / "cell_01_config.py").read_text(encoding="utf-8"), SHARED)
+    cfg_txt = cfg_txt.replace('EPISODES_DIR = "/content/drive/MyDrive/duanju/episodes"', f'EPISODES_DIR = r"{tmp_path}"')
+    cfg_txt = cfg_txt.replace('BASE_OUT_DIR = "/content/drive/MyDrive/duanju/suba_hardsub"', f'BASE_OUT_DIR = r"{tmp_path}"')
+    exec(compile(cfg_txt, "cfg", "exec"), ns)
+    ns["MAX_EPISODES"] = 0
+    _exec_cell("cell_01b_validate.py", ns)
+    _exec_cell("cell_06_translate.py", ns)
+
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("CF_API_TOKEN", raising=False)
+    monkeypatch.delenv("CF_ACCOUNT_ID", raising=False)
+    ns["_get_secret"] = lambda name, fallback="": "" if name in ("GEMINI_API_KEY", "CF_API_TOKEN", "CF_ACCOUNT_ID") else "x"
+    ns["CF_API_URL"] = ""
+    log = []
+    ns["dlog"] = log.append
+    panggil = []
+    ns["_translate_via_api"] = lambda url, key, model, lines, *a, **k: panggil.append(model) or [f"id {i}" for i in range(len(lines))]
+
+    segs = [{"start": 0.1, "end": 1.0, "text_zh": "你好", "text_id": ""}]
+    out_segs, failed = ns["translate_segments"](segs)
+    assert not failed
+    assert out_segs[0]["text_id"] == "id 0"
+    assert sum("Gemini" in l and "dilewati" in l for l in log) == 1
+    assert not any("gemini" in m for m in panggil)
+
