@@ -50,7 +50,13 @@ def drop_name_cards(segs):
 
 
 if "assert_valid_segments" not in globals() or "normalize_segments" not in globals():
-    def _wrap_text(text, max_len=42):
+    MAX_CHARS_PER_LINE = 42
+    MIN_DUR = 0.2
+    MAX_DUR = 7.0
+
+    def _wrap_text(text, max_len=MAX_CHARS_PER_LINE):
+        """Bungkus teks di batas kata jadi baris-baris <= max_len karakter.
+        Teks Mandarin tanpa spasi dibungkus per karakter."""
         text = (text or "").strip()
         if not text:
             return []
@@ -58,6 +64,7 @@ if "assert_valid_segments" not in globals() or "normalize_segments" not in globa
         for word in text.replace("\n", " ").split(" "):
             if not word:
                 continue
+            # Kata yang sendiri lebih panjang dari batas: potong per karakter
             while len(word) > max_len:
                 if cur:
                     lines.append(cur)
@@ -74,14 +81,74 @@ if "assert_valid_segments" not in globals() or "normalize_segments" not in globa
             lines.append(cur)
         return lines
 
+
     def _is_credit_line(text):
         """Kartu kredit (mis. '字幕by索兰娅') bukan dialog — buang.
         Pola sempit: kata '字幕' diikuti 'by' (nama pembuat subtitle)."""
         return "字幕by" in (text or "").lower().replace(" ", "")
 
+
+    def _wrap_field(text, max_len=MAX_CHARS_PER_LINE):
+        """Bungkus teks kalau ada baris > max_len. Teks yang sudah rapi dibiarkan
+        apa adanya supaya normalize_segments idempoten."""
+        txt = (text or "").strip()
+        if not txt:
+            return txt, False
+        lines = txt.split("\n")
+        if len(lines) <= 2 and all(len(l) <= max_len for l in lines):
+            return txt, False
+        return "\n".join(_wrap_text(txt, max_len)), True
+
+
+    def _split_segment(s):
+        """Pecah segmen yang text_id-nya lebih dari 2 baris jadi potongan
+        maksimal 2 baris. Dipandu text_id karena itu yang dirender; durasi
+        dibagi sebanding jumlah karakter, tiap potongan minimal MIN_DUR.
+        text_zh hanya ditempel di potongan pertama (validator tidak mewajibkan
+        text_zh terisi, jadi potongan lain text_zh = "")."""
+        lines = [l for l in (s.get("text_id") or "").split("\n") if l.strip()]
+        if len(lines) <= 2:
+            return [s]
+        groups = [lines[i:i + 2] for i in range(0, len(lines), 2)]
+        start, end = float(s["start"]), float(s["end"])
+        left_dur = end - start
+        left_w = sum(len("".join(g)) or 1 for g in groups)
+        parts, t = [], start
+        for i, g in enumerate(groups):
+            w = len("".join(g)) or 1
+            if i == len(groups) - 1:
+                d = left_dur
+            else:
+                d = left_dur * w / left_w
+                d = max(d, MIN_DUR)
+                d = min(d, left_dur - MIN_DUR * (len(groups) - i - 1))
+            d = max(d, 0.0)
+            parts.append({**s, "start": round(t, 3), "end": round(t + d, 3),
+                          "text_id": "\n".join(g),
+                          "text_zh": (s.get("text_zh") or "") if i == 0 else ""})
+            t += d
+            left_dur -= d
+            left_w -= w
+        return parts
+
+
     def normalize_segments(segs):
-        """Rapikan segmen: potong overlap, bungkus baris > 42 char,
-        pecah segmen yang teksnya tetap > 2 baris. Return (segs, stats)."""
+        """Rapikan segmen supaya lolos validator. Return (segs_baru, stats).
+
+        Aturan:
+        1. Pemecahan dipandu hanya oleh text_id (yang dirender).
+        2. Pecah berulang sampai tiap potongan maksimal 2 baris.
+        3. Durasi dibagi sebanding jumlah karakter, tiap potongan minimal MIN_DUR.
+        4. text_zh hanya di potongan pertama; potongan lain text_zh = "".
+        5. Idempoten: memanggil dua kali memberi hasil yang sama.
+
+        - Urutkan berdasarkan start.
+        - Potong end segmen yang overlap dengan segmen berikutnya
+          (end = start berikutnya - 0,04). Segmen yang setelah dipotong
+          durasinya < 0,2 detik dibuang (biasanya duplikat / fragmen).
+        - Bungkus teks (text_zh dan text_id) ke maks 42 karakter/baris.
+        - Kartu kredit (mis. '字幕by索兰娅') dibuang, bukan dialog.
+        """
         stats = {"trimmed": 0, "dropped": 0, "wrapped": 0, "split": 0}
         ordered = sorted(segs, key=lambda s: (float(s.get("start", 0.0)),
                                               float(s.get("end", 0.0))))
@@ -96,31 +163,16 @@ if "assert_valid_segments" not in globals() or "normalize_segments" not in globa
             if not end > start:
                 stats["dropped"] += 1
                 continue
+            # Bungkus teks dulu supaya panjang baris tidak mempengaruhi durasi
             for key in ("text_zh", "text_id"):
-                txt = (s.get(key) or "").strip()
-                if not txt:
-                    continue
-                lines = _wrap_text(txt)
-                if len(lines) != len(txt.split("\n")) or any(
-                        len(l) > 42 for l in txt.split("\n")):
+                txt, wrapped = _wrap_field(s.get(key))
+                s[key] = txt
+                if wrapped:
                     stats["wrapped"] += 1
-                s[key] = "\n".join(lines)
-            lines_id = (s.get("text_id") or "").split("\n")
-            lines_zh = (s.get("text_zh") or "").split("\n")
-            if len(lines_id) > 2 or len(lines_zh) > 2:
-                mid = start + (end - start) / 2.0
-                first = dict(s)
-                first["end"] = round(mid, 3)
-                first["text_id"] = "\n".join(lines_id[:2])
-                first["text_zh"] = "\n".join(lines_zh[:2])
-                second = dict(s)
-                second["start"] = round(mid, 3)
-                second["text_id"] = "\n".join(lines_id[2:])
-                second["text_zh"] = "\n".join(lines_zh[2:])
-                stats["split"] += 1
-                out.extend([first, second])
-            else:
-                out.append(s)
+            parts = _split_segment(s)
+            stats["split"] += len(parts) - 1
+            out.extend(parts)
+        # Potong overlap: end segmen tidak boleh melewati start segmen berikut
         fixed = []
         for i, s in enumerate(out):
             start = float(s["start"])
@@ -132,17 +184,19 @@ if "assert_valid_segments" not in globals() or "normalize_segments" not in globa
                     s["end"] = round(nxt - 0.04, 3)
                     end = float(s["end"])
                     stats["trimmed"] += 1
-            if end - start < 0.2:
+            if end - start < MIN_DUR:
                 stats["dropped"] += 1
                 continue
-            if end - start > 7.0:
+            if end - start > MAX_DUR:
                 s = dict(s)
-                s["end"] = round(start + 7.0, 3)
+                s["end"] = round(start + MAX_DUR, 3)
                 stats["trimmed"] += 1
             fixed.append(s)
         return fixed, stats
 
+
     def validate_segments(segs, check_id=True):
+        """Return list error (string). Kosong = lolos."""
         errors = []
         prev_end = None
         for idx, s in enumerate(segs):
@@ -154,17 +208,19 @@ if "assert_valid_segments" not in globals() or "normalize_segments" not in globa
             if prev_end is not None and start < prev_end - 0.001:
                 errors.append(f"segmen {idx}: overlap / tidak monoton (start {start} < prev end {prev_end})")
             prev_end = max(prev_end or 0.0, end)
-            if end - start < 0.2 - 1e-6 or end - start > 7.0:
-                errors.append(f"segmen {idx}: durasi {end - start:.2f}s di luar batas wajar")
+            dur = end - start
+            if dur < MIN_DUR - 1e-6 or dur > MAX_DUR:
+                errors.append(f"segmen {idx}: durasi {dur:.2f}s di luar batas wajar")
             for key in ("text_zh", "text_id"):
                 txt = (s.get(key) or "").strip()
                 if not txt:
                     continue
-                if len(txt.split("\n")) > 2:
-                    errors.append(f"segmen {idx} ({key}): lebih dari 2 baris")
-                for line in txt.split("\n"):
-                    if len(line) > 42:
-                        errors.append(f"segmen {idx} ({key}): baris {len(line)} karakter, maks 42")
+                lines = txt.split("\n")
+                if len(lines) > 2:
+                    errors.append(f"segmen {idx} ({key}): {len(lines)} baris, maks 2")
+                for line in lines:
+                    if len(line) > MAX_CHARS_PER_LINE:
+                        errors.append(f"segmen {idx} ({key}): baris {len(line)} karakter, maks {MAX_CHARS_PER_LINE}")
             if check_id:
                 txt_id = (s.get("text_id") or "").strip()
                 zh = (s.get("text_zh") or "").strip()
@@ -173,6 +229,7 @@ if "assert_valid_segments" not in globals() or "normalize_segments" not in globa
                 elif txt_id and has_mandarin(txt_id):
                     errors.append(f"segmen {idx}: SRT ID masih berisi Mandarin")
         return errors
+
 
     def assert_valid_segments(segs, where=""):
         errors = validate_segments(segs)

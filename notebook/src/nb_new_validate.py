@@ -97,16 +97,65 @@ def _is_credit_line(text):
     return "字幕by" in (text or "").lower().replace(" ", "")
 
 
+def _wrap_field(text, max_len=MAX_CHARS_PER_LINE):
+    """Bungkus teks kalau ada baris > max_len. Teks yang sudah rapi dibiarkan
+    apa adanya supaya normalize_segments idempoten."""
+    txt = (text or "").strip()
+    if not txt:
+        return txt, False
+    lines = txt.split("\n")
+    if len(lines) <= 2 and all(len(l) <= max_len for l in lines):
+        return txt, False
+    return "\n".join(_wrap_text(txt, max_len)), True
+
+
+def _split_segment(s):
+    """Pecah segmen yang text_id-nya lebih dari 2 baris jadi potongan
+    maksimal 2 baris. Dipandu text_id karena itu yang dirender; durasi
+    dibagi sebanding jumlah karakter, tiap potongan minimal MIN_DUR.
+    text_zh hanya ditempel di potongan pertama (validator tidak mewajibkan
+    text_zh terisi, jadi potongan lain text_zh = "")."""
+    lines = [l for l in (s.get("text_id") or "").split("\n") if l.strip()]
+    if len(lines) <= 2:
+        return [s]
+    groups = [lines[i:i + 2] for i in range(0, len(lines), 2)]
+    start, end = float(s["start"]), float(s["end"])
+    left_dur = end - start
+    left_w = sum(len("".join(g)) or 1 for g in groups)
+    parts, t = [], start
+    for i, g in enumerate(groups):
+        w = len("".join(g)) or 1
+        if i == len(groups) - 1:
+            d = left_dur
+        else:
+            d = left_dur * w / left_w
+            d = max(d, MIN_DUR)
+            d = min(d, left_dur - MIN_DUR * (len(groups) - i - 1))
+        d = max(d, 0.0)
+        parts.append({**s, "start": round(t, 3), "end": round(t + d, 3),
+                      "text_id": "\n".join(g),
+                      "text_zh": (s.get("text_zh") or "") if i == 0 else ""})
+        t += d
+        left_dur -= d
+        left_w -= w
+    return parts
+
+
 def normalize_segments(segs):
     """Rapikan segmen supaya lolos validator. Return (segs_baru, stats).
+
+    Aturan:
+    1. Pemecahan dipandu hanya oleh text_id (yang dirender).
+    2. Pecah berulang sampai tiap potongan maksimal 2 baris.
+    3. Durasi dibagi sebanding jumlah karakter, tiap potongan minimal MIN_DUR.
+    4. text_zh hanya di potongan pertama; potongan lain text_zh = "".
+    5. Idempoten: memanggil dua kali memberi hasil yang sama.
 
     - Urutkan berdasarkan start.
     - Potong end segmen yang overlap dengan segmen berikutnya
       (end = start berikutnya - 0,04). Segmen yang setelah dipotong
       durasinya < 0,2 detik dibuang (biasanya duplikat / fragmen).
     - Bungkus teks (text_zh dan text_id) ke maks 42 karakter/baris.
-      Kalau setelah dibungkus masih > 2 baris, segmen dipecah jadi
-      dua segmen dengan durasi dibagi dua.
     - Kartu kredit (mis. '字幕by索兰娅') dibuang, bukan dialog.
     """
     stats = {"trimmed": 0, "dropped": 0, "wrapped": 0, "split": 0}
@@ -125,31 +174,13 @@ def normalize_segments(segs):
             continue
         # Bungkus teks dulu supaya panjang baris tidak mempengaruhi durasi
         for key in ("text_zh", "text_id"):
-            txt = (s.get(key) or "").strip()
-            if not txt:
-                continue
-            lines = _wrap_text(txt)
-            if len(lines) != len(txt.split("\n")) or any(
-                    len(l) > MAX_CHARS_PER_LINE for l in txt.split("\n")):
+            txt, wrapped = _wrap_field(s.get(key))
+            s[key] = txt
+            if wrapped:
                 stats["wrapped"] += 1
-            s[key] = "\n".join(lines)
-        # Pecah segmen yang teksnya tetap > 2 baris setelah dibungkus
-        lines_id = (s.get("text_id") or "").split("\n")
-        lines_zh = (s.get("text_zh") or "").split("\n")
-        if len(lines_id) > 2 or len(lines_zh) > 2:
-            mid = start + (end - start) / 2.0
-            first = dict(s)
-            first["end"] = round(mid, 3)
-            first["text_id"] = "\n".join(lines_id[:2])
-            first["text_zh"] = "\n".join(lines_zh[:2])
-            second = dict(s)
-            second["start"] = round(mid, 3)
-            second["text_id"] = "\n".join(lines_id[2:])
-            second["text_zh"] = "\n".join(lines_zh[2:])
-            stats["split"] += 1
-            out.extend([first, second])
-        else:
-            out.append(s)
+        parts = _split_segment(s)
+        stats["split"] += len(parts) - 1
+        out.extend(parts)
     # Potong overlap: end segmen tidak boleh melewati start segmen berikut
     fixed = []
     for i, s in enumerate(out):
