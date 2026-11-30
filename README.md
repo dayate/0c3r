@@ -103,8 +103,9 @@ python notebook\build_colab_nb.py
 ```
 
 Buka `notebook/colab-suba-hardsub-v2.ipynb` di Colab, isi cell konfigurasi (path Drive,
-API key), lalu jalankan cell 4 (OCR) → 4b (Whisper timing + fusi) → 5 (Translate) →
-6 (Blur + Burn). Cell Whisper boleh dilewati kalau hanya butuh SRT OCR kasar, tapi
+API key), lalu jalankan cell 3c (Preflight) → 4 (Extract info) → 5 (OCR) →
+5b (Whisper timing + fusi) → 6 (Translate) → 7 (Render) → 8 (Merge SRT). Cell 9
+dan 10 opsional. Cell Whisper boleh dilewati kalau hanya butuh SRT OCR kasar, tapi
 timing-nya tetap ±1 detik. Tiap tahap menampilkan log sendiri dan boleh diulang
 tanpa mengulang pekerjaan yang sudah selesai.
 
