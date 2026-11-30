@@ -4,9 +4,9 @@ Semua perubahan penting proyek ini, terbaru dulu. Tanggal WIB.
 
 ## 2026-11-30
 
-- **Progress dynamic + log detail pindah ke file (feedback Taufik 30 Nov:
+- **Progress dynamic + log detail pindah ke file (feedback operator 30 Nov:
   bar tqdm sudah terlihat di extract dan OCR, tapi log text per baris masih
-  membanjiri output cell; tanpa VM run — Taufik tes sendiri di Colab)**:
+  membanjiri output cell; tanpa VM run — operator tes sendiri di Colab)**:
   1. **Tampilan notebook = bar + 1 ringkasan**: tiap cell stage kini hanya
      punya SATU `print` (ringkasan akhir, diperkaya hitungan + waktu:
      extract "`N` episode, `X` dtk", OCR "`N` episode, `M` segmen,
@@ -33,7 +33,7 @@ Semua perubahan penting proyek ini, terbaru dulu. Tanggal WIB.
      detail `log.info` per-item hanya masuk `log.txt`; terminal hanya
      menampilkan bar `[episode]` (postfix live per stage + persen ffmpeg)
      + ringkasan per episode (di-`print`) + ringkasan akhir.
-  5. **Temuan kenapa bar Whisper/translate/render tidak terlihat Taufik**:
+  5. **Temuan kenapa bar Whisper/translate/render tidak terlihat operator**:
      bar kelima stage ADA di kode dan jalan (log run 30 Nov membuktikan
      Whisper 10 skip + 5 proses, translate 100% llama, render 5 episode)
      — tapi bar hanya maju per episode, tanpa update di dalam episode.
@@ -49,11 +49,11 @@ Semua perubahan penting proyek ini, terbaru dulu. Tanggal WIB.
     menulis ke file bukan ke stdout, fail-soft tanpa tee). Notebook tetap
     Colab 28 cell, Kaggle 27 cell (tanpa cell baru). **Belum teruji di
     Colab**: bar live + output cell yang bersih — verifikasi di Colab
-    (Taufik).
+    (operator).
 
-- **Loading bar tqdm + log bersih + skip extract (disetujui Taufik
+- **Loading bar tqdm + log bersih + skip extract (disetujui operator
   \"Oke kerjakan pakai tqdm dan skip extract juga sekalian\", 00:35 WIB;
-  tanpa VM run — Taufik tes sendiri di Colab)**:
+  tanpa VM run — operator tes sendiri di Colab)**:
   1. **Loading bar tqdm** (notebook + lokal, paritas): satu bar per stage
      (extract, OCR, Whisper, translate, render) membungkus loop episode,
      `desc` + `total` = jumlah episode, via `from tqdm.auto import tqdm`
@@ -93,12 +93,12 @@ Semua perubahan penting proyek ini, terbaru dulu. Tanggal WIB.
     cell (bar masuk ke dalam cell stage yang sudah ada, tanpa cell baru).
     **Belum teruji di Colab**: bar per stage, log tanpa warning RapidOCR
     dan tanpa ANSI, extract ter-skip untuk episode yang sudah lengkap —
-    verifikasi di Colab (Taufik).
+    verifikasi di Colab (operator).
 
 ## 2026-11-29
 
-- **Batch 4 perubahan + cell debug log (disetujui Taufik "Kerjakan sekarang",
-  18:05 WIB; VM run dibatalkan atas permintaan Taufik 18:08 WIB — dia tes
+- **Batch 4 perubahan + cell debug log (disetujui operator "Kerjakan sekarang",
+  18:05 WIB; VM run dibatalkan atas permintaan operator 18:08 WIB — dia tes
   sendiri di Colab)**:
   1. **Transcribe per interval VAD** (notebook + lokal, paritas):
      `vad_filter=True` DIGANTI `vad_mode: "per-chunk"` di
@@ -118,7 +118,7 @@ Semua perubahan penting proyek ini, terbaru dulu. Tanggal WIB.
      Fingerprint berubah → transcribe ulang penuh di Colab.
   3. **fps OCR 0.5 → 1.0** (`profiles.yaml` colab/kaggle/pc; vm/instabox
      tetap 0.5). Alasan: akurasi OCR diprioritaskan di atas waktu proses
-     (keputusan Taufik). Fingerprint OCR berubah → OCR ulang penuh.
+     (keputusan operator). Fingerprint OCR berubah → OCR ulang penuh.
   4. **Unduh model via Xet, BUKAN hf_transfer**: `hf_transfer` SUDAH
      deprecated di huggingface_hub 2.x — terverifikasi di venv 2026-11-29
      (huggingface_hub 2.5.0: `HF_HUB_ENABLE_HF_TRANSFER` hanya memunculkan
@@ -129,7 +129,7 @@ Semua perubahan penting proyek ini, terbaru dulu. Tanggal WIB.
      lokal; lokal: `requirements-local.txt`). Sumber tetap Hugging Face,
      cache tetap disk lokal; kalau repo belum Xet-backed, unduhan jatuh ke
      jalur biasa. Instruksi awal menyebut hf_transfer, diganti Xet sesuai
-     kata Taufik "hf_transfer atau yg paling cepat dan optimal".
+     kata operator "hf_transfer atau yg paling cepat dan optimal".
   5. **Cell debug log 3c** (`notebook/src/nb_new_debug_log.py`, colab +
      kaggle): tee Python-level `sys.stdout`/`sys.stderr` →
      `BASE_OUT_DIR/log-colab.txt` (Colab:
@@ -145,9 +145,9 @@ Semua perubahan penting proyek ini, terbaru dulu. Tanggal WIB.
     coverage fps 1.0, fingerprint `vad_mode`, model colab large-turbo,
     urutan cell debug). **Belum teruji di Colab**: per-chunk VAD +
     temperature fallback, fps 1.0 + large-turbo, Xet download, cell debug
-    log — verifikasi ep 1 di Colab (Taufik).
+    log — verifikasi ep 1 di Colab (operator).
 
-- **Perbaikan 6 paket pasca-run 3 (disetujui Taufik, dieksekusi + dites + push
+- **Perbaikan 6 paket pasca-run 3 (disetujui operator, dieksekusi + dites + push
   hari yang sama)**:
   1. **Log translate jujur** (notebook + lokal, paritas): log per-rung kini
      mencetak jumlah yang benar-benar tersimpan + sisa baris; kasus
@@ -170,7 +170,7 @@ Semua perubahan penting proyek ini, terbaru dulu. Tanggal WIB.
      dibuang (`NO_SPEECH_MAX`), rangkaian teks ASR sama >=3x berturut-turut
      dibuang kecuali yang pertama (`DROP_REPEAT_ASR=3`, helper
      `drop_repeat_asr()`); semua ikut fingerprint. **VAD + temperature
-     fallback belum teruji di audio duanju** — verifikasi di Colab (Taufik).
+     fallback belum teruji di audio duanju** — verifikasi di Colab (operator).
   6. **Timing OCR dipertahankan saat konflik**: fusi menghitung konflik
      dulu; bila konflik (similarity < 0.5), start/end OCR tidak digeser ke
      word timestamp Whisper; tanpa konflik geseran seperti dulu.
@@ -181,18 +181,18 @@ Semua perubahan penting proyek ini, terbaru dulu. Tanggal WIB.
     kemunculan pertama (bukan 1) — ditulis ulang berbasis grup sebelum tes
     (tes repo sudah mengassert perilaku "simpan pertama saja").
 
-- **Verdict 5 paket (disetujui Taufik 08:52 WIB, dieksekusi + dites + push
+- **Verdict 5 paket (disetujui operator 08:52 WIB, dieksekusi + dites + push
   hari yang sama)**:
   1. **Rantai translate free-first** (notebook + lokal, paritas penuh):
      llama-3.3-70b (Cloudflare, gratis) → gemini-3.5-flash-lite →
      gemini-3.1-flash-lite → gemini-flash-lite-latest (Google, gratis) →
-     step-3.7-flash (CipRouter, berbayar) → daftar review. Satu request per
+     step-3.7-flash (TipRouter, berbayar) → daftar review. Satu request per
      episode, cap 300 baris (teruji 300/300 di ketiga model); retry sekali
      setelah 8 dtk (503/500/timeout); 429 = provider down sisa sesi;
      NAME_OVERRIDES sebelum translate (juga memperbaiki bug lokal "Plague");
      mapping posisional + validasi jumlah; max_tokens llama 4096. Key dari
      Colab Secrets / env: CF_API_TOKEN, GEMINI_API_KEY, TIPROUTER_API_KEY.
-     `CIPROUTER_BATCH=8` / `auto` dihapus dari rantai.
+     `TIPROUTER_BATCH=8` / `auto` dihapus dari rantai.
   2. **Render 1080p**: `OUTPUT_720P` False (notebook + lokal); NVENC
      h264 → HEVC CQ 28; crf default 23 → 26 (`profiles.yaml`); CRF notebook
      kini ikut `profiles.yaml`.
@@ -220,13 +220,13 @@ Semua perubahan penting proyek ini, terbaru dulu. Tanggal WIB.
     **lolos semua**.
   - Catatan: snapshot push tidak bisa menghapus file — `nb_new_tune.py`
     masih ada di GitHub dan harus dihapus manual (web UI / push dari PC).
-    Entri cache basi `"瘟疫": "Plague"` di PC Taufik
+    Entri cache basi `"瘟疫": "Plague"` di PC lokal
     (`work/cache/translate_cache.json`) harus dihapus manual. Render ulang
     tidak terjadi kalau hardsub sudah ada (hapus MP4 lama dulu untuk
     render ulang dengan blur baru).
-- **Translate lokal disamakan dengan Colab (CipRouter-only)**: jalur gratis
+- **Translate lokal disamakan dengan Colab (TipRouter-only)**: jalur gratis
   DeepL → Google → MyMemory dan LLM lama dihapus dari `local_pipeline.py`.
-  Sekarang `ciprouter_translate` → `step-3.7-flash` (batch 8) → `auto`
+  Sekarang `tiprouter_translate` → `step-3.7-flash` (batch 8) → `auto`
   (batch 8) → `auto` per baris, endpoint `api.ciprouter.com`, timeout 120 dtk,
   dengan prompt sistem yang identik dengan `nb_new_translate.py` (termasuk
   override nama). Cache `work/cache/translate_cache.json` +
@@ -242,7 +242,7 @@ Semua perubahan penting proyek ini, terbaru dulu. Tanggal WIB.
 - **Re-scan tanpa PNG**: `rescan_misses()` memakai `grab_frame()` (frame RGB
   dari pipe ffmpeg) — tidak lagi menulis PNG sementara, dan tidak ada lagi
   traceback `load_crop()` karena tipe argumen.
-- Tes `tests/test_render.py` disesuaikan: stub translate = `ciprouter_translate`,
+- Tes `tests/test_render.py` disesuaikan: stub translate = `tiprouter_translate`,
   label `TRANSLATE OK / FALLBACK / FAIL / PASSTHROUGH / NAME OVERRIDE / CLEAN`.
 
 ## 2026-11-28
@@ -265,7 +265,7 @@ Semua perubahan penting proyek ini, terbaru dulu. Tanggal WIB.
 - **Install: onnxruntime-gpu dipasang terakhir** (notebook Colab):
   faster-whisper menarik `onnxruntime` CPU dan pip memasangnya
   belakangan sehingga menimpa file GPU — kedua paket 1.32.0 terpasang
-  tapi CUDA EP tidak terdaftar (ditemukan Taufik di T4, 2026-11-28).
+  tapi CUDA EP tidak terdaftar (ditemukan operator di T4, 2026-11-28).
   Sekarang `onnxruntime-gpu` dipasang ulang paksa di akhir
   (`--force-reinstall --no-deps`), plus assert CUDA EP di cell install
   supaya gagal cepat. Varian Kaggle sudah memasang ORT di langkah
@@ -291,7 +291,7 @@ Semua perubahan penting proyek ini, terbaru dulu. Tanggal WIB.
   dengan `OUTPUT_720P = False`.
 - **Name overrides sebelum translate** (lokal + notebook): 温薏 → Wen Yi,
   韩沐宸 → Han Muchen, 闺蜜 → sahabat — diterapkan di dalam fungsi
-  translate (`ciprouter_translate` / `llm_translate`) supaya semua jalur
+  translate (`tiprouter_translate` / `llm_translate`) supaya semua jalur
   kena; teks asli (`text_zh`) dan cache tidak diubah.
 - **OCR 0,5 fps + Whisper small beam 1** (colab/kaggle, masih tes): ganti
   profil colab/kaggle dari 1 fps + large-v3-turbo beam 5. Perkiraan hemat
@@ -305,9 +305,9 @@ Semua perubahan penting proyek ini, terbaru dulu. Tanggal WIB.
   `static` / `dynamic` / `none`. Default di `profiles.yaml`,
   `nb_new_config.py`, dan `local_pipeline.py` diganti dari `dynamic` ke
   `none` (profil pc tetap `static`). Alasan: V0 tercepat di T4 (32,3 dtk
-  vs static 41,2) dan Taufik menerima trade-off teks Mandarin yang
+  vs static 41,2) dan operator menerima trade-off teks Mandarin yang
   bertabrakan dengan sub ID.
-- **Terjemahan CipRouter** (D1–D4): Google dihapus dari rantai notebook
+- **Terjemahan TipRouter** (D1–D4): Google dihapus dari rantai notebook
   (0/41 dan 0/44 di Colab) dan NLLB dihapus total (D3: kualitas drama
   jelek). Notebook: step-3.7-flash batch 8 dulu, gagal → auto batch 8,
   gagal → auto per baris, gagal → daftar review. Key dari Colab Secrets

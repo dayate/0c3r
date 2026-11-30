@@ -76,7 +76,7 @@ import local_pipeline as lp  # noqa: E402  (butuh BASE_DIR di sys.path dulu)
 import gradio as gr  # noqa: E402
 
 VIDEO_EXTS = (".mp4", ".mkv", ".webm", ".mov", ".avi")
-# Label blur: V0 = tanpa blur (default keputusan Taufik 2026-11-28).
+# Label blur: V0 = tanpa blur (default keputusan operator 2026-11-28).
 BLUR_CHOICES = [
     ("V0 - tanpa blur (paling cepat)", "none"),
     ("Static - 1 band blur", "static"),

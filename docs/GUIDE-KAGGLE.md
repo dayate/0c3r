@@ -8,7 +8,7 @@ dan output semuanya privat — hanya akunmu yang bisa akses.
 - Akun Kaggle (gratis, tanpa kartu kredit)
 - File `kaggle-suba-hardsub-v2.ipynb` (24 cell, sudah disiapkan, profil `kaggle`)
 - 1 episode video untuk tes (mis. `第000001集.mp4`, ~5,7 MB)
-- `TIPROUTER_API_KEY` (wajib untuk translate CipRouter; tanpa ini semua baris masuk daftar review)
+- `TIPROUTER_API_KEY` (wajib untuk translate TipRouter; tanpa ini semua baris masuk daftar review)
 
 ## 0. Sekali saja: verifikasi nomor HP
 

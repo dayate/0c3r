@@ -471,7 +471,7 @@ print("CELL TRANSLATE RENORMALIZE OK")
 # Stub ketiga provider di namespace g, panggil translate_segments langsung.
 _real_llama = g["llama_translate"]
 _real_gemini = g["gemini_translate"]
-_real_ciprouter = g["ciprouter_translate"]
+_real_tiprouter = g["tiprouter_translate"]
 _calls_chain = {"llama": [], "gemini": [], "step": []}
 def _fake_llama_ok(lines):
     _calls_chain["llama"].append(list(lines))
@@ -494,7 +494,7 @@ g["_cache_prov"] = {}
 _calls_chain = {"llama": [], "gemini": [], "step": []}
 g["llama_translate"] = _fake_llama_ok
 g["gemini_translate"] = _fake_gemini_ok
-g["ciprouter_translate"] = _fake_step_ok
+g["tiprouter_translate"] = _fake_step_ok
 _segs_c = [{"start": 0.5, "end": 1.5, "text_zh": "你好"},
            {"start": 2.0, "end": 2.8, "text_zh": "再见"}]
 _buf_tr = _io_cap.StringIO()
@@ -513,7 +513,7 @@ g["_cache_prov"] = {}
 _calls_chain = {"llama": [], "gemini": [], "step": []}
 g["llama_translate"] = _fake_none_lines
 g["gemini_translate"] = _fake_gemini_ok
-g["ciprouter_translate"] = _fake_step_ok
+g["tiprouter_translate"] = _fake_step_ok
 _segs_c2, _failed_c2 = g["translate_segments"]([{"start": 0.5, "end": 1.5, "text_zh": "你好"}])
 assert _failed_c2 == [] and _segs_c2[0]["text_id"] == "Halo"
 assert g["_cache_prov"].get("你好") == "gemini-3.5-flash-lite", g["_cache_prov"]
@@ -525,7 +525,7 @@ g["_cache_prov"] = {}
 _calls_chain = {"llama": [], "gemini": [], "step": []}
 g["llama_translate"] = _fake_none_lines
 g["gemini_translate"] = _fake_none_gemini
-g["ciprouter_translate"] = _fake_step_ok
+g["tiprouter_translate"] = _fake_step_ok
 _segs_c3, _failed_c3 = g["translate_segments"]([{"start": 0.5, "end": 1.5, "text_zh": "你好"}])
 assert _failed_c3 == [] and _segs_c3[0]["text_id"] == "Halo"
 assert g["_cache_prov"].get("你好") == "step", g["_cache_prov"]
@@ -536,7 +536,7 @@ g["_cache"] = {}
 g["_cache_prov"] = {}
 g["llama_translate"] = lambda lines: None
 g["gemini_translate"] = lambda lines, model: None
-g["ciprouter_translate"] = lambda lines, model: None
+g["tiprouter_translate"] = lambda lines, model: None
 _segs_c4, _failed_c4 = g["translate_segments"]([{"start": 0.5, "end": 1.5, "text_zh": "你好"}])
 assert len(_failed_c4) == 1 and _failed_c4[0]["text_zh"] == "你好", _failed_c4
 assert _segs_c4[0]["text_id"] == "", _segs_c4
@@ -549,7 +549,7 @@ def _fake_llama_mismatch(lines):
     return ["Halo"]  # 1 baris untuk 2 baris masuk -> tidak cocok
 g["llama_translate"] = _fake_llama_mismatch
 g["gemini_translate"] = _fake_gemini_ok
-g["ciprouter_translate"] = _fake_step_ok
+g["tiprouter_translate"] = _fake_step_ok
 _segs_c5, _failed_c5 = g["translate_segments"]([{"start": 0.5, "end": 1.5, "text_zh": "你好"},
                                                 {"start": 2.0, "end": 2.8, "text_zh": "再见"}])
 assert _failed_c5 == [], _failed_c5
@@ -557,8 +557,8 @@ assert [_s["text_id"] for _s in _segs_c5] == ["Halo", "Sampai jumpa"], _segs_c5
 assert g["_cache_prov"].get("你好") == "gemini-3.5-flash-lite", g["_cache_prov"]
 assert _calls_chain["gemini"] == [("gemini-3.5-flash-lite", ["你好", "再见"])], _calls_chain
 # Kembalikan provider asli supaya tes berikut memakai fungsi nyata.
-g["llama_translate"], g["gemini_translate"], g["ciprouter_translate"] = (
-    _real_llama, _real_gemini, _real_ciprouter)
+g["llama_translate"], g["gemini_translate"], g["tiprouter_translate"] = (
+    _real_llama, _real_gemini, _real_tiprouter)
 print("CELL TRANSLATE CHAIN OK")
 
 # Cap 300: episode 305 baris dipotong jadi 2 request (300 + 5), hasil disambung urut.
@@ -570,17 +570,17 @@ def _fake_llama_all(lines):
     return ["OK"] * len(lines)
 g["llama_translate"] = _fake_llama_all
 g["gemini_translate"] = _fake_gemini_ok
-g["ciprouter_translate"] = _fake_step_ok
+g["tiprouter_translate"] = _fake_step_ok
 _segs_big = [{"start": float(i), "end": float(i) + 0.5, "text_zh": f"你好{i}"} for i in range(305)]
 _segs_big, _failed_big = g["translate_segments"](_segs_big)
 assert _failed_big == [], _failed_big
 assert [len(c) for c in _calls_chain["llama"]] == [300, 5], _calls_chain
 assert len(_segs_big) == 305 and all(s["text_id"] == "OK" for s in _segs_big)
-g["llama_translate"], g["gemini_translate"], g["ciprouter_translate"] = (
-    _real_llama, _real_gemini, _real_ciprouter)
+g["llama_translate"], g["gemini_translate"], g["tiprouter_translate"] = (
+    _real_llama, _real_gemini, _real_tiprouter)
 print("CELL TRANSLATE CHUNK 300 OK")
 
-# Override nama: teks ZH yang dikirim ke CipRouter sudah diganti
+# Override nama: teks ZH yang dikirim ke TipRouter sudah diganti
 # (韩沐宸 -> Han Muchen) sebelum request — cek payload-nya langsung
 # dengan stub urlopen + key env palsu.
 import urllib.request as _urlreq
@@ -598,7 +598,7 @@ _real_key = os.environ.get("TIPROUTER_API_KEY")
 os.environ["TIPROUTER_API_KEY"] = "test-key"
 try:
     _urlreq.urlopen = _fake_urlopen
-    _out_ovr = _real_ciprouter(["韩沐宸你好"], "step-3.7-flash")
+    _out_ovr = _real_tiprouter(["韩沐宸你好"], "step-3.7-flash")
 finally:
     _urlreq.urlopen = _real_urlopen
     if _real_key is None:
@@ -841,7 +841,7 @@ for _prof, _out in (("colab", "colab-suba-hardsub-v2.ipynb"),
     _install_src = next(s for s in _srcs if "pip install" in s)
     assert "rapidocr" in _install_src and "rapidocr-onnxruntime" not in _install_src, _install_src
     assert "onnxruntime-gpu" in _install_src, _install_src
-    # CipRouter (2026-11-28): NLLB dihapus total — transformers +
+    # TipRouter (2026-11-28): NLLB dihapus total — transformers +
     # sentencepiece tidak boleh ada di install cell; config harus
     # menyebut model primer step-3.7-flash.
     assert "transformers" not in _install_src and "sentencepiece" not in _install_src, _install_src

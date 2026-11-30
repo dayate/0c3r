@@ -22,7 +22,7 @@ MAX_EPISODES = 200
 # --- Parameter OCR ---
 FPS = 1.0               # semua profil 1,0 fps sejak 2026-11-29 (akurasi OCR
                         # diprioritaskan di atas waktu proses, keputusan
-                        # Taufik; dulu 0,5 fps sejak 2026-11-28, D8 ditutup)
+                        # operator; dulu 0,5 fps sejak 2026-11-28, D8 ditutup)
 # Mesin OCR (dari profil, lihat profiles.yaml):
 #   rapidocr3-gpu = RapidOCR 3.x + onnxruntime-gpu, colab/kaggle (tes: 8,4x
 #     lebih cepat dari CPU, 0,62 vs 5,25 dtk/frame, teks identik).
@@ -61,7 +61,7 @@ RESCAN_MIN_DUR = 0.2    # segmen Whisper-only lebih pendek dari ini tidak di-res
 # "none"    = tanpa blur (V0) — subtitle ID dibakar apa adanya, paling cepat
 # "static"  = 1 band vertikal FIXED + time-gate (blur hanya nyala saat ada teks) -> murah
 # "dynamic" = box per segmen (tinggi dikunci ke band) -> presisi, tapi N crop+blur+overlay
-# Default none (V0) sejak 2026-11-28, keputusan Taufik setelah perbandingan
+# Default none (V0) sejak 2026-11-28, keputusan operator setelah perbandingan
 # V0/static/box: V0 tercepat (32,3 dtk vs static 41,2 di T4) dan teks Mandarin
 # yang bertabrakan dengan sub ID diterima sebagai trade-off.
 BLUR_MODE = "none"
@@ -82,13 +82,13 @@ FONT_NAME = "Noto Sans"
 # --- Parameter Translate (rantai free-first, verdict 2026-11-29) ---
 # Rantai: llama-3.3-70b (Cloudflare, gratis) -> Gemini 3.5-flash-lite ->
 # 3.1-flash-lite -> flash-lite-latest (Google, gratis) -> step-3.7-flash
-# (CipRouter, berbayar) -> daftar review. Satu request per episode, cap
+# (TipRouter, berbayar) -> daftar review. Satu request per episode, cap
 # 300 baris per request (teruji 300/300 di ketiga model; episode lebih
 # panjang dipotong per 300, tiap chunk lewat rantai yang sama). Retry
 # sekali setelah 8 dtk (503/500/timeout); 429 = provider down untuk sisa
 # sesi. Key dari Colab Secrets — tidak pernah ditulis di notebook:
 # CF_API_TOKEN (Cloudflare), GEMINI_API_KEY (Google), TIPROUTER_API_KEY
-# (CipRouter, sudah ada). Taufik yang menambahkan key yang belum ada.
+# (TipRouter, sudah ada). operator yang menambahkan key yang belum ada.
 # URL Llama dibangun dari Colab Secret CF_ACCOUNT_ID (lihat _get_secret di
 # bawah) — account ID tidak ditulis di repo.
 CF_API_URL = ""
@@ -96,7 +96,7 @@ LLAMA_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
 LLAMA_MAX_TOKENS = 4096
 GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
 GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-flash-lite-latest"]
-CIPROUTER_URL = "https://api.ciprouter.com/v1/chat/completions"
+TIPROUTER_URL = "https://api.ciprouter.com/v1/chat/completions"
 STEP_MODEL = "step-3.7-flash"
 TRANSLATE_CHUNK = 300    # baris per request (satu request per episode kalau <= 300)
 TRANSLATE_TIMEOUT = 120  # detik per request

@@ -32,7 +32,7 @@ defaults:
   max_width: 1080
   batch_size: 8
   min_dur: 0.35
-  blur_mode: none         # default V0 sejak 2026-11-28 (keputusan Taufik)
+  blur_mode: none         # default V0 sejak 2026-11-28 (keputusan operator)
   blur_radius: 20
   blur_time_pad: 0.4
   always_blur: true
@@ -78,7 +78,7 @@ profiles:
 
   pc:
     platform: local
-    note: "PC Taufik (i5-3550, tanpa GPU). OCR 1,0 fps + Whisper small, jalan paralel."
+    note: "PC lokal (i5-3550, tanpa GPU). OCR 1,0 fps + Whisper small, jalan paralel."
     episodes_dir: input
     base_out_dir: output
     fps: 1.0

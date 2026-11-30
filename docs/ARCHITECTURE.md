@@ -22,7 +22,7 @@ Logika produk tinggal di paket Python `suba/`; notebook (jika disediakan) hanya 
 - **Colab T4:** inferensi Whisper dan OCR yang berat, serta tahapan lain yang memerlukan GPU.
 - **Sinkronisasi:** CLI mengirim input yang diperlukan dan menerima hasil/checkpoint per chunk. `/content` Colab dianggap penyimpanan sementara; checkpoint yang dibutuhkan untuk resume harus disalin ke job lokal atau lokasi persisten yang dipilih pengguna.
 - **Softsub URL:** coba dari lokal terlebih dahulu untuk menghindari ketergantungan pada IP egress Colab. Ini tidak menjamin berhasil; bila diblokir, sediakan input subtitle lokal atau lanjutkan dengan file sumber yang pengguna miliki.
-- Rahasia provider LLM (CipRouter) tidak boleh ditulis ke manifest/log, notebook output, atau argumen CLI yang dapat terekam. Kirim teks subtitle ke API eksternal hanya dengan konfigurasi provider yang disadari pengguna.
+- Rahasia provider LLM (TipRouter) tidak boleh ditulis ke manifest/log, notebook output, atau argumen CLI yang dapat terekam. Kirim teks subtitle ke API eksternal hanya dengan konfigurasi provider yang disadari pengguna.
 
 ## 3. Jalur 1 — Softsub
 

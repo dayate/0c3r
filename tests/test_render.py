@@ -3,7 +3,7 @@ import json, os, subprocess, sys, tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import local_pipeline as lp
-_real_llm_translate = lp.ciprouter_translate  # simpan sebelum tes-tes di bawah men-stub-nya
+_real_llm_translate = lp.tiprouter_translate  # simpan sebelum tes-tes di bawah men-stub-nya
 _real_llama_translate = lp.llama_translate
 _real_gemini_translate = lp.gemini_translate
 
@@ -50,7 +50,7 @@ fc2, _ = lp.build_blur(segs, band, 640, 360, "static")
 assert "enable=" in fc2
 print("FILTER OK")
 
-# --- translate: LLM CipRouter (sama dengan Colab), batch step ---
+# --- translate: LLM TipRouter (sama dengan Colab), batch step ---
 lp.TR_CACHE_PATH = os.path.join(td, "cache.json")
 lp._cache.clear()
 lp._cache_prov.clear()
@@ -101,7 +101,7 @@ lp.gemini_translate = lambda lines, model: (calls_s.append(model), None)[1]
 def fake_step_last(lines, model):
     calls_s.append("step")
     return ["Tes" for _ in lines]
-lp.ciprouter_translate = fake_step_last
+lp.tiprouter_translate = fake_step_last
 segs_s = [{"text_zh": "测试"}]
 segs_s, failed_s = lp.translate_segments(segs_s)
 assert failed_s == [], failed_s
@@ -115,7 +115,7 @@ lp._cache.clear()
 lp._cache_prov.clear()
 lp.llama_translate = lambda lines: None
 lp.gemini_translate = lambda lines, model: None
-lp.ciprouter_translate = lambda lines, model: None
+lp.tiprouter_translate = lambda lines, model: None
 segs4 = [{"text_zh": "你好"}]
 segs4, failed4 = lp.translate_segments(segs4)
 assert len(failed4) == 1 and failed4[0]["text_zh"] == "你好", failed4
@@ -142,7 +142,7 @@ def _step_rec(lines, model):
 
 lp.llama_translate = _llama_rec
 lp.gemini_translate = _gemini_rec
-lp.ciprouter_translate = _step_rec
+lp.tiprouter_translate = _step_rec
 segs_p = [{"text_zh": "ALSURR 120."}, {"text_zh": "你好"}]
 segs_p, failed_p = lp.translate_segments(segs_p)
 assert len(failed_p) == 1 and failed_p[0]["text_zh"] == "你好", failed_p
@@ -303,7 +303,7 @@ assert "Han Muchen" in _seen2["data"] and "韩沐宸" not in _seen2["data"], _se
 _seen_payload = json.loads(_seen2["data"])
 assert _seen_payload["model"] == lp.STEP_MODEL, _seen_payload
 assert _seen_payload["temperature"] == 0, _seen_payload
-assert _seen_payload["messages"][0]["content"] == lp.CIPROUTER_SYSTEM, _seen_payload
+assert _seen_payload["messages"][0]["content"] == lp.TIPROUTER_SYSTEM, _seen_payload
 assert "1. 韩沐宸你好" not in _seen_payload["messages"][1]["content"], _seen_payload
 assert "1. Han Muchen你好" in _seen_payload["messages"][1]["content"], _seen_payload
 assert lp.apply_name_overrides("温薏和闺蜜") == "Wen Yi和sahabat"
@@ -312,7 +312,7 @@ print("TRANSLATE NAME OVERRIDE OK")
 
 # --- translate: 429 -> provider down sisa sesi (circuit breaker) ---
 # Kembalikan provider asli (tes sebelumnya men-stub semuanya).
-lp.llama_translate, lp.gemini_translate, lp.ciprouter_translate = (
+lp.llama_translate, lp.gemini_translate, lp.tiprouter_translate = (
     _real_llama_translate, _real_gemini_translate, _real_llm_translate)
 import urllib.error as _urlerr_lp
 _calls429 = {"n": 0}
@@ -375,7 +375,7 @@ lp._cache.clear()
 lp._cache_prov.clear()
 lp.llama_translate = lambda lines: None
 lp.gemini_translate = lambda lines, model: None
-lp.ciprouter_translate = lambda lines, model: ['"Sudah dipikirkan dengan baik"']
+lp.tiprouter_translate = lambda lines, model: ['"Sudah dipikirkan dengan baik"']
 segs5 = [{"text_zh": "我想好了"}]
 segs5, failed5 = lp.translate_segments(segs5)
 assert failed5 == [], failed5

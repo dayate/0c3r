@@ -15,7 +15,7 @@ Metode cepat (2026-11-28): frame dibaca sebagai rawvideo dari pipe, jadi tidak
 ada PNG sementara di disk; frame yang ROI-nya identik dengan frame sebelumnya
 tidak di-OCR ulang. Translate = sama persis dengan Colab (2026-11-29): rantai
 free-first llama (Cloudflare) -> Gemini 3.5 -> 3.1 -> latest (Google) ->
-step-3.7-flash (CipRouter) -> review — baris yang gagal membuat episode
+step-3.7-flash (TipRouter) -> review — baris yang gagal membuat episode
 berhenti + review.json (SRT ID tetap tidak boleh berisi baris Mandarin).
 
 Whisper HANYA untuk timing, jadi model kecil ("small", beam 1/greedy) cukup —
@@ -29,7 +29,7 @@ Kerja  : ./work/frames|chunks|cache   Log: ./log.txt
 Env:
   CF_API_TOKEN     (llama, Cloudflare — gratis; tanpa ini rung llama dilewati)
   GEMINI_API_KEY   (Gemini, Google — gratis; tanpa ini rung Gemini dilewati)
-  TIPROUTER_API_KEY  (step, CipRouter — berbayar; tanpa ini semua baris masuk review.json)
+  TIPROUTER_API_KEY  (step, TipRouter — berbayar; tanpa ini semua baris masuk review.json)
 
 Contoh:  .venv\\Scripts\\python.exe local_pipeline.py --limit 1
          .venv\\Scripts\\python.exe local_pipeline.py --profile vm --limit 1
@@ -210,7 +210,7 @@ FONT_NAME = "Arial"
 # Translate = sama persis dengan Colab (nb_new_config.py + nb_new_translate.py):
 # Rantai free-first (verdict 2026-11-29): llama (Cloudflare, gratis) ->
 # Gemini 3.5-flash-lite -> 3.1-flash-lite -> flash-lite-latest (Google,
-# gratis) -> step-3.7-flash (CipRouter, berbayar) -> daftar review.
+# gratis) -> step-3.7-flash (TipRouter, berbayar) -> daftar review.
 # Satu request per episode, cap 300 baris (teruji 300/300 di ketiga model).
 # Retry sekali setelah 8 dtk (503/500/timeout); 429 = provider down sisa sesi.
 # Key dari env: CF_API_TOKEN, GEMINI_API_KEY, TIPROUTER_API_KEY.
@@ -224,7 +224,7 @@ LLAMA_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
 LLAMA_MAX_TOKENS = 4096
 GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
 GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-flash-lite-latest"]
-CIPROUTER_URL = "https://api.ciprouter.com/v1/chat/completions"
+TIPROUTER_URL = "https://api.ciprouter.com/v1/chat/completions"
 STEP_MODEL = "step-3.7-flash"
 TRANSLATE_CHUNK = 300    # baris per request (satu request per episode kalau <= 300)
 TRANSLATE_TIMEOUT = 120  # detik per request
@@ -1273,7 +1273,7 @@ def _translate_via_api(url, key, model, lines, timeout, max_tokens=None, down_ke
     user = "Terjemahkan baris-baris ini:\n" + "\n".join(
         f"{n}. {s}" for n, s in enumerate(lines, 1))
     payload = {"model": model,
-               "messages": [{"role": "system", "content": CIPROUTER_SYSTEM},
+               "messages": [{"role": "system", "content": TIPROUTER_SYSTEM},
                             {"role": "user", "content": user}],
                "temperature": 0}
     if max_tokens:
@@ -1363,17 +1363,17 @@ def gemini_translate(lines, model):
                               TRANSLATE_TIMEOUT, down_key=model)
 
 
-def ciprouter_translate(lines, model):
-    """CipRouter API (berbayar). Rung terakhir rantai free-first.
+def tiprouter_translate(lines, model):
+    """TipRouter API (berbayar). Rung terakhir rantai free-first.
     Key dari env TIPROUTER_API_KEY."""
-    global _CIPROUTER_KEY_WARNED
+    global _TIPROUTER_KEY_WARNED
     key = (os.environ.get("TIPROUTER_API_KEY") or "").strip()
     if not key:
-        if not _CIPROUTER_KEY_WARNED:
-            log.warning("[tr] CipRouter: TIPROUTER_API_KEY tidak ada")
-            _CIPROUTER_KEY_WARNED = True
+        if not _TIPROUTER_KEY_WARNED:
+            log.warning("[tr] TipRouter: TIPROUTER_API_KEY tidak ada")
+            _TIPROUTER_KEY_WARNED = True
         return None
-    return _translate_via_api(CIPROUTER_URL, key, model, lines,
+    return _translate_via_api(TIPROUTER_URL, key, model, lines,
                               TRANSLATE_TIMEOUT, down_key="step")
 
 
@@ -1389,14 +1389,14 @@ def apply_name_overrides(text):
 
 # Prompt = salinan persis dari Colab (nb_new_translate.py). Prompt sistem
 # yang sama dipakai ketiga provider — jangan bikin prompt baru per provider.
-CIPROUTER_SYSTEM = (
+TIPROUTER_SYSTEM = (
     "Kamu penerjemah subtitle drama Mandarin ke bahasa Indonesia. "
     "Terjemahkan tiap baris ke bahasa Indonesia natural untuk subtitle, "
     "jaga nama orang (韩沐宸=Han Muchen, 温薏=Wen Yi) dan 闺蜜=sahabat. "
     "Jawab HANYA dengan daftar bernomor, satu terjemahan per baris, "
     "tanpa penjelasan."
 )
-_CIPROUTER_KEY_WARNED = False  # True sesudah peringatan key hilang dicetak sekali
+_TIPROUTER_KEY_WARNED = False  # True sesudah peringatan key hilang dicetak sekali
 _CF_KEY_WARNED = False
 _GEMINI_KEY_WARNED = False
 _DOWN_PROVIDERS = set()  # model yang kena 429, jangan diulang sisa sesi
@@ -1514,8 +1514,8 @@ def translate_segments(segs):
     # Rung 2: Gemini, model per model (kuota per model terpisah).
     for _m in GEMINI_MODELS:
         _run_rung(lambda chunk, _m=_m: gemini_translate(chunk, _m), _m)
-    # Rung 3: step (CipRouter, berbayar) — benteng terakhir.
-    _run_rung(lambda chunk: ciprouter_translate(chunk, STEP_MODEL), "step")
+    # Rung 3: step (TipRouter, berbayar) — benteng terakhir.
+    _run_rung(lambda chunk: tiprouter_translate(chunk, STEP_MODEL), "step")
 
     for s in segs:
         zh = (s.get("text_zh") or "").strip()

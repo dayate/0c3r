@@ -13,7 +13,7 @@
 #   (2026-11-28): faster-whisper menarik onnxruntime CPU, dan pip
 #   memasangnya belakangan sehingga menimpa file GPU — hasilnya kedua
 #   paket 1.32.0 terpasang tapi CUDA EP tidak terdaftar (tes manual
-#   Taufik di T4). Pasang ulang paksa di akhir memastikan file GPU
+#   operator di T4). Pasang ulang paksa di akhir memastikan file GPU
 #   yang menang; assert di bawah gagal cepat kalau masih CPU.
 # - gradio==6.32.0: GUI cell 10 (bukan ipywidgets lagi — cell Tuning
 #   dihapus 2026-11-29). Dipasang di baris pertama supaya

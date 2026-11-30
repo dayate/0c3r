@@ -185,7 +185,7 @@ if "assert_valid_segments" not in globals() or "normalize_segments" not in globa
 # Rantai free-first (verdict 2026-11-29, teruji 29 Nov 2026):
 #   llama-3.3-70b (Cloudflare, gratis) -> Gemini 3.5-flash-lite ->
 #   3.1-flash-lite -> flash-lite-latest (Google, gratis) ->
-#   step-3.7-flash (CipRouter, berbayar) -> daftar review.
+#   step-3.7-flash (TipRouter, berbayar) -> daftar review.
 # Satu request per episode, cap 300 baris per request (TRANSLATE_CHUNK);
 # episode lebih panjang dipotong per 300, tiap chunk lewat rantai yang
 # sama, hasil disambung urut. Retry sekali setelah 8 dtk untuk
@@ -200,7 +200,7 @@ if "assert_valid_segments" not in globals() or "normalize_segments" not in globa
 # 5,8 dtk, step 41,5 dtk — titik jebol tidak ketemu sampai 300).
 # Key dari Colab Secrets — tidak pernah ditulis di notebook:
 # CF_API_TOKEN, GEMINI_API_KEY, TIPROUTER_API_KEY.
-_CIPROUTER_SYSTEM = (
+_TIPROUTER_SYSTEM = (
     "Kamu penerjemah subtitle drama Mandarin ke bahasa Indonesia. "
     "Terjemahkan tiap baris ke bahasa Indonesia natural untuk subtitle, "
     "jaga nama orang (韩沐宸=Han Muchen, 温薏=Wen Yi) dan 闺蜜=sahabat. "
@@ -209,7 +209,7 @@ _CIPROUTER_SYSTEM = (
 )
 # Prompt sistem yang sama dipakai ketiga provider (terverifikasi di
 # benchmark 44/150/300 baris) — jangan bikin prompt baru per provider.
-_CIPROUTER_KEY_WARNED = False  # True sesudah peringatan key hilang dicetak sekali
+_TIPROUTER_KEY_WARNED = False  # True sesudah peringatan key hilang dicetak sekali
 _CF_KEY_WARNED = False
 _GEMINI_KEY_WARNED = False
 _DOWN_PROVIDERS = set()  # model yang kena 429, jangan diulang sisa sesi
@@ -255,7 +255,7 @@ def _translate_via_api(url, key, model, lines, timeout, max_tokens=None, down_ke
     user = "Terjemahkan baris-baris ini:\n" + "\n".join(
         f"{n}. {s}" for n, s in enumerate(lines, 1))
     payload = {"model": model,
-               "messages": [{"role": "system", "content": _CIPROUTER_SYSTEM},
+               "messages": [{"role": "system", "content": _TIPROUTER_SYSTEM},
                             {"role": "user", "content": user}],
                "temperature": 0}
     if max_tokens:
@@ -316,7 +316,7 @@ def _translate_via_api(url, key, model, lines, timeout, max_tokens=None, down_ke
 def llama_translate(lines):
     """Cloudflare Workers AI, llama-3.3-70b-instruct-fp8-fast (gratis).
     Rung 1 rantai free-first. Key dari Colab Secrets CF_API_TOKEN —
-    kalau tidak ada, provider dilewati dengan pesan jelas (Taufik yang
+    kalau tidak ada, provider dilewati dengan pesan jelas (operator yang
     menambahkan key-nya di Colab Secrets)."""
     global _CF_KEY_WARNED
     key = _get_secret("CF_API_TOKEN")
@@ -333,7 +333,7 @@ def llama_translate(lines):
 def gemini_translate(lines, model):
     """Google Gemini, model flash-lite (gratis). Rung 2 rantai free-first.
     Key dari Colab Secrets GEMINI_API_KEY — kalau tidak ada, provider
-    dilewati dengan pesan jelas (Taufik yang menambahkan key-nya)."""
+    dilewati dengan pesan jelas (operator yang menambahkan key-nya)."""
     global _GEMINI_KEY_WARNED
     key = _get_secret("GEMINI_API_KEY")
     if not key:
@@ -346,17 +346,17 @@ def gemini_translate(lines, model):
                               TRANSLATE_TIMEOUT, down_key=model)
 
 
-def ciprouter_translate(lines, model):
-    """CipRouter API (berbayar). Rung terakhir rantai free-first.
+def tiprouter_translate(lines, model):
+    """TipRouter API (berbayar). Rung terakhir rantai free-first.
     Key dari Colab Secrets TIPROUTER_API_KEY."""
-    global _CIPROUTER_KEY_WARNED
+    global _TIPROUTER_KEY_WARNED
     key = _get_secret("TIPROUTER_API_KEY")
     if not key:
-        if not _CIPROUTER_KEY_WARNED:
-            dlog("  [tr] CipRouter: TIPROUTER_API_KEY tidak ada di Colab Secrets")
-            _CIPROUTER_KEY_WARNED = True
+        if not _TIPROUTER_KEY_WARNED:
+            dlog("  [tr] TipRouter: TIPROUTER_API_KEY tidak ada di Colab Secrets")
+            _TIPROUTER_KEY_WARNED = True
         return None
-    return _translate_via_api(CIPROUTER_URL, key, model, lines,
+    return _translate_via_api(TIPROUTER_URL, key, model, lines,
                               TRANSLATE_TIMEOUT, down_key="step")
 
 
@@ -457,8 +457,8 @@ def translate_segments(segs, bar=None, stem=""):
     # Rung 2: Gemini, model per model (kuota per model terpisah).
     for _m in GEMINI_MODELS:
         _run_rung(lambda chunk, _m=_m: gemini_translate(chunk, _m), _m)
-    # Rung 3: step (CipRouter, berbayar) — benteng terakhir.
-    _run_rung(lambda chunk: ciprouter_translate(chunk, STEP_MODEL), "step")
+    # Rung 3: step (TipRouter, berbayar) — benteng terakhir.
+    _run_rung(lambda chunk: tiprouter_translate(chunk, STEP_MODEL), "step")
 
     for s in segs:
         zh = (s.get("text_zh") or "").strip()

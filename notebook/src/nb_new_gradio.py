@@ -66,7 +66,7 @@ _sanitize_no_proxy()
 import gradio as gr
 
 VIDEO_EXTS = (".mp4", ".mkv", ".webm", ".mov", ".avi")
-# Label blur: V0 = tanpa blur (default keputusan Taufik 2026-11-28).
+# Label blur: V0 = tanpa blur (default keputusan operator 2026-11-28).
 BLUR_CHOICES = [
     ("V0 - tanpa blur (paling cepat)", "none"),
     ("Static - 1 band blur", "static"),
