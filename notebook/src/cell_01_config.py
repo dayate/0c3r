@@ -77,10 +77,10 @@ BLUR_MAX_SEGMENTS = 120 # batas segmen untuk mode dynamic; di atas ini jatuh ke 
 OUTPUT_720P = False     # output ukuran asli (1080p), keputusan 2026-11-29:
                         # Colab HEVC CQ 28, lokal H.264 CRF 26; 720p lama
                         # (sisi panjang 1280) sudah digantikan output native
-VIDEO_CODEC = "h264"    # pilihan: h264 (aman di Android/WA), hevc
-NVENC_CQ = None         # None = otomatis (21 untuk h264, 24 untuk hevc) agar kualitas sama dengan input
+VIDEO_CODEC = "hevc"    # pilihan: hevc (sesuai riset & input HEVC), h264 (kompatibilitas WA/Android)
+NVENC_CQ = None         # None = otomatis (28 untuk hevc, 24 untuk h264) sesuai riset kualitas-ukuran
 BITRATE_FACTOR = 0      # 0 = mode kualitas konstan CQ/CRF (tanpa batas bitrate); >0 = batasi target bitrate
-CRF = 23                # fallback libx264 (Colab tanpa NVENC); profiles.yaml dapat menimpa
+CRF = 26                # fallback libx264 (lokal/Colab tanpa NVENC); profiles.yaml dapat menimpa
 BLUR_RADIUS = 20        # 12 terlalu lemah: glyph putih di latar gelap masih
                         # kelihatan sebagai bercak; 20 + power 3 menghilangkannya
 BLUR_TIME_PAD = 0.4     # dynamic: jendela blur diperlebar ±0.4 detik supaya

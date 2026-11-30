@@ -235,6 +235,7 @@ def test_render_constant_quality_default_no_bitrate_cap(monkeypatch, tmp_path):
     _exec_cell("cell_07_render.py", ns)
 
     assert ns["BITRATE_FACTOR"] == 0
+    assert ns["CRF"] == 26
     cmds = []
     ns["has_nvenc"] = lambda: True
     ns["probe"] = lambda p: (1.0, 640, 360)
@@ -249,10 +250,11 @@ def test_render_constant_quality_default_no_bitrate_cap(monkeypatch, tmp_path):
     vid.write_bytes(b"src")
     out = tmp_path / "out.mp4"
     enc, _ = ns["render_hardsub"](str(vid), str(out), [{"start": 0.1, "end": 0.9, "text_zh": "你好", "text_id": "Halo"}], 640, 360, mode="none")
-    assert enc == "h264_nvenc"
-    assert "-cq" in cmds[0] and "21" in cmds[0]
-    assert "-rc" in cmds[0] and "vbr" in cmds[0]
+    assert enc == "hevc_nvenc"
+    assert "-preset" in cmds[0] and "p5" in cmds[0]
+    assert "-cq" in cmds[0] and "28" in cmds[0]
     assert "-maxrate" not in cmds[0]
+    assert "-b:v" not in cmds[0]
 
 
 def test_c8_whisper_episode_updates_global_dropped_and_lines(tmp_path):

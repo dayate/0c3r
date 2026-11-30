@@ -851,8 +851,9 @@ for _prof, _out in (("colab", "colab-suba-hardsub-v2.ipynb"),
     # NVENC preset p5 (2026-11-28), bukan p6.
     assert any('"-preset", "p5"' in s for s in _srcs), "preset NVENC harus p5"
     assert not any('"p6"' in s for s in _srcs), "preset p6 tidak boleh tersisa"
-    # H264 default (E6): codec aman Android/WA + bitrate factor.
-    assert any('"h264_nvenc"' in s for s in _srcs), "NVENC harus dukung h264"
+    # Riset render PDF: default hevc_nvenc + CQ 28 + BITRATE_FACTOR (0 = CQ murni).
+    assert any('"hevc_nvenc"' in s for s in _srcs), "NVENC harus dukung hevc"
+    assert any('"h264_nvenc"' in s for s in _srcs), "NVENC harus dukung h264 sebagai opsi"
     assert any('"BITRATE_FACTOR"' in s or "BITRATE_FACTOR" in s for s in _srcs), "BITRATE_FACTOR hilang"
     # Cell debug log 3c (2026-11-29): tee stdout/stderr -> log-colab.txt,
     # ada di kedua profil, SETELAH validator dan SEBELUM stage cells.

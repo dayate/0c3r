@@ -274,10 +274,10 @@ def render_hardsub(vid_path, out_mp4, segs, vw, vh, mode=None, bar=None, stem=""
         cmd = ["ffmpeg", "-y", "-v", "error", "-i", vid_path, "-vf", vf, "-map", "0:v:0",
                "-map", "0:a?", "-c:a", "copy"]
 
-    codec = str(globals().get("VIDEO_CODEC", "h264")).lower()
+    codec = str(globals().get("VIDEO_CODEC", "hevc")).lower()
     bfactor = float(globals().get("BITRATE_FACTOR", 0) or 0)
     cq_cfg = globals().get("NVENC_CQ", None)
-    cq = int(cq_cfg) if cq_cfg is not None else (24 if codec == "hevc" else 21)
+    cq = int(cq_cfg) if cq_cfg is not None else (28 if codec == "hevc" else 24)
 
     variants = []
     if bfactor > 0:
@@ -291,15 +291,11 @@ def render_hardsub(vid_path, out_mp4, segs, vw, vh, mode=None, bar=None, stem=""
             variants.append(["-c:v", nv_enc, "-preset", "p5", "-rc", "vbr", "-cq", str(cq)] + br_flags)
         variants.append(["-c:v", "libx264", "-preset", "veryfast", "-crf", str(CRF)] + br_flags)
     else:
-        # Mode kualitas konstan (default): jaga kualitas output tetap setara input,
-        # tanpa membatasi bitrate agar adegan detail tidak pecah.
+        # Mode kualitas konstan sesuai riset: hevc_nvenc p5 CQ 28 (~20.6 MB/ep)
+        # atau libx264 veryfast CRF 26 (~16.7 MB/ep), tanpa paksaan -b:v 0 / cap bitrate.
         if use_nvenc:
-            if codec == "hevc":
-                variants.append(["-c:v", "hevc_nvenc", "-preset", "p5", "-rc", "vbr",
-                                 "-cq", str(cq), "-b:v", "0"])
-            else:
-                variants.append(["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr",
-                                 "-cq", str(cq), "-b:v", "0", "-profile:v", "high"])
+            nv_enc = "hevc_nvenc" if codec == "hevc" else "h264_nvenc"
+            variants.append(["-c:v", nv_enc, "-preset", "p5", "-cq", str(cq)])
         variants.append(["-c:v", "libx264", "-preset", "veryfast", "-crf", str(CRF)])
 
     for enc in variants:
