@@ -1,0 +1,7 @@
+pytest==8.*
+pyyaml
+numpy
+pillow
+tqdm
+gradio
+
