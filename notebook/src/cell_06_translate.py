@@ -86,8 +86,8 @@ def _translate_via_api(url, key, model, lines, timeout, max_tokens=None, down_ke
     TIDAK menggagalkan episode — pemanggil mencoba provider berikut,
     lalu menulis barisnya ke review.
     Retry sekali setelah TRANSLATE_RETRY_DELAY detik untuk 503/500/
-    timeout; 429 menandai down_key down untuk sisa sesi (circuit breaker,
-    jangan diulang di chunk berikut)."""
+    timeout; 429 memanggil mark_429(down_key): jeda 60 dtk, tiga kali
+    berturut = sisa sesi."""
     if down_key and is_down(down_key):
         return None
     if not key:
