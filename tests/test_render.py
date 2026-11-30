@@ -474,64 +474,60 @@ assert _n_rep == 3, (_n_rep, _kept)
 assert [s["text"] for s in _kept] == ["我只想要把你弄得很快", "换一句", "换一句", "别的"], _kept
 print("LOCAL DROP REPEAT ASR OK")
 
-# --- filter no_speech: segmen ASR dengan no_speech_prob > 0.5 dibuang ---
-# _transcribe_chunk kini memanggil get_speech_timestamps dulu (per-chunk
-# VAD, 2026-11-29); WAV tes berupa nada konstan yang VAD asli anggap
-# sunyi -> stub VAD mengembalikan 1 interval selebar audio supaya stub
-# model tetap terpanggil. Stub dipulihkan setelah tes per-chunk di bawah.
-import faster_whisper.vad as _fw_vad
-_orig_gst = _fw_vad.get_speech_timestamps
-_fw_vad.get_speech_timestamps = lambda audio, vad_options=None, sampling_rate=16000: [
-    {"start": 0, "end": len(audio)}]
-import wave as _wave, struct as _struct
-_nswav = os.path.join(td, "nospeech.wav")
-with _wave.open(_nswav, "wb") as _wf:
-    _wf.setnchannels(1); _wf.setsampwidth(2); _wf.setframerate(16000)
-    _wf.writeframes(_struct.pack("<16000h", *([1000] * 16000)))
-class _NsModel:
-    def transcribe(self, audio, **kw):
-        assert kw.get("vad_filter") is False, kw
-        assert kw.get("temperature") == [0.0, 0.2, 0.4], kw
-        class _S:
-            def __init__(self, s, e, txt, nsp):
-                self.start, self.end, self.text = s, e, txt
-                self.words = []
-                self.avg_logprob = -0.1
-                self.no_speech_prob = nsp
-        return [_S(0.0, 1.0, "你好", 0.9), _S(1.0, 2.0, "再见", 0.4)], {}
-lp._cpu_model = None  # pastikan stub dipakai, bukan model CPU fallback
-_ns = lp._transcribe_chunk(_NsModel(), _nswav, 0.0, 1.0)
-assert len(_ns) == 1 and _ns[0]["text"] == "再见", _ns
-assert _ns[0]["no_speech_prob"] == 0.4, _ns
-print("LOCAL NO SPEECH FILTER OK")
+def test_local_whisper_vad_filters(tmp_path):
+    """Filter no_speech & per-chunk VAD lokal (butuh faster_whisper)."""
+    import pytest
+    _fw_vad = pytest.importorskip("faster_whisper.vad")
+    _orig_gst = _fw_vad.get_speech_timestamps
+    try:
+        _fw_vad.get_speech_timestamps = lambda audio, vad_options=None, sampling_rate=16000: [
+            {"start": 0, "end": len(audio)}]
+        import wave as _wave, struct as _struct
+        _nswav = str(tmp_path / "nospeech.wav")
+        with _wave.open(_nswav, "wb") as _wf:
+            _wf.setnchannels(1); _wf.setsampwidth(2); _wf.setframerate(16000)
+            _wf.writeframes(_struct.pack("<16000h", *([1000] * 16000)))
+        class _NsModel:
+            def transcribe(self, audio, **kw):
+                assert kw.get("vad_filter") is False, kw
+                assert kw.get("temperature") == [0.0, 0.2, 0.4], kw
+                class _S:
+                    def __init__(self, s, e, txt, nsp):
+                        self.start, self.end, self.text = s, e, txt
+                        self.words = []
+                        self.avg_logprob = -0.1
+                        self.no_speech_prob = nsp
+                return [_S(0.0, 1.0, "你好", 0.9), _S(1.0, 2.0, "再见", 0.4)], {}
+        lp._cpu_model = None
+        _ns = lp._transcribe_chunk(_NsModel(), _nswav, 0.0, 1.0)
+        assert len(_ns) == 1 and _ns[0]["text"] == "再见", _ns
+        assert _ns[0]["no_speech_prob"] == 0.4, _ns
 
-# --- per-chunk VAD: tiap interval VAD di-transcribe terpisah (vad_filter
-# False), timestamp di-offset ke waktu video; model tidak pernah mendengar
-# audio gabungan (monster 24 dtk run 4 tidak bisa terbentuk). ---
-_fw_vad.get_speech_timestamps = lambda audio, vad_options=None, sampling_rate=16000: [
-    {"start": 0, "end": 8000}, {"start": 8000, "end": 16000}]
-class _ChunkModel:
-    def __init__(self):
-        self.calls = []
-    def transcribe(self, audio, **kw):
-        assert kw.get("vad_filter") is False, kw
-        self.calls.append(len(audio))
-        class _S:
-            def __init__(self, s, e, txt):
-                self.start, self.end, self.text = s, e, txt
-                self.words = []
-                self.avg_logprob = -0.1
-                self.no_speech_prob = 0.0
-        return [_S(0.0, len(audio) / 16000.0, "halo")], {}
-_cm = _ChunkModel()
-lp._cpu_model = None
-_pc = lp._transcribe_chunk(_cm, _nswav, 0.0, 1.0)
-assert _cm.calls == [8000, 8000], _cm.calls
-assert len(_pc) == 2, _pc
-assert _pc[0]["start"] == 0.0 and _pc[0]["end"] == 0.5, _pc
-assert _pc[1]["start"] == 0.5 and _pc[1]["end"] == 1.0, _pc
-_fw_vad.get_speech_timestamps = _orig_gst  # pulihkan VAD asli
-print("LOCAL PER-CHUNK VAD OK")
+        _fw_vad.get_speech_timestamps = lambda audio, vad_options=None, sampling_rate=16000: [
+            {"start": 0, "end": 8000}, {"start": 8000, "end": 16000}]
+        class _ChunkModel:
+            def __init__(self):
+                self.calls = []
+            def transcribe(self, audio, **kw):
+                assert kw.get("vad_filter") is False, kw
+                self.calls.append(len(audio))
+                class _S:
+                    def __init__(self, s, e, txt):
+                        self.start, self.end, self.text = s, e, txt
+                        self.words = []
+                        self.avg_logprob = -0.1
+                        self.no_speech_prob = 0.0
+                return [_S(0.0, len(audio) / 16000.0, "halo")], {}
+        _cm = _ChunkModel()
+        lp._cpu_model = None
+        _pc = lp._transcribe_chunk(_cm, _nswav, 0.0, 1.0)
+        assert _cm.calls == [8000, 8000], _cm.calls
+        assert len(_pc) == 2, _pc
+        assert _pc[0]["start"] == 0.0 and _pc[0]["end"] == 0.5, _pc
+        assert _pc[1]["start"] == 0.5 and _pc[1]["end"] == 1.0, _pc
+    finally:
+        _fw_vad.get_speech_timestamps = _orig_gst
+        lp._cpu_model = None
 
 # --- paralel: OCR + Whisper jalan berbarengan, bukan antre ---
 import time as _time
