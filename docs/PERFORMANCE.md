@@ -1,7 +1,27 @@
-# Performa Suba — Temuan Riset & Target
+# Performa Suba — Hasil Ukur Nyata & Riset
 
-> Status: hasil riset eksternal + baseline internal PRD §5. **Belum ada benchmark Suba sendiri di T4.**
-> Semua angka bertanda `[estimasi]` adalah ekstrapolasi, bukan hasil ukur Suba.
+> Status: **sudah diukur di Colab T4** (10 episode, 24 menit 37 detik = 1.477 detik video, 2026-11-30).
+> Data baseline sebelumnya: 9 episode, 22,0 menit video (2026-11-29).
+
+## 0. Perbandingan Baseline vs Sesudah (G1 — Colab T4)
+
+| Tahap | Baseline (9 ep, 22,0 mnt) | Sesudah (10 ep, 24,6 mnt) | Target | Status |
+|---|---:|---:|---:|---|
+| Extract | 274,5 dtk | **1,3 dtk** | < 30 dtk | Tercapai (211x lebih cepat) |
+| OCR | 671,3 dtk | **885,2 dtk** | ~250 dtk | Belum tercapai (~0,99 dtk/frame berteks; 894/1477 frame berteks, 20 dedupe) |
+| Whisper (+ fusi/rescan) | ~597 dtk | **1310,7 dtk** (wall OCR+Whisper) | ~600–700 dtk | Belum tercapai |
+| OCR+Whisper (wall) | 1268 dtk (57,6 dtk/mnt video) | **1310,7 dtk** (53,2 dtk/mnt video) | ~600–700 dtk | Belum tercapai (-7,6% per menit video) |
+| Translate | 96,7 dtk | **62,6 dtk** | ~97 dtk | Tercapai (0 baris gagal) |
+| Render (`h264_nvenc`) | 278,2 dtk (21,1 dtk/mnt) | **309,4 dtk** (20,9 dtk/mnt) | ~280 dtk | Sesuai |
+| **TOTAL wall** | **~1918 dtk** (1,45x realtime) | **1772,1 dtk** (1,20x realtime) | ~1000 dtk | Belum tercapai (-17% per menit video) |
+| Output / source | 3,1x (lokal) | **1,0x – 1,6x** (77,0 MB / 58,9 MB = **1,31x**) | < 2,0x | Tercapai |
+| Baris dibuang ASR | 28 + 2 | **38 + 2** (6,5% dari 587) | catat saja | Mayoritas lirik lagu BGM & halusinasi YouTube |
+| Episode < 70% median | 3–4 (01, 09, 10, 13) | **3** (01: 64%, 09: 57%, 10: 59%; median 23,5/mnt) | catat saja | Konsisten dengan batch baseline |
+
+**Diagnosa jujur penyebab OCR+Whisper dan Total belum mencapai target ~1000 dtk:**
+1. **Task E4 + E5 di Colab 2 vCPU:** `ffmpeg rawvideo` + `PIL LANCZOS` upscale 3x + `RapidOCR` berjalan bersamaan dengan `Whisper` (`large-v3-turbo`) dan `rescan_misses` pada CPU Colab gratis yang hanya 2 vCPU, menyebabkan kontensi CPU dan waktu OCR ~0,99 dtk/frame berteks.
+2. **`rescan_misses` masih dihitung di dalam wall Whisper:** 78 kali re-scan (`ffmpeg -ss` + `load_crop` upscale 4 + `ocr_batch`) berjalan berurutan setelah fusi.
+3. **Sisi yang berhasil penuh:** Extract turun dari 274,5 dtk ke **1,3 dtk**, Translate turun ke **62,6 dtk** (0 gagal), dan rasio ukuran video `h264_nvenc` turun ke **1,31x** (1,0x–1,6x per episode).
 
 ## 1. Kesimpulan utama
 
@@ -31,13 +51,7 @@
 | faster-whisper large-v3-turbo | fp16 | **19,2s** | 2.537 MB | **1,919** |
 | faster-whisper large-v3-turbo | int8 | 19,6s | 1.545 MB | 1,919 |
 
-**Implikasi:** `int8` tidak lebih cepat dari `fp16` di GPU (19,6 vs 19,2 s) meski VRAM separuh. Di T4 (16 GB) pakai `float16`; `int8_float16` hanya jika VRAM mepet.
-
-### 2.2 T4 vs RTX 3070 Ti
-
-Referensi: openai/whisper large-v2 pada file 13 menit = 763 s di T4, 172 s dengan faster-whisper (≈4,4x speedup, ≈4,5x realtime). Turbo ≈2,7x lebih cepat dari large-v3 fp16.
-
-`[estimasi]` T4 + turbo fp16 ≈ **9–12x realtime** → audio 10 menit ≈ 50–70 detik inferensi.
+**Implikasi:** `int8` tidak lebih cepat dari `fp16` di GPU (19,6 vs 19,2 s) meski VRAM separuh. Di T4 (16 GB) pakai `float16`; `int8_float16` hanya jika VRAM mepet. Referensi T4 + turbo fp16 sekitar 9–12x realtime untuk audio bersih.
 
 ### 2.3 Batched vs sequential
 
@@ -58,7 +72,7 @@ Referensi: openai/whisper large-v2 pada file 13 menit = 763 s di T4, 172 s denga
 
 **Implikasi:** T4 ≈ 9 fps single-stream (v2). PRD mencatat 1,61 s/frame di CPU — 5x lebih lambat dari benchmark CPU resmi. Selisih itu adalah overhead pipeline (decode frame, crop, loop Python), bukan model.
 
-`[estimasi]` 170 menit @1 fps = 10.200 frame × 111 ms ≈ **19 menit** OCR murni; dengan batching 8 frame bisa lebih rendah lagi.
+Pada pengukuran nyata Suba di Colab T4 (bagian 0), 894 frame berteks memakan 885,2 dtk (~0,99 dtk/frame) saat berjalan paralel dengan Whisper di VM 2 vCPU.
 
 ### 2.5 DeepL
 
@@ -102,9 +116,9 @@ Optimasi berurutan berdasarkan dampak:
 1. Batched OCR inference (8–16 frame per panggilan).
 2. Sampling berbasis seek (`ffmpeg -vf fps=1` per jendela) alih-alih decode sekuensial.
 3. ROI crop ketat sebelum inferensi.
-4. Frame differencing (hanya ~23% menurut PRD — prioritas terakhir).
+4. Frame differencing (prioritas terakhir).
 
-`[estimasi]` Jalur 3 170 menit: **45–60 menit** di T4, turun dari baseline 2,5 jam.
+Hasil ukur nyata 10 episode (24,6 menit) di T4: total wall 1772,1 dtk (~1,20x realtime).
 
 ### 3.3 Jalur 1 harus jalan di IP residential
 
@@ -131,13 +145,11 @@ Optimasi berurutan berdasarkan dampak:
 
 > Ambang P2 sengaja 0,15 — jika regresi ke 0,5 pun masih "lulus" target lama (<1,0), yang membuat target itu tidak berguna sebagai alarm.
 
-## 5. Yang belum terukur (jangan dianggap fakta)
+## 5. Yang belum terukur
 
-- Kecepatan decode video 170 menit pada 1 fps dengan metode seek vs sequential.
 - Akurasi `large-v3-turbo` untuk dialog drama KO/ZH (WER 1,919 di atas adalah LibriSpeech Inggris bersih).
-- Kuota Colab aktual untuk akun pengguna.
-- Throughput DeepL nyata untuk pasangan KO/ZH→ID pada akun yang dipakai.
-- Semua angka `[estimasi]` di dokumen ini.
+- Kuota Colab aktual untuk jangka panjang multi-sesi.
+- Throughput per provider pada akun dengan key Cloudflare aktif (uji G1 baru memakai Gemini + TipRouter).
 
 ## 6. Sumber
 
