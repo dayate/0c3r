@@ -70,6 +70,8 @@ def main():
                     help="profil notebook (colab/kaggle)")
     ap.add_argument("--out", default=None,
                     help="file .ipynb hasil (default per profil)")
+    ap.add_argument("--check", action="store_true",
+                    help="verifikasi notebook target sudah sinkron tanpa menulis ulang")
     args = ap.parse_args()
 
     profiles = load_profiles()
@@ -158,8 +160,21 @@ def main():
         "nbformat_minor": 0,
     }
 
-    with open(out, "w", encoding="utf-8") as f:
-        json.dump(nb, f, ensure_ascii=False, indent=1)
+    rendered = json.dumps(nb, ensure_ascii=False, indent=1, sort_keys=False) + "\n"
+    if args.check:
+        try:
+            existing = Path(out).read_bytes().decode("utf-8")
+        except OSError:
+            existing = None
+        if existing != rendered:
+            flag = " --profile kaggle" if args.profile == "kaggle" else ""
+            print(f"notebook tidak sinkron: jalankan python notebook/build_colab_nb.py{flag}")
+            raise SystemExit(1)
+        print("sinkron", out, len(cells), "cells", "| profil:", args.profile)
+        return
+
+    with open(out, "w", encoding="utf-8", newline="\n") as f:
+        f.write(rendered)
     print("tulis", out, len(cells), "cells", "| profil:", args.profile)
 
 

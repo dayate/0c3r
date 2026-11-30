@@ -8,3 +8,4 @@ Reproduksi lokal dengan .venv-ci (pytest, pyyaml, numpy, pillow, tqdm, gradio):
 - ERROR collecting tests/test_render.py (line 482: import faster_whisper.vad as _fw_vad)
 - Catatan: kedua file juga memuat pengujian lanjutan di bawah baris 281/482; karena eksekusi berjalan di level modul saat pytest mengoleksi file, ImportError menghentikan koleksi seluruh test.
 - Catatan tambahan untuk S1-03: notebook/build_colab_nb.py belum memakai newline="\n" dan belum punya opsi --check.
+
