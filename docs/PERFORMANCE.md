@@ -23,6 +23,26 @@
 2. **`rescan_misses` masih dihitung di dalam wall Whisper:** 78 kali re-scan (`ffmpeg -ss` + `load_crop` upscale 4 + `ocr_batch`) berjalan berurutan setelah fusi.
 3. **Sisi yang berhasil penuh:** Extract turun dari 274,5 dtk ke **1,3 dtk**, Translate turun ke **62,6 dtk** (0 gagal), sedangkan ukuran output kecil di run pertama (`1,27x`) ternyata mengorbankan kualitas gambar (sudah diperbaiki ke mode CQ konstan di `f622b2c`).
 
+## Paralel vs berurutan (2026-12-01)
+
+Pengukuran lanjutan di Colab T4 setelah `S4-01` (timer `rescan` + `fusi` dipisah dari `whisper`), `S4-02` (filter noise pendek), dan kembalinya default render `hevc_nvenc -preset p5 -cq 28` (`a3b574e`):
+- Batch paralel (`PARALLEL_OCR_WHISPER = True`): Episode `01–10` (`1.478,0 dtk` = `24,63 menit`, `856` frame berteks, `75` segmen rescan).
+- Batch berurutan (`PARALLEL_OCR_WHISPER = False`): Episode `11–15` (`603,1 dtk` = `10,05 menit`, `347` frame berteks, `34` segmen rescan; Ep `01–10` dilewati checkpoint).
+
+| Tahap | Baseline lama (9 ep, 22,0 mnt) | Paralel (Ep 01–10, 24,63 mnt) | Berurutan (Ep 11–15, 10,05 mnt) |
+|---|---:|---:|---:|
+| **OCR** | 671,3 dtk | 915,2 dtk (**37,2 dtk/mnt**) | 317,5 dtk (**31,6 dtk/mnt**) |
+| **Whisper (tanpa rescan)** | ~597 dtk | 933,6 dtk wall (overlap OCR; **37,9 dtk/mnt**) | **86,6 dtk** (**8,6 dtk/mnt**) |
+| **Rescan** | — (tergabung di Whisper) | 420,1 dtk (`75` segmen; **17,1 dtk/mnt**) | 179,0 dtk (`34` segmen; **17,8 dtk/mnt**) |
+| **OCR + Whisper + Rescan wall** | 1.268 dtk (57,6 dtk/mnt) | **1.353,7 dtk** (**55,0 dtk/mnt**) | 583,1 dtk (`317,5 + 265,6`; **58,0 dtk/mnt**) |
+| **OCR + Whisper (tanpa rescan)** | — | **933,6 dtk** (**37,9 dtk/mnt**) | 404,1 dtk (`317,5 + 86,6`; **40,2 dtk/mnt**) |
+| **Render (`hevc_nvenc CQ 28`)** | 278,2 dtk (HEVC) | 330,1 dtk (`10` ep; Ep 1 `21,6 MB` = `3,8x`, merged `254,8 MB`) | 134,8 dtk (`5` ep; `3,6x–4,3x` source) |
+| **Total wall batch** | ~1.918 dtk | **1.915,4 dtk** (`10` ep, `1,30x` realtime) | `873,0 dtk` (`5` ep proses + `10` ep skip) |
+
+**Keputusan `PARALLEL_OCR_WHISPER = True`:** walau OCR murni lebih cepat ~15% saat berurutan (`31,6` vs `37,2 dtk/mnt` karena 2 vCPU tidak berebut thread), `Whisper` di GPU T4 hanya membutuhkan **`8,6 dtk/mnt`**, sehingga menjalankannya paralel di balik OCR tetap lebih cepat secara wall total (**`55,0` vs `58,0 dtk/mnt`** dengan rescan; **`37,9` vs `40,2 dtk/mnt`** tanpa rescan).
+
+**Diagnosa jujur bottleneck menuju target ~1.000 dtk:** total wall `1.915,4 dtk` pada batch 10 episode tidak lagi disebabkan oleh Whisper (`~8,6 dtk/mnt`, hanya ~9% dari waktu OCR+Whisper+Rescan), melainkan oleh **`OCR` (`915,2 dtk` = `37,2 dtk/mnt`)** dan **`rescan` (`420,1 dtk` = `17,1 dtk/mnt`, ~`5,6 dtk` per panggilan `ffmpeg -ss` + 4x OCR)** yang bersama-sama memakan >85% waktu pra-translate. Kandidat tiket optimasi berikutnya adalah mengganti resize `LANCZOS` ke `BILINEAR` di gate/upscale OCR serta mengoptimalkan atau mem-batch pemanggilan frame `rescan_misses`. Status `S3-03` (uji putar file `hevc_nvenc CQ 28` di pemutar bawaan Android dan kompresi WhatsApp) belum dicatat pada perangkat fisik.
+
 ## 1. Kesimpulan utama
 
 1. **Kecepatan Whisper bukan risiko utama — sejak profil 2026-11-27, Whisper memakai `small` + beam 1 di profil CPU (pc/vm/instabox) dan `large-v3-turbo` + beam 5 di profil GPU (colab/kaggle), karena hanya untuk timing, bukan transkrip utama.** Model `small` ~4-6x lebih cepat dari `large-v3-turbo` di CPU; risiko sebenarnya ada di *overhead di sekitar model*: alokasi VM Colab, cold download model, upload/download file.

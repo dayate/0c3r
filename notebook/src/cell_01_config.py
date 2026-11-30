@@ -44,7 +44,7 @@ MIN_DUR = 0.35          # segmen lebih pendek dari ini dibuang
 TEXT_GATE = True        # skip frame tanpa teks putih terang (hemat ~70% OCR)
 TEXT_GATE_MIN_BRIGHT = 0.05
 FRAME_DEDUPE_THRESHOLD = 2.0  # ambang selisih piksel ROI grayscale 64x16 untuk dedupe
-PARALLEL_OCR_WHISPER = True   # jalankan OCR dan Whisper bersamaan per episode
+PARALLEL_OCR_WHISPER = True   # Colab 2 vCPU terukur: paralel 55,0 vs berurutan 58,0 dtk/mnt (lihat docs/PERFORMANCE.md)
 CHUNK_SECONDS = 600     # checkpoint OCR per chunk, aman di-interrupt
 
 # --- Parameter Whisper (timing) ---
