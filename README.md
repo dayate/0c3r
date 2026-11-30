@@ -100,3 +100,5 @@ tanpa mengulang pekerjaan yang sudah selesai.
 - Resume per episode sekarang memeriksa fingerprint konfigurasi (FPS, ROI,
   confidence, upscale, lebar maks, gate). Kalau konfigurasi berubah, episode
   itu diulang, bukan dipakai hasil lamanya.
+
+Lisensi: MIT. Lihat file LICENSE.
