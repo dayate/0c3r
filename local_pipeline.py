@@ -214,7 +214,12 @@ FONT_NAME = "Arial"
 # Satu request per episode, cap 300 baris (teruji 300/300 di ketiga model).
 # Retry sekali setelah 8 dtk (503/500/timeout); 429 = provider down sisa sesi.
 # Key dari env: CF_API_TOKEN, GEMINI_API_KEY, TIPROUTER_API_KEY.
-CF_API_URL = "https://api.cloudflare.com/client/v4/accounts/3f99d4c18e8d1ac8cee12b43dadec7f3/ai/v1/chat/completions"
+# URL Llama dibangun dari env CF_ACCOUNT_ID — account ID tidak ditulis di repo.
+CF_ACCOUNT_ID = (os.environ.get("CF_ACCOUNT_ID") or "").strip()
+CF_API_URL = (
+    f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/v1/chat/completions"
+    if CF_ACCOUNT_ID else ""
+)
 LLAMA_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
 LLAMA_MAX_TOKENS = 4096
 GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
@@ -1333,9 +1338,9 @@ def llama_translate(lines):
     ada, provider dilewati dengan pesan jelas."""
     global _CF_KEY_WARNED
     key = (os.environ.get("CF_API_TOKEN") or "").strip()
-    if not key:
+    if not key or not CF_API_URL:
         if not _CF_KEY_WARNED:
-            log.warning("[tr] Llama: CF_API_TOKEN tidak ada di env")
+            log.warning("[tr] Llama dilewati: CF_ACCOUNT_ID atau CF_API_TOKEN tidak ada")
             _CF_KEY_WARNED = True
         return None
     return _translate_via_api(CF_API_URL, key, LLAMA_MODEL, lines,

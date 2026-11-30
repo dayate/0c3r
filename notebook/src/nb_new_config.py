@@ -89,7 +89,9 @@ FONT_NAME = "Noto Sans"
 # sesi. Key dari Colab Secrets — tidak pernah ditulis di notebook:
 # CF_API_TOKEN (Cloudflare), GEMINI_API_KEY (Google), TIPROUTER_API_KEY
 # (CipRouter, sudah ada). Taufik yang menambahkan key yang belum ada.
-CF_API_URL = "https://api.cloudflare.com/client/v4/accounts/3f99d4c18e8d1ac8cee12b43dadec7f3/ai/v1/chat/completions"
+# URL Llama dibangun dari Colab Secret CF_ACCOUNT_ID (lihat _get_secret di
+# bawah) — account ID tidak ditulis di repo.
+CF_API_URL = ""
 LLAMA_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
 LLAMA_MAX_TOKENS = 4096
 GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
@@ -183,6 +185,13 @@ def _get_secret(name, fallback=""):
 
 
 TIPROUTER_API_KEY = _get_secret("TIPROUTER_API_KEY", TIPROUTER_API_KEY)
+
+# Account ID Cloudflare dari secret, bukan dari repo. Tanpa ini Llama dilewati.
+CF_ACCOUNT_ID = _get_secret("CF_ACCOUNT_ID")
+CF_API_URL = (
+    f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/v1/chat/completions"
+    if CF_ACCOUNT_ID else ""
+)
 
 # _cache / _cache_prov dimuat di apply_notebook_profile() di atas.
 

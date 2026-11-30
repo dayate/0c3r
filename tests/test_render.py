@@ -321,6 +321,10 @@ def _fake_urlopen429(req, timeout=None):
     raise _urlerr_lp.HTTPError(req.full_url, 429, "Too Many Requests", {}, None)
 _rk_cf = os.environ.get("CF_API_TOKEN")
 os.environ["CF_API_TOKEN"] = "test-cf-key"
+# CF_API_URL dibangun dari env CF_ACCOUNT_ID saat modul diimpor; set langsung.
+_cf_url_lp = lp.CF_API_URL
+lp.CF_API_URL = ("https://api.cloudflare.com/client/v4/accounts/"
+                 "test-cf-account/ai/v1/chat/completions")
 try:
     _urlreq2.urlopen = _fake_urlopen429
     assert lp.llama_translate(["你好"]) is None
@@ -356,6 +360,7 @@ finally:
         del os.environ["CF_API_TOKEN"]
     else:
         os.environ["CF_API_TOKEN"] = _rk_cf2
+    lp.CF_API_URL = _cf_url_lp
 assert _out503 == ["Halo Han Muchen"], _out503
 assert _calls503["n"] == 2, _calls503
 print("TRANSLATE RETRY 503 OK")

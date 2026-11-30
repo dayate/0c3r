@@ -618,7 +618,13 @@ def _fake_urlopen_cf(req, timeout=None):
     _seen_cf["data"] = req.data.decode("utf-8")
     return _FakeResp()
 _real_key_cf = os.environ.get("CF_API_TOKEN")
+_real_acc_cf = os.environ.get("CF_ACCOUNT_ID")
 os.environ["CF_API_TOKEN"] = "test-cf-key"
+os.environ["CF_ACCOUNT_ID"] = "test-cf-account"
+_real_cf_url = g.get("CF_API_URL")
+# CF_API_URL dibangun saat cell config dieksekusi, jadi set langsung di namespace cell.
+g["CF_API_URL"] = ("https://api.cloudflare.com/client/v4/accounts/"
+                   "test-cf-account/ai/v1/chat/completions")
 try:
     _urlreq.urlopen = _fake_urlopen_cf
     _out_cf = _real_llama(["瘟疫"])
@@ -628,6 +634,10 @@ finally:
         del os.environ["CF_API_TOKEN"]
     else:
         os.environ["CF_API_TOKEN"] = _real_key_cf
+    if _real_acc_cf is None:
+        del os.environ["CF_ACCOUNT_ID"]
+    else:
+        os.environ["CF_ACCOUNT_ID"] = _real_acc_cf
 assert _out_cf == ["Halo Han Muchen"], _out_cf
 assert "Wen Yi" in _seen_cf["data"] and "瘟疫" not in _seen_cf["data"], _seen_cf["data"]
 _payload_cf = json.loads(_seen_cf["data"])
@@ -679,6 +689,7 @@ finally:
         del os.environ["CF_API_TOKEN"]
     else:
         os.environ["CF_API_TOKEN"] = _real_key_cf3
+    g["CF_API_URL"] = _real_cf_url
 assert _out_503 == ["Halo Han Muchen"], _out_503
 assert _calls_503["n"] == 2, _calls_503
 print("CELL TRANSLATE RETRY 503 OK")

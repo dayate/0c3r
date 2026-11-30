@@ -320,10 +320,9 @@ def llama_translate(lines):
     menambahkan key-nya di Colab Secrets)."""
     global _CF_KEY_WARNED
     key = _get_secret("CF_API_TOKEN")
-    if not key:
+    if not key or not CF_API_URL:
         if not _CF_KEY_WARNED:
-            dlog("  [tr] Llama: CF_API_TOKEN tidak ada di Colab Secrets "
-                 "(tambah di Colab Secrets, lalu jalankan lagi)")
+            dlog("  [tr] Llama dilewati: CF_ACCOUNT_ID atau CF_API_TOKEN tidak ada")
             _CF_KEY_WARNED = True
         return None
     return _translate_via_api(CF_API_URL, key, LLAMA_MODEL, lines,
