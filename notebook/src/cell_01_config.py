@@ -1,6 +1,9 @@
 import hashlib, json, os, time
 
-STAGE_TIMES = {"extract": 0.0, "ocr": 0.0, "whisper": 0.0, "translate": 0.0, "render": 0.0}
+STAGE_TIMES = {
+    "extract": 0.0, "ocr": 0.0, "whisper": 0.0,
+    "rescan": 0.0, "fusi": 0.0, "translate": 0.0, "render": 0.0,
+}
 _PIPELINE_T0 = time.time()
 DROPPED = {}
 LINES = {}

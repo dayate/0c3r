@@ -601,12 +601,20 @@ def whisper_episode(vid_path, i=None, total=None, bar=None):
             bar.set_postfix_str(f"{stem} {dur:.0f}s {len(ocr_segs)} segmen")
         whisper_segs, fp = _transcribe_episode_asr(vid_path, stem, dur, tag, bar=bar)
 
+    _t_fusi0 = time.time()
     fused, stats = fuse_segments(ocr_segs, whisper_segs)
+    _dt_fusi = time.time() - _t_fusi0
+    if "STAGE_TIMES" in globals():
+        STAGE_TIMES["fusi"] = float(STAGE_TIMES.get("fusi", 0.0)) + _dt_fusi
     conflict_samples = stats.pop("_conflict_samples", [])
     if conflict_samples:
         fusi_path = os.path.join(PER_EP_DIR, f"{stem}_review_fusi.json")
         write_json_atomic(fusi_path, {"episode": stem, "conflicts": conflict_samples[:20]})
+    _t_rs0 = time.time()
     fused, rstats, dropped = rescan_misses(vid_path, fused)
+    _dt_rs = time.time() - _t_rs0
+    if "STAGE_TIMES" in globals():
+        STAGE_TIMES["rescan"] = float(STAGE_TIMES.get("rescan", 0.0)) + _dt_rs
     globals().setdefault("DROPPED", {})[stem] = len(dropped)
     globals().setdefault("LINES", {})[stem] = len(fused)
     if rstats["rescanned"]:
@@ -647,7 +655,7 @@ def whisper_episode(vid_path, i=None, total=None, bar=None):
     write_srt(fused, os.path.join(PER_EP_DIR, f"{stem}_zh.srt"), "text_zh")
     dlog(f"[whisper] {tag}{stem}: timing diperbaiki {stats['timing_fixed']}, "
          f"whisper-only {stats['whisper_only']}, konflik {stats['conflict']}, "
-         f"ocr-only {stats['ocr_only']}")
+         f"ocr-only {stats['ocr_only']}, rescan={rstats['rescanned']} kali {_dt_rs:.1f}s")
     if bar is not None:
         bar.set_postfix_str(f"{stem} timing {stats['timing_fixed']} "
                             f"asr-only {stats['whisper_only']}")
@@ -660,6 +668,9 @@ videos = sorted([p for p in glob.glob(os.path.join(EPISODES_DIR, "*")) if p.lowe
 dlog(f"[whisper] {len(videos)} episode (maks {MAX_EPISODES}) | model {WHISPER_MODEL}")
 
 _t_wh0 = time.time()
+_st_ref = globals().get("STAGE_TIMES") if isinstance(globals().get("STAGE_TIMES"), dict) else None
+_fusi0 = float(_st_ref.get("fusi", 0.0)) if _st_ref is not None else 0.0
+_rs0 = float(_st_ref.get("rescan", 0.0)) if _st_ref is not None else 0.0
 _n_wh_proc = 0
 _n_wh_skip = 0
 _wh_bar = tqdm(videos, desc="[whisper]", total=len(videos))
@@ -671,6 +682,8 @@ for i, vid_path in enumerate(_wh_bar, 1):
         _n_wh_skip += 1
 
 _dt_wh = time.time() - _t_wh0
-if "STAGE_TIMES" in globals():
-    STAGE_TIMES["whisper"] = _dt_wh
+if _st_ref is not None:
+    _d_fusi = float(_st_ref.get("fusi", 0.0)) - _fusi0
+    _d_rs = float(_st_ref.get("rescan", 0.0)) - _rs0
+    _st_ref["whisper"] = max(0.0, _dt_wh - _d_fusi - _d_rs)
 print(f"[whisper] selesai: {_n_wh_proc} diproses, {_n_wh_skip} dilewati, {_dt_wh:.1f} dtk", flush=True)
