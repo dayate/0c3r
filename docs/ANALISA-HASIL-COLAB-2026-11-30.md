@@ -8,7 +8,7 @@
 
 ## 1. Ringkasan Eksekutif
 
-Implementasi perbaikan dari [Rencana-Implementasi-Perbaikan-Suba-0c3r.md](../Rencana-Implementasi-Perbaikan-Suba-0c3r.md) (Fase A–F) sudah berjalan utuh dari preflight hingga merge video maraton di Colab T4 tanpa kegagalan terjemahan maupun kebocoran karakter Mandarin:
+Implementasi perbaikan dari [PLAN-2026-11-30.md](PLAN-2026-11-30.md) (Fase A–F) sudah berjalan utuh dari preflight hingga merge video maraton di Colab T4 tanpa kegagalan terjemahan maupun kebocoran karakter Mandarin:
 
 - **Berhasil penuh:** Extract turun dari `274,5 dtk` menjadi **`1,3 dtk`**; Translate selesai **`62,6 dtk`** dengan **0 baris gagal** dan **0 Mandarin bocor** di 554 baris SRT Indonesia; log bersih tanpa spam RapidOCR/ANSI; seluruh laporan QA (`review_asr`, `review_fusi`, `review_nonzh`, kepadatan) berjalan otomatis.
 - **Temuan kritis dari uji manual:** Kualitas visual output render E6 menurun/buram karena encoder `h264_nvenc` memakai batas `-b:v` 1-pass ABR (hanya mendapat **`272,2 kbps`** di Ep 1, atau `346,0 kbps` rata-rata di file gabungan, untuk resolusi `1080x1920`). Perbaikan ke mode kualitas konstan (`NVENC_CQ = 21` / `BITRATE_FACTOR = 0`) sudah dikerjakan pada commit `f622b2c` dan siap diuji ulang pada tahap Render.

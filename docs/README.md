@@ -17,6 +17,8 @@ Dokumen di folder ini menjabarkan keputusan MVP dan kebutuhan teknis awal. **[PR
 | [BENCHMARK-PLAN.md](BENCHMARK-PLAN.md) | Protokol untuk mengukur end-to-end dan menguji target pada T4 |
 | [BASELINE.md](BASELINE.md) | Angka baseline sebelum perbaikan dan hasil test awal |
 | [ANALISA-HASIL-COLAB-2026-11-30.md](ANALISA-HASIL-COLAB-2026-11-30.md) | Analisa lengkap hasil uji Colab T4 10 episode dan audit QA |
+| [PLAN-2026-11-30.md](PLAN-2026-11-30.md) | Rencana implementasi perbaikan Suba Fase A–G |
+| [PLAN-SPRINT-PENUTUP.md](PLAN-SPRINT-PENUTUP.md) | Papan tiket sprint penutup sebelum merge ke `main` |
 | [adr/](adr/) | Catatan keputusan arsitektur (ADR) |
 
 ## Keputusan MVP aktif
