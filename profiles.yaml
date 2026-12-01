@@ -37,6 +37,10 @@ defaults:
   blur_time_pad: 0.4
   always_blur: true
   crf: 26                 # 26 = ~28% lebih kecil dari 23 (diukur lokal); 23 = kualitas lama
+  video_codec: hevc
+  nvenc_cq: null
+  bitrate_factor: 0
+  ocr_resize_filter: lanczos
   # PARALLEL_OCR_WHISPER: di Colab T4 (2 vCPU) terukur paralel 55,0 vs berurutan 58,0 dtk/mnt
   # (Whisper GPU hanya 8,6 dtk/mnt, tersembunyi di balik OCR — lihat docs/PERFORMANCE.md).
   parallel_ocr_whisper: true

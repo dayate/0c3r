@@ -1,10 +1,14 @@
 # Arsitektur Suba — MVP
 
-## Status dan batas desain
+## Status implementasi aktif vs roadmap
+
+- **Implementasi aktif (`v0.1+`):**
+  - Sumber kebenaran logika notebook ada di `notebook/src/*.py` + modul bersama di `notebook/src/shared/*.py` (di-bundle deterministik oleh `notebook/build_colab_nb.py` ke `colab-suba-hardsub-v2.ipynb` dan `kaggle-suba-hardsub-v2.ipynb`).
+  - Jalur lokal untuk testing ada di `local_pipeline.py` (mengimpor `notebook/src/shared/*`) dan UI lokal di `gradio_app.py`.
+  - Konteks drama otomatis (`drama_context.yaml`) diekstrak dari screenshot `.jpg/.png` di folder input drama (`DRAMA_NAME`) dan disuntik ke Whisper (`initial_prompt`) serta prompt LLM translate.
+- **Roadmap yang ditunda (belum dibuat di kode aktif):** paket CLI `suba/` (`suba probe`, jalur Softsub, dan Whisper-only). Bagian di bawah ini adalah desain acuan MVP awal yang dipertahankan sebagai referensi.
 
 Dokumen ini menerapkan keputusan MVP terbaru: Notebook Colab, Colab T4 sebagai runner GPU default, source `zh`, target `id`, SRT + hardsub, translate rantai free-first (llama → Gemini → step-3.7-flash). **Hardsub/OCR + Whisper timing masuk MVP; softsub dan Whisper-only ditunda.**
-
-Logika produk tinggal di paket Python `suba/`; notebook (jika disediakan) hanya menjadi antarmuka opsional, bukan tempat implementasi pipeline. Colab T4 adalah target yang diminta, tetapi ketersediaan GPU bergantung pada akun dan kapasitas Colab. Tidak ada asumsi bahwa T4 selalu dialokasikan.
 
 ## 1. Router tiga jalur
 

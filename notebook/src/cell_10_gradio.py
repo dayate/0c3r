@@ -100,6 +100,8 @@ def _run_job(profile, blur, selected, uploaded_path):
             # Tahap dilewati fungsi itu sendiri kalau checkpoint-nya sudah
             # ada dan fingerprint cocok (resume), jadi Run ulang itu aman.
             for stage in STAGES:
+                if stage == "ocr" and globals().get("PARALLEL_OCR_WHISPER", False):
+                    continue
                 _set_job(stage=stage,
                          message=f"[{idx}/{len(videos)}] {stem} - {stage}...")
                 if stage == "extract":
@@ -129,10 +131,13 @@ def _run_job(profile, blur, selected, uploaded_path):
 
 def _start_run(profile, blur, selected, uploaded):
     """Handler tombol Run: mulai thread, langsung kembali (UI tidak blok)."""
-    if _job_snapshot()["running"]:
-        return "Job masih berjalan, tunggu sampai selesai dulu."
     if not selected and not uploaded:
         return "Pilih minimal 1 episode dari folder, atau upload video baru."
+    if not _JOB_STATE.try_start(
+        done=False, error=None, finished=[], srt=None, mp4=None,
+        episode=None, stage="menyiapkan", message="Memulai job...",
+    ):
+        return "Job masih berjalan, tunggu sampai selesai dulu."
     threading.Thread(target=_run_job,
                      args=(profile, blur, list(selected or []),
                            uploaded if isinstance(uploaded, str) else None),
@@ -203,6 +208,18 @@ def build_gradio_app():
     return demo
 
 
+def _allowed_launch_paths():
+    cands = [EPISODES_DIR, BASE_OUT_DIR, globals().get("DUANJU_ROOT")]
+    for _p in (PROFILES.values() if isinstance(PROFILES, dict) else ()):
+        if isinstance(_p, dict):
+            cands.extend([_p.get("episodes_dir"), _p.get("base_out_dir")])
+    out = []
+    for p in cands:
+        if p and p not in out:
+            out.append(p)
+    return out
+
+
 demo = build_gradio_app()
 if globals().get("GRADIO_AUTOLAUNCH", True):
-    demo.launch(share=False, allowed_paths=[EPISODES_DIR, BASE_OUT_DIR])
+    demo.launch(share=False, allowed_paths=_allowed_launch_paths())

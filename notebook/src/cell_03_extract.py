@@ -16,20 +16,11 @@ LOCAL_DIR = globals().get("LOCAL_DIR", "/content/suba_local")
 LOCAL_EPISODES_DIR = os.path.join(LOCAL_DIR, "episodes")
 
 # @include srt_utils.py
+# @include media.py
+# @include fingerprints.py
 
-
-def probe(path):
-    r = subprocess.run(
-        ["ffprobe", "-v", "error", "-select_streams", "v:0",
-         "-show_entries", "stream=width,height:format=duration", "-of", "json", path],
-        capture_output=True, text=True)
-    try:
-        info = json.loads(r.stdout)
-        st = info.get("streams") or [{}]
-        return (float(info.get("format", {}).get("duration", 0.0)),
-                int(st[0].get("width", 0)), int(st[0].get("height", 0)))
-    except Exception:
-        return 0.0, 0, 0
+_ocr_fingerprint = ocr_fingerprint
+_whisper_fingerprint = whisper_fingerprint
 
 
 def local_episode_path(vid_path):
@@ -48,37 +39,6 @@ def copy_episode_to_local(vid_path):
         pass
     shutil.copyfile(vid_path, dst)
     return dst
-
-
-def _ocr_fingerprint():
-    return {"profile": globals().get("PROFILE", "colab"),
-            "ocr": globals().get("OCR_ENGINE", "rapidocr3-gpu"),
-            "fps": FPS, "roi": list(ROI), "min_conf": MIN_CONF, "upscale": UPSCALE,
-            "max_width": MAX_WIDTH, "gate": TEXT_GATE, "gate_min": TEXT_GATE_MIN_BRIGHT,
-            "dedupe": float(globals().get("FRAME_DEDUPE_THRESHOLD", 2.0)),
-            "batch": BATCH_SIZE}
-
-
-def _whisper_fingerprint():
-    return {
-        "profile": globals().get("PROFILE", "colab"),
-        "model": WHISPER_MODEL,
-        "lang": WHISPER_LANG,
-        "vad_mode": "per-chunk",
-        "condition_on_previous_text": False,
-        "temperature": globals().get("WHISPER_TEMPERATURES", [0.0, 0.2, 0.4]),
-        "beam_size": WHISPER_BEAM,
-        "word_timestamps": True,
-        "no_speech_max": globals().get("NO_SPEECH_MAX", 0.5),
-        "drop_repeat_asr": globals().get("DROP_REPEAT_ASR", 3),
-        "drop_failed_asr": 1,
-        "chunk_seconds": CHUNK_SECONDS,
-        "rescan_step": RESCAN_STEP,
-        "rescan_pad": RESCAN_PAD,
-        "rescan_upscale": RESCAN_UPSCALE,
-        "rescan_min_dur": RESCAN_MIN_DUR,
-        "credit_filter": 1,
-    }
 
 
 def _extract_skip(stem):
@@ -117,6 +77,8 @@ def extract_episode(vid_path, i=None, total=None, bar=None):
 exts = (".mp4", ".mkv", ".webm", ".mov", ".avi")
 videos = sorted([p for p in glob.glob(os.path.join(EPISODES_DIR, "*")) if p.lower().endswith(exts)],
                 key=natural_key)[:MAX_EPISODES]
+if MAX_EPISODES > 0 and globals().get("AUTO_DRAMA_CONTEXT", True) and callable(globals().get("refresh_drama_context")):
+    refresh_drama_context(auto_extract=True)
 if MAX_EPISODES > 0 and "preflight" in globals():
     _total_dur = sum(probe(v)[0] for v in videos)
     preflight(total_durasi_video_detik=_total_dur)

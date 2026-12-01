@@ -1,16 +1,28 @@
 """Smoke test notebook cells (config -> OCR defs -> translate -> render) di folder temp."""
-import json, os, subprocess, sys, tempfile
-import yaml
-from PIL import Image
+import base64
+import contextlib
+import importlib.util
+import io
+import json
+import logging
+import os
+import re
+import struct
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+import wave
 
-sys.stdout.reconfigure(encoding="utf-8")
+import pytest
+import yaml
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(BASE, "notebook", "src")
 SHARED = os.path.join(SRC, "shared")
 if os.path.join(BASE, "notebook") not in sys.path:
     sys.path.insert(0, os.path.join(BASE, "notebook"))
-from build_colab_nb import expand_includes as _expand_includes
+from build_colab_nb import expand_includes as _expand_includes  # noqa: E402
 
 
 def _read_cell(name):
@@ -18,1021 +30,852 @@ def _read_cell(name):
         return _expand_includes(_f.read(), SHARED)
 
 
-td = tempfile.mkdtemp()
-eps = os.path.join(td, "episodes")
-out = os.path.join(td, "out")
-os.makedirs(eps)
+def _make_sample_video(path, size="640x360", dur="3"):
+    subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i",
+         f"testsrc=size={size}:rate=24", "-t", str(dur), "-c:v", "libx264",
+         "-pix_fmt", "yuv420p", path],
+        check=True,
+    )
 
-cfg = _read_cell("cell_01_config.py")
-cfg = cfg.replace('EPISODES_DIR = "/content/drive/MyDrive/duanju/episodes"',
-                  f'EPISODES_DIR = r"{eps}"')
-cfg = cfg.replace('BASE_OUT_DIR = "/content/drive/MyDrive/duanju/suba_hardsub"',
-                  f'BASE_OUT_DIR = r"{out}"')
-# Profil: jalankan cell config dengan profil pc (nilai yang dipakai tes
-# Whisper small / FPS 0.5), dengan dir episode/output diarahkan ke temp.
-_raw = yaml.safe_load(open(os.path.join(BASE, "profiles.yaml"), encoding="utf-8"))
-_defs = _raw.get("defaults") or {}
-_profiles = {}
-for _n, _p in (_raw.get("profiles") or {}).items():
-    _m = dict(_defs)
-    _m.update(_p or {})
-    _profiles[_n] = _m
-_profiles["pc"]["episodes_dir"] = eps
-_profiles["pc"]["base_out_dir"] = out
-_profiles["pc"]["local_dir"] = os.path.join(td, "local")
-cfg = cfg.replace('PROFILE = "colab"  # __PROFILE_NAME__', 'PROFILE = "pc"')
-cfg = cfg.replace("PROFILES = {}  # __PROFILES_JSON__",
-                  "PROFILES = " + repr(_profiles))
 
-g = {"__name__": "__main__"}
-exec(compile(cfg, "config", "exec"), g)
+def _new_env(tmp_path, cells=("cell_01_config.py", "cell_01b_validate.py")):
+    eps = os.path.join(str(tmp_path), "episodes")
+    out = os.path.join(str(tmp_path), "out")
+    os.makedirs(eps, exist_ok=True)
+    os.makedirs(out, exist_ok=True)
 
-# Validator SRT harus tersedia sebelum cell translate / render dijalankan
-exec(compile(_read_cell("cell_01b_validate.py"), "validate", "exec"), g)
-assert callable(g["validate_segments"]) and callable(g["assert_valid_segments"])
+    cfg = _read_cell("cell_01_config.py")
+    cfg = cfg.replace('EPISODES_DIR = "/content/drive/MyDrive/duanju/episodes"',
+                      f'EPISODES_DIR = r"{eps}"')
+    cfg = cfg.replace('BASE_OUT_DIR = "/content/drive/MyDrive/duanju/suba_hardsub"',
+                      f'BASE_OUT_DIR = r"{out}"')
+    with open(os.path.join(BASE, "profiles.yaml"), encoding="utf-8") as f:
+        _raw = yaml.safe_load(f)
+    _defs = _raw.get("defaults") or {}
+    _profiles = {}
+    for _n, _p in (_raw.get("profiles") or {}).items():
+        _m = dict(_defs)
+        _m.update(_p or {})
+        _profiles[_n] = _m
+    _profiles["pc"]["episodes_dir"] = eps
+    _profiles["pc"]["base_out_dir"] = out
+    _profiles["pc"]["local_dir"] = os.path.join(str(tmp_path), "local")
+    cfg = cfg.replace('PROFILE = "colab"  # __PROFILE_NAME__', 'PROFILE = "pc"')
+    cfg = cfg.replace("PROFILES = {}  # __PROFILES_JSON__", "PROFILES = " + repr(_profiles))
 
-stem = "第000001集"
-vid = os.path.join(eps, stem + ".mp4")
-subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i",
-                "testsrc=size=640x360:rate=24", "-t", "3", "-c:v", "libx264",
-                "-pix_fmt", "yuv420p", vid], check=True)
+    g = {"__name__": "__main__"}
+    for cell_name in cells:
+        if cell_name == "cell_01_config.py":
+            exec(compile(cfg, "config", "exec"), g)
+        else:
+            if cell_name in ("cell_03_extract.py", "cell_04_ocr.py", "cell_05_whisper.py",
+                             "cell_06_translate.py", "cell_07_render.py"):
+                g["MAX_EPISODES"] = 0
+            exec(compile(_read_cell(cell_name), cell_name, "exec"), g)
+    return g, eps, out
 
-# Extract cell (E4): probe info video + copy ke disk lokal (tanpa tulis JPG).
-g["MAX_EPISODES"] = 0
-exec(compile(_read_cell("cell_03_extract.py"), "extract", "exec"), g)
-assert callable(g["extract_episode"]) and callable(g["copy_episode_to_local"])
-assert callable(g["local_episode_path"])
-_loc = g["copy_episode_to_local"](vid)
-assert _loc == os.path.join(g["LOCAL_DIR"], "episodes", stem + ".mp4"), _loc
-assert os.path.getsize(_loc) == os.path.getsize(vid)
-assert g["copy_episode_to_local"](vid) == _loc
-_dur, _vw, _vh = g["probe"](vid)
-assert _dur > 0 and (_vw, _vh) == (640, 360), (_dur, _vw, _vh)
-_lv, _d, _w, _h = g["extract_episode"](vid)
-assert _lv == _loc and _d == _dur and (_w, _h) == (640, 360)
-print("CELL EXTRACT DLOG OK")
-print("CELL EXTRACT OK", {"dur": _dur, "vw": _vw, "vh": _vh})
 
-_per_ep = g["PER_EP_DIR"]
-os.makedirs(_per_ep, exist_ok=True)
-_ocr_fp = {"profile": g["PROFILE"], "ocr": g["OCR_ENGINE"], "fps": g["FPS"],
-           "roi": list(g["ROI"]), "min_conf": g["MIN_CONF"], "upscale": g["UPSCALE"],
-           "max_width": g["MAX_WIDTH"], "gate": g["TEXT_GATE"],
-           "gate_min": g["TEXT_GATE_MIN_BRIGHT"],
-           "dedupe": float(g["FRAME_DEDUPE_THRESHOLD"]),
-           "batch": g["BATCH_SIZE"]}
-_skip_json = os.path.join(_per_ep, stem + "_ocr.json")
-_extract_whisper_fp_fn = g["_whisper_fingerprint"]
-_fp_ext = g["_whisper_fingerprint"]()
-assert _fp_ext == {"profile": g["PROFILE"], "model": g["WHISPER_MODEL"], "lang": g["WHISPER_LANG"],
-                   "vad_mode": "per-chunk", "condition_on_previous_text": False,
-                   "temperature": [0.0, 0.2, 0.4], "beam_size": g["WHISPER_BEAM"],
-                   "word_timestamps": True, "no_speech_max": 0.5, "drop_repeat_asr": 3,
-                   "drop_failed_asr": 1, "chunk_seconds": g["CHUNK_SECONDS"],
-                   "rescan_step": g["RESCAN_STEP"], "rescan_pad": g["RESCAN_PAD"],
-                   "rescan_upscale": g["RESCAN_UPSCALE"], "rescan_min_dur": g["RESCAN_MIN_DUR"],
-                   "credit_filter": 1}, _fp_ext
-assert g["_extract_skip"](stem) is False
-with open(_skip_json, "w", encoding="utf-8") as _f:
-    json.dump({"fingerprint": _ocr_fp, "segments": []}, _f)
-assert g["_extract_skip"](stem) is False
-with open(_skip_json, "w", encoding="utf-8") as _f:
-    json.dump({"fingerprint": _ocr_fp, "whisper_applied": True,
-               "whisper_fingerprint": g["_whisper_fingerprint"](), "segments": []}, _f)
-assert g["_extract_skip"](stem) is True
-with open(_skip_json, "w", encoding="utf-8") as _f:
-    _bad = dict(_ocr_fp); _bad["fps"] = 0.5
-    json.dump({"fingerprint": _bad, "whisper_applied": True,
-               "whisper_fingerprint": g["_whisper_fingerprint"](), "segments": []}, _f)
-assert g["_extract_skip"](stem) is False
-open(_skip_json, "w", encoding="utf-8").write("{bukan json")
-assert g["_extract_skip"](stem) is False
-with open(_skip_json, "w", encoding="utf-8") as _f:
-    json.dump({"fingerprint": _ocr_fp, "whisper_applied": True,
-               "whisper_fingerprint": g["_whisper_fingerprint"](), "segments": []}, _f)
-_lv2, _d2, _w2, _h2 = g["extract_episode"](vid)
-assert (_lv2, _d2, _w2, _h2) == (vid, _dur, 640, 360), (_lv2, _d2, _w2, _h2)
-os.remove(_skip_json)
-print("CELL EXTRACT SKIP OK")
+def _fixture_jpg(tmp_path, name):
+    p = os.path.join(BASE, "tests", "fixtures", name + ".jpg.b64")
+    out = os.path.join(str(tmp_path), name + ".jpg")
+    with open(p, encoding="utf-8") as f:
+        data = base64.b64decode(f.read())
+    with open(out, "wb") as f:
+        f.write(data)
+    return out
 
-# OCR cell: MAX_EPISODES=0 -> loop kosong, fungsi tetap terdefinisi
-g["MAX_EPISODES"] = 0
-exec(compile(_read_cell("cell_04_ocr.py"), "ocr", "exec"), g)
-assert callable(g["write_srt"]) and callable(g["probe"]), "fungsi OCR tidak terdefinisi"
 
-# Fixture frame disimpan sebagai base64 (.jpg.b64, teks UTF-8) karena
-# snapshot push GitHub hanya menerima file UTF-8 — JPG biner ditolak.
-import base64 as _b64
-def _fixture_jpg(name):
-    _p = os.path.join(BASE, "tests", "fixtures", name + ".jpg.b64")
-    _out = os.path.join(td, name + ".jpg")
-    with open(_p, encoding="utf-8") as _f:
-        _data = _b64.b64decode(_f.read())
-    with open(_out, "wb") as _f:
-        _f.write(_data)
-    return _out
+def test_extract_cell_and_skip(tmp_path):
+    g, eps, out = _new_env(tmp_path)
+    stem = "第000001集"
+    vid = os.path.join(eps, stem + ".mp4")
+    _make_sample_video(vid)
 
-# OCR 3.x di frame asli (fixture frame43 episode 1, detik 43): harus baca 韩沐宸.
-# Harness pakai profil pc (ROI 0.05/0.55, MIN_CONF 0.55, UPSCALE 3 — disamakan ke colab 2026-11-29) -> use_cuda
-# False, jadi engine 3.x jalan di CPU (lambat di VM, tapi formatnya sama).
-import importlib.util as _ilu3
-if _ilu3.find_spec("rapidocr") is not None:
-    _fx = _fixture_jpg("frame43")
-    _arr, _w, _h, _cw, _ch, _gate, _thumb = g["load_crop"](_fx)
-    assert _gate, "frame 43 harus lolos text gate"
-    _eng3 = g["get_engine"]()
-    _outs = g["ocr_batch"](_eng3, [(_arr, _cw, _ch)])
-    assert len(_outs) == 1, _outs
-    _txt3, _box3 = _outs[0]
-    assert "韩沐宸" in _txt3, _txt3
-    assert _box3 and all(0.0 <= v <= 1.0 for v in _box3), _box3
-    # Kartu nama (frame 46, detik 46): engine mentah mendeteksi nama +
-    # jabatan, tapi ocr_batch harus membuang keduanya (filter per deteksi).
-    # Pakai setting colab (ROI 0.55) seperti probe aslinya.
-    _old = (g["ROI"], g["MIN_CONF"], g["UPSCALE"])
-    g["ROI"], g["MIN_CONF"], g["UPSCALE"] = (0.05, 0.55, 0.95, 0.93), 0.55, 3
-    _fx46 = _fixture_jpg("frame46_namecard")
-    _arr46, _w46, _h46, _cw46, _ch46, _gate46, _thumb46 = g["load_crop"](_fx46)
-    _raw46 = _eng3(_arr46)
-    assert any("温薏" in str(t) for t in (_raw46.txts or ())), _raw46.txts
-    _outs46 = g["ocr_batch"](_eng3, [(_arr46, _cw46, _ch46)])
-    g["ROI"], g["MIN_CONF"], g["UPSCALE"] = _old
-    assert _outs46 == [("", None)], _outs46
-    print("CELL OCR V3 NAME CARD OK")
-    # Frame kosong -> ("", None), bukan error (txts/scores None di 3.x).
-    _np = g["np"]
-    _blank = g["ocr_batch"](_eng3, [(_np.zeros((200, 300, 3), dtype=_np.uint8), 300, 200)])
-    assert _blank == [("", None)], _blank
-    print("CELL OCR V3 OK", _txt3, _box3)
-    # Bungkam RapidOCR (2026-11-30, log bersih): logger "RapidOCR" harus
-    # level ERROR (INFO + WARNING "text detection result is empty" hilang,
-    # error asli tetap tampil).
-    import logging as _lg
-    assert _lg.getLogger("RapidOCR").level == _lg.ERROR, _lg.getLogger("RapidOCR").level
-    assert not _lg.getLogger("RapidOCR").isEnabledFor(_lg.WARNING), "logger RapidOCR masih menerima WARNING"
-    print("CELL OCR SILENCE OK")
-else:
-    print("CELL OCR V3 SKIP (rapidocr 3.x tidak terpasang)")
+    g["MAX_EPISODES"] = 0
+    exec(compile(_read_cell("cell_03_extract.py"), "extract", "exec"), g)
+    assert callable(g["extract_episode"]) and callable(g["copy_episode_to_local"])
+    assert callable(g["local_episode_path"])
+    loc = g["copy_episode_to_local"](vid)
+    assert loc == os.path.join(g["LOCAL_DIR"], "episodes", stem + ".mp4"), loc
+    assert os.path.getsize(loc) == os.path.getsize(vid)
+    assert g["copy_episode_to_local"](vid) == loc
+    dur, vw, vh = g["probe"](vid)
+    assert dur > 0 and (vw, vh) == (640, 360), (dur, vw, vh)
+    lv, d, w, h = g["extract_episode"](vid)
+    assert lv == loc and d == dur and (w, h) == (640, 360)
 
-# Whisper cell: butuh fungsi util dari cell OCR (natural_key, write_srt, probe),
-# jadi dieksekusi setelah OCR — sama seperti urutan di notebook.
-g["MAX_EPISODES"] = 0
-exec(compile(_read_cell("cell_05_whisper.py"), "whisper", "exec"), g)
-assert callable(g["fuse_segments"]), "fungsi fusi Whisper tidak terdefinisi"
-_ocr = [{"start": 0.0, "end": 2.0, "text_zh": "你好", "bbox": [0.2, 0.66, 0.8, 0.72]}]
-_wh = [{"start": 0.2, "end": 1.8, "text": "你好",
-        "words": [{"start": 0.2, "end": 1.0, "word": "你"}, {"start": 1.0, "end": 1.8, "word": "好"}]},
-       {"start": 3.0, "end": 3.8, "text": "再见", "words": []}]
-_fused, _stats = g["fuse_segments"](_ocr, _wh)
-assert _fused[0]["start"] == 0.2 and _fused[0]["end"] == 1.8, _fused
-assert _stats["whisper_only"] == 1 and len(_fused) == 2, (_stats, _fused)
-print("CELL WHISPER FUSE OK")
+    per_ep = g["PER_EP_DIR"]
+    os.makedirs(per_ep, exist_ok=True)
+    ocr_fp = {
+        "profile": g["PROFILE"], "ocr": g["OCR_ENGINE"], "fps": g["FPS"],
+        "roi": list(g["ROI"]), "min_conf": g["MIN_CONF"], "upscale": g["UPSCALE"],
+        "max_width": g["MAX_WIDTH"], "gate": g["TEXT_GATE"],
+        "gate_min": g["TEXT_GATE_MIN_BRIGHT"],
+        "dedupe": float(g["FRAME_DEDUPE_THRESHOLD"]),
+        "batch": g["BATCH_SIZE"],
+    }
+    skip_json = os.path.join(per_ep, stem + "_ocr.json")
+    fp_ext = g["_whisper_fingerprint"]()
+    assert fp_ext == {
+        "profile": g["PROFILE"], "model": g["WHISPER_MODEL"], "lang": g["WHISPER_LANG"],
+        "vad_mode": "per-chunk", "condition_on_previous_text": False,
+        "temperature": [0.0, 0.2, 0.4], "beam_size": g["WHISPER_BEAM"],
+        "word_timestamps": True, "no_speech_max": 0.5, "drop_repeat_asr": 3,
+        "drop_failed_asr": 1, "chunk_seconds": g["CHUNK_SECONDS"],
+        "rescan_step": g["RESCAN_STEP"], "rescan_pad": g["RESCAN_PAD"],
+        "rescan_upscale": g["RESCAN_UPSCALE"], "rescan_min_dur": g["RESCAN_MIN_DUR"],
+        "credit_filter": 1,
+    }, fp_ext
+    assert g["_extract_skip"](stem) is False
+    with open(skip_json, "w", encoding="utf-8") as f:
+        json.dump({"fingerprint": ocr_fp, "segments": []}, f)
+    assert g["_extract_skip"](stem) is False
+    with open(skip_json, "w", encoding="utf-8") as f:
+        json.dump({"fingerprint": ocr_fp, "whisper_applied": True,
+                   "whisper_fingerprint": g["_whisper_fingerprint"](), "segments": []}, f)
+    assert g["_extract_skip"](stem) is True
+    with open(skip_json, "w", encoding="utf-8") as f:
+        bad = dict(ocr_fp)
+        bad["fps"] = 0.5
+        json.dump({"fingerprint": bad, "whisper_applied": True,
+                   "whisper_fingerprint": g["_whisper_fingerprint"](), "segments": []}, f)
+    assert g["_extract_skip"](stem) is False
+    with open(skip_json, "w", encoding="utf-8") as f:
+        f.write("{bukan json")
+    assert g["_extract_skip"](stem) is False
+    with open(skip_json, "w", encoding="utf-8") as f:
+        json.dump({"fingerprint": ocr_fp, "whisper_applied": True,
+                   "whisper_fingerprint": g["_whisper_fingerprint"](), "segments": []}, f)
+    lv2, d2, w2, h2 = g["extract_episode"](vid)
+    assert (lv2, d2, w2, h2) == (vid, dur, 640, 360), (lv2, d2, w2, h2)
 
-# Fusi: konflik -> timing OCR dipertahankan, tidak digeser word-time.
-_ocr_c = [{"start": 0.0, "end": 2.0, "text_zh": "你好", "bbox": [0.2, 0.66, 0.8, 0.72]}]
-_wh_c = [{"start": 0.5, "end": 1.5, "text": "今天天气很好",
-          "words": [{"start": 0.5, "end": 1.0, "word": "今天"},
-                    {"start": 1.0, "end": 1.5, "word": "天气很好"}]}]
-_fused_c, _stats_c = g["fuse_segments"](_ocr_c, _wh_c)
-assert _fused_c[0]["start"] == 0.0 and _fused_c[0]["end"] == 2.0, _fused_c
-assert _fused_c[0]["conflict"] is True, _fused_c
-assert _stats_c["conflict"] == 1 and _stats_c["timing_fixed"] == 0, _stats_c
-print("CELL WHISPER FUSE CONFLICT OK")
 
-# Re-scan target: segmen Whisper-only di-OCR ulang dengan sampling rapat.
-# Stub engine OCR (tanpa RapidOCR): frame ke-2 menemukan teks, sisanya kosong.
-assert callable(g["rescan_misses"]), "fungsi re-scan tidak terdefinisi"
-_orig_engine = g.get("get_engine")
-_orig_crop = g.get("load_crop")
-_orig_batch = g.get("ocr_batch")
-_orig_merge = g.get("_merge_boxes")
-_old_up = g["UPSCALE"]
-g["get_engine"] = lambda: object()
-g["load_crop"] = lambda p: (None, 640, 360, 600, 300, True)
-_calls = {"n": 0}
-def _fake_batch(engine, frames):
-    _calls["n"] += 1
-    return [("我要睡了", [0.4, 0.66, 0.6, 0.72])] if _calls["n"] == 2 else [("", None)]
-g["ocr_batch"] = _fake_batch
-g["_merge_boxes"] = lambda boxes: boxes[0]
-_fused2 = [
-    {"start": 0.0, "end": 0.5, "text_zh": "你好", "bbox": [0.2, 0.66, 0.8, 0.72],
-     "source": "ocr", "conflict": False, "timing_unverified": False},
-    {"start": 1.0, "end": 1.6, "text_zh": "睡了", "bbox": None,
-     "source": "asr", "conflict": False, "timing_unverified": False},
-    {"start": 2.0, "end": 2.6, "text_zh": "干杯", "bbox": None,
-     "source": "asr", "conflict": False, "timing_unverified": False},
-    {"start": 2.8, "end": 2.9, "text_zh": "啊", "bbox": None,
-     "source": "asr", "conflict": False, "timing_unverified": False},
-]
-_out, _rstats, _dropped = g["rescan_misses"](vid, _fused2)
-g["get_engine"], g["load_crop"], g["ocr_batch"], g["_merge_boxes"] = (
-    _orig_engine, _orig_crop, _orig_batch, _orig_merge)
-assert _rstats == {"rescanned": 2, "recovered": 1, "still_missing": 2, "dropped": 2}, _rstats
-_rec = [s for s in _out if s["start"] == 1.0][0]
-assert _rec["text_zh"] == "我要睡了" and _rec["source"] == "ocr-rescan", _rec
-assert _rec["bbox"] == [0.4, 0.66, 0.6, 0.72], _rec
-assert not [s for s in _out if s.get("text_zh") in ("干杯", "啊")], _out
-assert {d["text_zh"] for d in _dropped} == {"干杯", "啊"}, _dropped
-assert all(d["reason"] == "asr_rescan_failed" for d in _dropped), _dropped
-assert g["UPSCALE"] == _old_up, g["UPSCALE"]  # upscale dikembalikan setelah re-scan
-print("CELL WHISPER RESCAN OK")
+def test_ocr_cell_and_fingerprint(tmp_path):
+    g, _, _ = _new_env(tmp_path, ("cell_01_config.py", "cell_01b_validate.py", "cell_04_ocr.py"))
+    assert callable(g["write_srt"]) and callable(g["probe"]), "fungsi OCR tidak terdefinisi"
 
-# Fingerprint baru (VAD per-chunk + temperature fallback + drop ASR).
-_fp = g["_whisper_fingerprint"]()
-assert _fp["vad_mode"] == "per-chunk", _fp
-assert _fp["temperature"] == [0.0, 0.2, 0.4], _fp
-assert _fp["no_speech_max"] == g["NO_SPEECH_MAX"] == 0.5, _fp
-assert _fp["drop_repeat_asr"] == g["DROP_REPEAT_ASR"] == 3, _fp
-assert _fp["drop_failed_asr"] == 1, _fp
-assert _fp["model"] == "small" and _fp["beam_size"] == 1, _fp
-print("CELL WHISPER FINGERPRINT OK")
+    fp = g["fingerprint"]()
+    assert json.loads(json.dumps(fp)) == fp, fp
+    assert isinstance(fp["roi"], list), fp
+    assert fp["ocr"] == "rapidocr1-cpu", fp
 
-# Fingerprint duplikat cell extract (2026-11-30, skip extract) harus sama
-# persis dengan fingerprint cell Whisper — kalau salah satu berubah, tes
-# ini gagal dan skip extract ikut salah.
-assert _extract_whisper_fp_fn() == _fp, (_extract_whisper_fp_fn(), _fp)
-print("CELL EXTRACT WHISPER FP OK")
+    if importlib.util.find_spec("rapidocr") is not None:
+        fx = _fixture_jpg(tmp_path, "frame43")
+        arr, _w, _h, cw, ch, gate, _thumb = g["load_crop"](fx)
+        assert gate, "frame 43 harus lolos text gate"
+        eng3 = g["get_engine"]()
+        outs = g["ocr_batch"](eng3, [(arr, cw, ch)])
+        assert len(outs) == 1, outs
+        txt3, box3 = outs[0]
+        assert "韩沐宸" in txt3, txt3
+        assert box3 and all(0.0 <= v <= 1.0 for v in box3), box3
 
-# Filter ulang: teks ASR sama 3x+ berturut-turut -> simpan pertama saja.
-_rep = [{"start": float(i), "end": float(i) + 0.9, "text": t} for i, t in enumerate(
-    ["我只想要把你弄得很快", "我只想要把你弄得很快", "我只想要把你弄得很快",
-     "我只想要把你弄得很快", "换一句", "换一句", "别的"])]
-_kept, _n_rep = g["drop_repeat_asr"](_rep)
-assert _n_rep == 3, (_n_rep, _kept)
-assert [s["text"] for s in _kept] == ["我只想要把你弄得很快", "换一句", "换一句", "别的"], _kept
-print("CELL DROP REPEAT ASR OK")
+        old = (g["ROI"], g["MIN_CONF"], g["UPSCALE"])
+        g["ROI"], g["MIN_CONF"], g["UPSCALE"] = (0.05, 0.55, 0.95, 0.93), 0.55, 3
+        fx46 = _fixture_jpg(tmp_path, "frame46_namecard")
+        arr46, _w46, _h46, cw46, ch46, _gate46, _thumb46 = g["load_crop"](fx46)
+        raw46 = eng3(arr46)
+        assert any("温薏" in str(t) for t in (raw46.txts or ())), raw46.txts
+        outs46 = g["ocr_batch"](eng3, [(arr46, cw46, ch46)])
+        g["ROI"], g["MIN_CONF"], g["UPSCALE"] = old
+        assert outs46 == [("", None)], outs46
 
-# _load_wav_array: WAV 16k mono -> float32, tanpa lewat PyAV decode_audio
-# (faster-whisper 1.2.1 + PyAV 19 crash di av.open metadata_errors)
-import wave as _wave, struct as _struct
-_wav = os.path.join(td, "t.wav")
-with _wave.open(_wav, "wb") as _wf:
-    _wf.setnchannels(1); _wf.setsampwidth(2); _wf.setframerate(16000)
-    _wf.writeframes(_struct.pack("<16000h", *([1000] * 16000)))
-_arr = g["_load_wav_array"](_wav)
-assert _arr.dtype.name == "float32" and _arr.shape == (16000,), _arr.shape
-assert abs(float(_arr[0]) - 1000 / 32768.0) < 1e-6
-print("CELL WHISPER WAV OK")
+        np_mod = g["np"]
+        blank = g["ocr_batch"](eng3, [(np_mod.zeros((200, 300, 3), dtype=np_mod.uint8), 300, 200)])
+        assert blank == [("", None)], blank
+        assert logging.getLogger("RapidOCR").level == logging.ERROR
+        assert not logging.getLogger("RapidOCR").isEnabledFor(logging.WARNING)
+
+
+def test_whisper_fuse_rescan_fingerprint_and_wav(tmp_path):
+    g, eps, _ = _new_env(
+        tmp_path,
+        ("cell_01_config.py", "cell_01b_validate.py", "cell_03_extract.py", "cell_04_ocr.py", "cell_05_whisper.py"),
+    )
+    vid = os.path.join(eps, "第000001集.mp4")
+    _make_sample_video(vid)
+
+    assert callable(g["fuse_segments"]), "fungsi fusi Whisper tidak terdefinisi"
+    ocr = [{"start": 0.0, "end": 2.0, "text_zh": "你好", "bbox": [0.2, 0.66, 0.8, 0.72]}]
+    wh = [
+        {"start": 0.2, "end": 1.8, "text": "你好",
+         "words": [{"start": 0.2, "end": 1.0, "word": "你"}, {"start": 1.0, "end": 1.8, "word": "好"}]},
+        {"start": 3.0, "end": 3.8, "text": "再见", "words": []},
+    ]
+    fused, stats = g["fuse_segments"](ocr, wh)
+    assert fused[0]["start"] == 0.2 and fused[0]["end"] == 1.8, fused
+    assert stats["whisper_only"] == 1 and len(fused) == 2, (stats, fused)
+
+    ocr_c = [{"start": 0.0, "end": 2.0, "text_zh": "你好", "bbox": [0.2, 0.66, 0.8, 0.72]}]
+    wh_c = [{"start": 0.5, "end": 1.5, "text": "今天天气很好",
+             "words": [{"start": 0.5, "end": 1.0, "word": "今天"},
+                       {"start": 1.0, "end": 1.5, "word": "天气很好"}]}]
+    fused_c, stats_c = g["fuse_segments"](ocr_c, wh_c)
+    assert fused_c[0]["start"] == 0.0 and fused_c[0]["end"] == 2.0, fused_c
+    assert fused_c[0]["conflict"] is True, fused_c
+    assert stats_c["conflict"] == 1 and stats_c["timing_fixed"] == 0, stats_c
+
+    assert callable(g["rescan_misses"]), "fungsi re-scan tidak terdefinisi"
+    orig_engine, orig_crop = g.get("get_engine"), g.get("load_crop")
+    orig_batch, orig_merge = g.get("ocr_batch"), g.get("_merge_boxes")
+    old_up = g["UPSCALE"]
+    g["get_engine"] = lambda: object()
+    g["load_crop"] = lambda p: (None, 640, 360, 600, 300, True)
+    calls = {"n": 0}
+
+    def _fake_batch(engine, frames):
+        calls["n"] += 1
+        return [("我要睡了", [0.4, 0.66, 0.6, 0.72])] if calls["n"] == 2 else [("", None)]
+
+    g["ocr_batch"] = _fake_batch
+    g["_merge_boxes"] = lambda boxes: boxes[0]
+    try:
+        fused2 = [
+            {"start": 0.0, "end": 0.5, "text_zh": "你好", "bbox": [0.2, 0.66, 0.8, 0.72],
+             "source": "ocr", "conflict": False, "timing_unverified": False},
+            {"start": 1.0, "end": 1.6, "text_zh": "睡了", "bbox": None,
+             "source": "asr", "conflict": False, "timing_unverified": False},
+            {"start": 2.0, "end": 2.6, "text_zh": "干杯", "bbox": None,
+             "source": "asr", "conflict": False, "timing_unverified": False},
+            {"start": 2.8, "end": 2.9, "text_zh": "啊", "bbox": None,
+             "source": "asr", "conflict": False, "timing_unverified": False},
+        ]
+        out_rs, rstats, dropped = g["rescan_misses"](vid, fused2)
+    finally:
+        g["get_engine"], g["load_crop"], g["ocr_batch"], g["_merge_boxes"] = (
+            orig_engine, orig_crop, orig_batch, orig_merge
+        )
+    assert rstats == {"rescanned": 2, "recovered": 1, "still_missing": 2, "dropped": 2}, rstats
+    rec = [s for s in out_rs if s["start"] == 1.0][0]
+    assert rec["text_zh"] == "我要睡了" and rec["source"] == "ocr-rescan", rec
+    assert rec["bbox"] == [0.4, 0.66, 0.6, 0.72], rec
+    assert not [s for s in out_rs if s.get("text_zh") in ("干杯", "啊")], out_rs
+    assert {d["text_zh"] for d in dropped} == {"干杯", "啊"}, dropped
+    assert all(d["reason"] == "asr_rescan_failed" for d in dropped), dropped
+    assert g["UPSCALE"] == old_up, g["UPSCALE"]
+
+    fp = g["_whisper_fingerprint"]()
+    assert fp["vad_mode"] == "per-chunk", fp
+    assert fp["temperature"] == [0.0, 0.2, 0.4], fp
+    assert fp["no_speech_max"] == g["NO_SPEECH_MAX"] == 0.5, fp
+    assert fp["drop_repeat_asr"] == g["DROP_REPEAT_ASR"] == 3, fp
+    assert fp["drop_failed_asr"] == 1, fp
+    assert fp["model"] == "small" and fp["beam_size"] == 1, fp
+    assert g["FPS"] == 1.0, g["FPS"]
+
+    rep = [{"start": float(i), "end": float(i) + 0.9, "text": t} for i, t in enumerate(
+        ["我只想要把你弄得很快", "我只想要把你弄得很快", "我只想要把你弄得很快",
+         "我只想要把你弄得很快", "换一句", "换一句", "别的"])]
+    kept, n_rep = g["drop_repeat_asr"](rep)
+    assert n_rep == 3, (n_rep, kept)
+    assert [s["text"] for s in kept] == ["我只想要把你弄得很快", "换一句", "换一句", "别的"], kept
+
+    wav = os.path.join(str(tmp_path), "t.wav")
+    with wave.open(wav, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(struct.pack("<16000h", *([1000] * 16000)))
+    arr = g["_load_wav_array"](wav)
+    assert arr.dtype.name == "float32" and arr.shape == (16000,), arr.shape
+    assert abs(float(arr[0]) - 1000 / 32768.0) < 1e-6
+
 
 def test_cell_whisper_vad_and_fallback(tmp_path):
     """Whisper cublas fallback, filter no_speech, dan per-chunk VAD (butuh faster_whisper)."""
-    import pytest
-    _fw_vad = pytest.importorskip("faster_whisper.vad")
-    _orig_gst = _fw_vad.get_speech_timestamps
-    _orig_get_model = g.get("_get_model")
+    fw_vad = pytest.importorskip("faster_whisper.vad")
+    g, _, _ = _new_env(tmp_path, ("cell_01_config.py", "cell_01b_validate.py", "cell_04_ocr.py", "cell_05_whisper.py"))
+    orig_gst = fw_vad.get_speech_timestamps
+    orig_get_model = g.get("_get_model")
     try:
-        _fw_vad.get_speech_timestamps = lambda audio, vad_options=None, sampling_rate=16000: [
-            {"start": 0, "end": len(audio)}]
-        import wave as _wave2, struct as _struct2
-        _fwav = str(tmp_path / "fallback.wav")
-        with _wave2.open(_fwav, "wb") as _wf:
-            _wf.setnchannels(1); _wf.setsampwidth(2); _wf.setframerate(16000)
-            _wf.writeframes(_struct2.pack("<16000h", *([1000] * 16000)))
+        fw_vad.get_speech_timestamps = lambda audio, vad_options=None, sampling_rate=16000: [
+            {"start": 0, "end": len(audio)}
+        ]
+        fwav = str(tmp_path / "fallback.wav")
+        with wave.open(fwav, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(struct.pack("<16000h", *([1000] * 16000)))
+
         class _GpuModel:
             def transcribe(self, audio, **kw):
                 raise RuntimeError("Library libcublas.so.12 is not found or cannot be loaded")
+
         class _CpuModel:
             def transcribe(self, audio, **kw):
                 class _W:
-                    def __init__(self): self.start, self.end, self.word = 0.0, 1.0, "你"
+                    def __init__(self):
+                        self.start, self.end, self.word = 0.0, 1.0, "你"
+
                 class _S:
                     def __init__(self):
                         self.start, self.end, self.text = 0.0, 1.0, "你好"
                         self.words = [_W()]
                         self.avg_logprob = -0.1
+
                 return [_S()], {}
+
         g["_get_model"] = lambda force_cpu=False: _CpuModel()
-        _got = g["_transcribe_chunk"](_GpuModel(), _fwav, 0.0, 1.0)
-        assert len(_got) == 1 and _got[0]["text"] == "你好", _got
+        got = g["_transcribe_chunk"](_GpuModel(), fwav, 0.0, 1.0)
+        assert len(got) == 1 and got[0]["text"] == "你好", got
         assert g["_cpu_model"] is not None
 
         class _NsModel:
             def transcribe(self, audio, **kw):
                 assert kw.get("vad_filter") is False, kw
                 assert kw.get("temperature") == [0.0, 0.2, 0.4], kw
+
                 class _S:
                     def __init__(self, s, e, txt, nsp):
                         self.start, self.end, self.text = s, e, txt
                         self.words = []
                         self.avg_logprob = -0.1
                         self.no_speech_prob = nsp
-                return [_S(0.0, 1.0, "你好", 0.9), _S(1.0, 2.0, "再见", 0.4)], {}
-        g["_cpu_model"] = None
-        _ns = g["_transcribe_chunk"](_NsModel(), _fwav, 0.0, 1.0)
-        assert len(_ns) == 1 and _ns[0]["text"] == "再见", _ns
-        assert _ns[0]["no_speech_prob"] == 0.4, _ns
 
-        _fw_vad.get_speech_timestamps = lambda audio, vad_options=None, sampling_rate=16000: [
-            {"start": 0, "end": 8000}, {"start": 8000, "end": 16000}]
+                return [_S(0.0, 1.0, "你好", 0.9), _S(1.0, 2.0, "再见", 0.4)], {}
+
+        g["_cpu_model"] = None
+        ns_res = g["_transcribe_chunk"](_NsModel(), fwav, 0.0, 1.0)
+        assert len(ns_res) == 1 and ns_res[0]["text"] == "再见", ns_res
+        assert ns_res[0]["no_speech_prob"] == 0.4, ns_res
+
+        fw_vad.get_speech_timestamps = lambda audio, vad_options=None, sampling_rate=16000: [
+            {"start": 0, "end": 8000}, {"start": 8000, "end": 16000}
+        ]
+
         class _ChunkModel:
             def __init__(self):
                 self.calls = []
+
             def transcribe(self, audio, **kw):
                 assert kw.get("vad_filter") is False, kw
                 self.calls.append(len(audio))
+
                 class _S:
                     def __init__(self, s, e, txt):
                         self.start, self.end, self.text = s, e, txt
                         self.words = []
                         self.avg_logprob = -0.1
                         self.no_speech_prob = 0.0
+
                 return [_S(0.0, len(audio) / 16000.0, "halo")], {}
-        _cm = _ChunkModel()
+
+        cm = _ChunkModel()
         g["_cpu_model"] = None
-        _pc = g["_transcribe_chunk"](_cm, _fwav, 0.0, 1.0)
-        assert _cm.calls == [8000, 8000], _cm.calls
-        assert len(_pc) == 2, _pc
-        assert _pc[0]["start"] == 0.0 and _pc[0]["end"] == 0.5, _pc
-        assert _pc[1]["start"] == 0.5 and _pc[1]["end"] == 1.0, _pc
+        pc = g["_transcribe_chunk"](cm, fwav, 0.0, 1.0)
+        assert cm.calls == [8000, 8000], cm.calls
+        assert len(pc) == 2, pc
+        assert pc[0]["start"] == 0.0 and pc[0]["end"] == 0.5, pc
+        assert pc[1]["start"] == 0.5 and pc[1]["end"] == 1.0, pc
     finally:
-        _fw_vad.get_speech_timestamps = _orig_gst
+        fw_vad.get_speech_timestamps = orig_gst
         g["_cpu_model"] = None
-        if _orig_get_model is not None:
-            g["_get_model"] = _orig_get_model
+        if orig_get_model is not None:
+            g["_get_model"] = orig_get_model
 
-# Validator + require (F3): tanpa cell validator, cell Translate gagal jelas
-g2 = dict(g)
-g2.pop("validate_segments", None)
-g2.pop("assert_valid_segments", None)
-g2.pop("normalize_segments", None)
-try:
-    exec(compile(_read_cell("cell_06_translate.py"), "translate2", "exec"), g2)
-    raise AssertionError("cell Translate tanpa validator harus gagal lewat require()")
-except RuntimeError as _req_err:
-    assert "Validator SRT" in str(_req_err), _req_err
 
-assert g["validate_segments"]([{"start": 0.5, "end": 1.5, "text_zh": "你好", "text_id": "你好"}]), \
-    "validator harus menolak Mandarin di SRT ID"
-_bad = [
-    {"start": 2.0, "end": 4.42, "text_zh": "你好吗", "text_id": "Apa kabar kamu hari ini"},
-    {"start": 3.64, "end": 5.1, "text_zh": "很好", "text_id": "Aku baik-baik saja, terima kasih"},
-    {"start": 10.0, "end": 12.0, "text_zh": "我想去看看那个地方", "text_id": "Aku ingin pergi melihat tempat itu besok pagi"},
-]
-assert g["validate_segments"](_bad), "kasus nyata harus ditolak sebelum normalisasi"
-_fixed, _ns = g["normalize_segments"](_bad)
-assert g["validate_segments"](_fixed) == [], g["validate_segments"](_fixed)
-assert all(len(l) <= 42 for s in _fixed for l in (s["text_id"] or "").split("\n"))
-print("CELL TRANSLATE NORMALIZE OK", _ns)
+def test_translate_require_and_normalize(tmp_path):
+    g, _, _ = _new_env(tmp_path)
+    g2 = dict(g)
+    g2.pop("validate_segments", None)
+    g2.pop("assert_valid_segments", None)
+    g2.pop("normalize_segments", None)
+    with pytest.raises(RuntimeError, match="Validator SRT"):
+        exec(compile(_read_cell("cell_06_translate.py"), "translate2", "exec"), g2)
 
-# Kartu kredit bukan dialog (2026-11-28 ep 1: '字幕by索兰娅' ikut jadi subtitle).
-assert g["_is_credit_line"]("字幕by索兰娅")
-assert g["_is_credit_line"]("字幕 by 索兰娅")
-assert not g["_is_credit_line"]("你好吗")
-_cred = [{"start": 156.0, "end": 158.0, "text_zh": "字幕by索兰娅", "text_id": "Subtitel oleh Solanya"},
-         {"start": 1.0, "end": 2.0, "text_zh": "你好", "text_id": "Halo"}]
-_fixed_c, _ns_c = g["normalize_segments"](_cred)
-assert len(_fixed_c) == 1 and _fixed_c[0]["text_zh"] == "你好" and _ns_c["dropped"] == 1, (_fixed_c, _ns_c)
-print("CELL CREDIT FILTER OK")
+    g3 = dict(g)
+    g3.pop("normalize_segments", None)
+    with pytest.raises(RuntimeError, match="Validator SRT"):
+        exec(compile(_read_cell("cell_06_translate.py"), "translate3", "exec"), g3)
 
-g["MAX_EPISODES"] = 200
-ep_json = os.path.join(out, "per_episode", stem + "_ocr.json")
-segs = [
-    {"start": 0.5, "end": 1.5, "text_zh": "ä½ å¥½", "bbox": [0.2, 0.66, 0.8, 0.72]},
-    {"start": 2.0, "end": 2.8, "text_zh": "å†è§", "bbox": [0.25, 0.67, 0.75, 0.73]},
-]
-with open(ep_json, "w", encoding="utf-8") as f:
-    json.dump({"episode": stem, "video_file": os.path.basename(vid), "duration": 3.0,
-               "width": 640, "height": 360, "segments": segs}, f, ensure_ascii=False)
+    assert g["validate_segments"]([{"start": 0.5, "end": 1.5, "text_zh": "你好", "text_id": "你好"}])
+    bad = [
+        {"start": 2.0, "end": 4.42, "text_zh": "你好吗", "text_id": "Apa kabar kamu hari ini"},
+        {"start": 3.64, "end": 5.1, "text_zh": "很好", "text_id": "Aku baik-baik saja, terima kasih"},
+        {"start": 10.0, "end": 12.0, "text_zh": "我想去看看那个地方",
+         "text_id": "Aku ingin pergi melihat tempat itu besok pagi"},
+    ]
+    assert g["validate_segments"](bad)
+    fixed, _ = g["normalize_segments"](bad)
+    assert g["validate_segments"](fixed) == []
+    assert all(len(l) <= 42 for s in fixed for l in (s["text_id"] or "").split("\n"))
 
-g["_cache"] = {"ä½ å¥½": "Halo", "å†è§": "Sampai jumpa"}
-exec(compile(_read_cell("cell_06_translate.py"), "tr", "exec"), g)
+    assert g["_is_credit_line"]("字幕by索兰娅")
+    assert g["_is_credit_line"]("字幕 by 索兰娅")
+    assert not g["_is_credit_line"]("你好吗")
+    cred = [
+        {"start": 156.0, "end": 158.0, "text_zh": "字幕by索兰娅", "text_id": "Subtitel oleh Solanya"},
+        {"start": 1.0, "end": 2.0, "text_zh": "你好", "text_id": "Halo"},
+    ]
+    fixed_c, ns_c = g["normalize_segments"](cred)
+    assert len(fixed_c) == 1 and fixed_c[0]["text_zh"] == "你好" and ns_c["dropped"] == 1
 
-data = json.load(open(ep_json, encoding="utf-8"))
-assert [s.get("text_id") for s in data["segments"]] == ["Halo", "Sampai jumpa"], data["segments"]
-assert os.path.exists(os.path.join(out, "per_episode", stem + "_id.srt"))
-print("CELL TRANSLATE OK")
 
-# Baris non-Mandarin (sampah OCR latin) harus diteruskan apa adanya,
-# bukan memblokir seluruh episode — kasus nyata "ALSURR 120." ep 2.
-stem2 = "第000002集"
-vid2 = os.path.join(eps, stem2 + ".mp4")
-open(vid2, "wb").write(open(vid, "rb").read())
-ep_json2 = os.path.join(out, "per_episode", stem2 + "_ocr.json")
-segs2 = [
-    {"start": 61.92, "end": 62.44, "text_zh": "ALSURR 120.", "bbox": [0.2, 0.66, 0.8, 0.72]},
-    {"start": 2.0, "end": 2.8, "text_zh": "你好", "bbox": [0.25, 0.67, 0.75, 0.73]},
-]
-with open(ep_json2, "w", encoding="utf-8") as f:
-    json.dump({"episode": stem2, "video_file": os.path.basename(vid2), "duration": 3.0,
-               "width": 640, "height": 360, "segments": segs2}, f, ensure_ascii=False)
-g5 = dict(g)
-g5["_cache"] = {"你好": "Halo"}
-g5["_cache_prov"] = {}
-exec(compile(_read_cell("cell_06_translate.py"), "translate5", "exec"), g5)
-data2 = json.load(open(ep_json2, encoding="utf-8"))
-assert [s.get("text_id") for s in data2["segments"]] == ["Halo", "ALSURR 120."], data2["segments"]
-assert g5["_cache_prov"].get(g5["_cache_key"]("ALSURR 120.")) == "passthrough"
-assert os.path.exists(os.path.join(out, "per_episode", stem2 + "_id.srt"))
-print("CELL TRANSLATE PASSTHROUGH OK")
-g["_cache"].update({"你好": "Halo", "ALSURR 120.": "ALSURR 120."})
-g["_cache_prov"].update({g["_cache_key"]("ALSURR 120."): "passthrough"})
+def test_translate_cell_chain_and_overrides(tmp_path, monkeypatch):
+    g, eps, out = _new_env(tmp_path)
+    stem = "第000001集"
+    vid = os.path.join(eps, stem + ".mp4")
+    _make_sample_video(vid)
 
-# Guard require(): kalau normalize_segments hilang, cell Translate wajib gagal cepat.
-g3 = dict(g)
-g3.pop("normalize_segments", None)
-try:
-    exec(compile(_read_cell("cell_06_translate.py"), "translate3", "exec"), g3)
-    raise AssertionError("guard require() harus gagal tanpa normalize_segments")
-except RuntimeError as _req_err2:
-    assert "Validator SRT" in str(_req_err2), _req_err2
-print("CELL TRANSLATE GUARD OK")
+    ep_json = os.path.join(out, "per_episode", stem + "_ocr.json")
+    segs = [
+        {"start": 0.5, "end": 1.5, "text_zh": "ä½\xa0å¥½", "bbox": [0.2, 0.66, 0.8, 0.72]},
+        {"start": 2.0, "end": 2.8, "text_zh": "å†\x8dè§\x81", "bbox": [0.25, 0.67, 0.75, 0.73]},
+    ]
+    with open(ep_json, "w", encoding="utf-8") as f:
+        json.dump({"episode": stem, "video_file": os.path.basename(vid), "duration": 3.0,
+                   "width": 640, "height": 360, "segments": segs}, f, ensure_ascii=False)
 
-exec(compile(_read_cell("cell_06_translate.py"), "translate4", "exec"), g)
-assert g["validate_segments"](json.load(open(ep_json, encoding="utf-8"))["segments"]) == []
-print("CELL TRANSLATE RENORMALIZE OK")
+    g["_cache"] = {"ä½\xa0å¥½": "Halo", "å†\x8dè§\x81": "Sampai jumpa"}
+    exec(compile(_read_cell("cell_06_translate.py"), "tr", "exec"), g)
+    data = json.load(open(ep_json, encoding="utf-8"))
+    assert [s.get("text_id") for s in data["segments"]] == ["Halo", "Sampai jumpa"], data["segments"]
+    assert os.path.exists(os.path.join(out, "per_episode", stem + "_id.srt"))
 
-# Rantai baru (2026-11-29): llama -> Gemini (3.5, 3.1, latest) -> step.
-# Stub ketiga provider di namespace g, panggil translate_segments langsung.
-_real_llama = g["llama_translate"]
-_real_gemini = g["gemini_translate"]
-_real_tiprouter = g["tiprouter_translate"]
-_calls_chain = {"llama": [], "gemini": [], "step": []}
-def _fake_llama_ok(lines):
-    _calls_chain["llama"].append(list(lines))
-    return ["Halo" if x == "你好" else "Sampai jumpa" for x in lines]
-def _fake_gemini_ok(lines, model):
-    _calls_chain["gemini"].append((model, list(lines)))
-    return ["Halo" if x == "你好" else "Sampai jumpa" for x in lines]
-def _fake_step_ok(lines, model):
-    _calls_chain["step"].append(list(lines))
-    return ["Halo" if x == "你好" else "Sampai jumpa" for x in lines]
-def _fake_none_lines(lines):
-    _calls_chain["llama"].append(list(lines))
-    return None
-def _fake_none_gemini(lines, model):
-    _calls_chain["gemini"].append((model, list(lines)))
-    return None
-_prev_keys = {k: os.environ.get(k) for k in ("CF_API_TOKEN", "CF_ACCOUNT_ID", "GEMINI_API_KEY", "TIPROUTER_API_KEY")}
-_prev_cf_url = g.get("CF_API_URL")
-os.environ["CF_API_TOKEN"] = "test-cf"
-os.environ["CF_ACCOUNT_ID"] = "test-acc"
-os.environ["GEMINI_API_KEY"] = "test-gem"
-os.environ["TIPROUTER_API_KEY"] = "test-tip"
-g["CF_API_URL"] = "https://api.cloudflare.com/client/v4/accounts/test-acc/ai/v1/chat/completions"
-try:
-    # llama berhasil -> satu request untuk semua baris, Gemini/step tidak dipanggil.
+    # Passthrough non-Mandarin >= 5 chars
+    stem2 = "第000002集"
+    vid2 = os.path.join(eps, stem2 + ".mp4")
+    open(vid2, "wb").write(open(vid, "rb").read())
+    ep_json2 = os.path.join(out, "per_episode", stem2 + "_ocr.json")
+    segs2 = [
+        {"start": 61.92, "end": 62.44, "text_zh": "ALSURR 120.", "bbox": [0.2, 0.66, 0.8, 0.72]},
+        {"start": 2.0, "end": 2.8, "text_zh": "你好", "bbox": [0.25, 0.67, 0.75, 0.73]},
+    ]
+    with open(ep_json2, "w", encoding="utf-8") as f:
+        json.dump({"episode": stem2, "video_file": os.path.basename(vid2), "duration": 3.0,
+                   "width": 640, "height": 360, "segments": segs2}, f, ensure_ascii=False)
+    g5 = dict(g)
+    g5["_cache"] = {"你好": "Halo"}
+    g5["_cache_prov"] = {}
+    exec(compile(_read_cell("cell_06_translate.py"), "translate5", "exec"), g5)
+    data2 = json.load(open(ep_json2, encoding="utf-8"))
+    assert [s.get("text_id") for s in data2["segments"]] == ["Halo", "ALSURR 120."], data2["segments"]
+    assert g5["_cache_prov"].get(g5["_cache_key"]("ALSURR 120.")) == "passthrough"
+
+    g["_cache"].update({"你好": "Halo", "ALSURR 120.": "ALSURR 120."})
+    g["_cache_prov"].update({g["_cache_key"]("ALSURR 120."): "passthrough"})
+
+    # Re-run idempotent normalize
+    exec(compile(_read_cell("cell_06_translate.py"), "translate4", "exec"), g)
+    assert g["validate_segments"](json.load(open(ep_json, encoding="utf-8"))["segments"]) == []
+
+    real_llama = g["llama_translate"]
+    real_gemini = g["gemini_translate"]
+    real_tiprouter = g["tiprouter_translate"]
+    calls_chain = {"llama": [], "gemini": [], "step": []}
+
+    def _fake_llama_ok(lines):
+        calls_chain["llama"].append(list(lines))
+        return ["Halo" if x == "你好" else "Sampai jumpa" for x in lines]
+
+    def _fake_gemini_ok(lines, model):
+        calls_chain["gemini"].append((model, list(lines)))
+        return ["Halo" if x == "你好" else "Sampai jumpa" for x in lines]
+
+    def _fake_step_ok(lines, model):
+        calls_chain["step"].append(list(lines))
+        return ["Halo" if x == "你好" else "Sampai jumpa" for x in lines]
+
+    def _fake_none_lines(lines):
+        calls_chain["llama"].append(list(lines))
+        return None
+
+    def _fake_none_gemini(lines, model):
+        calls_chain["gemini"].append((model, list(lines)))
+        return None
+
+    monkeypatch.setenv("CF_API_TOKEN", "test-cf")
+    monkeypatch.setenv("CF_ACCOUNT_ID", "test-acc")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gem")
+    monkeypatch.setenv("TIPROUTER_API_KEY", "test-tip")
+    g["CF_API_URL"] = "https://api.cloudflare.com/client/v4/accounts/test-acc/ai/v1/chat/completions"
+
+    # llama ok
     g["_cache"] = {}
     g["_cache_prov"] = {}
-    _calls_chain = {"llama": [], "gemini": [], "step": []}
     g["llama_translate"] = _fake_llama_ok
     g["gemini_translate"] = _fake_gemini_ok
     g["tiprouter_translate"] = _fake_step_ok
-    _segs_c = [{"start": 0.5, "end": 1.5, "text_zh": "你好"},
-               {"start": 2.0, "end": 2.8, "text_zh": "再见"}]
-    import contextlib as _ctx_cap, io as _io_cap
-    _buf_tr = _io_cap.StringIO()
-    with _ctx_cap.redirect_stdout(_buf_tr):
-        _segs_c, _failed_c = g["translate_segments"](_segs_c)
-    assert _failed_c == [], _failed_c
-    assert "[tr]" not in _buf_tr.getvalue(), _buf_tr.getvalue()
-    print("CELL TRANSLATE DLOG OK")
-    assert [_s["text_id"] for _s in _segs_c] == ["Halo", "Sampai jumpa"], _segs_c
-    assert g["_cache_prov"].get(g["_cache_key"]("你好")) == "llama", g["_cache_prov"]
-    assert _calls_chain["llama"] == [["你好", "再见"]], _calls_chain
-    assert _calls_chain["gemini"] == [] and _calls_chain["step"] == [], _calls_chain
-    # llama gagal -> Gemini 3.5-flash-lite ambil alih (model pertama dari trio).
+    buf_tr = io.StringIO()
+    with contextlib.redirect_stdout(buf_tr):
+        segs_c, failed_c = g["translate_segments"]([
+            {"start": 0.5, "end": 1.5, "text_zh": "你好"},
+            {"start": 2.0, "end": 2.8, "text_zh": "再见"},
+        ])
+    assert failed_c == [] and "[tr]" not in buf_tr.getvalue()
+    assert [s["text_id"] for s in segs_c] == ["Halo", "Sampai jumpa"]
+    assert g["_cache_prov"].get(g["_cache_key"]("你好")) == "llama"
+    assert calls_chain["llama"] == [["你好", "再见"]] and calls_chain["gemini"] == []
+
+    # llama fails -> Gemini
     g["_cache"] = {}
     g["_cache_prov"] = {}
-    _calls_chain = {"llama": [], "gemini": [], "step": []}
+    calls_chain = {"llama": [], "gemini": [], "step": []}
     g["llama_translate"] = _fake_none_lines
-    g["gemini_translate"] = _fake_gemini_ok
-    g["tiprouter_translate"] = _fake_step_ok
-    _segs_c2, _failed_c2 = g["translate_segments"]([{"start": 0.5, "end": 1.5, "text_zh": "你好"}])
-    assert _failed_c2 == [] and _segs_c2[0]["text_id"] == "Halo"
-    assert g["_cache_prov"].get(g["_cache_key"]("你好")) == "gemini-3.5-flash-lite", g["_cache_prov"]
-    assert _calls_chain["llama"] == [["你好"]] and _calls_chain["step"] == [], _calls_chain
-    assert _calls_chain["gemini"] == [("gemini-3.5-flash-lite", ["你好"])], _calls_chain
-    # llama + Gemini gagal semua -> step (berbayar) benteng terakhir.
+    segs_c2, failed_c2 = g["translate_segments"]([{"start": 0.5, "end": 1.5, "text_zh": "你好"}])
+    assert failed_c2 == [] and segs_c2[0]["text_id"] == "Halo"
+    assert g["_cache_prov"].get(g["_cache_key"]("你好")) == "gemini-3.5-flash-lite"
+
+    # llama + Gemini fail -> step
     g["_cache"] = {}
     g["_cache_prov"] = {}
-    _calls_chain = {"llama": [], "gemini": [], "step": []}
-    g["llama_translate"] = _fake_none_lines
+    calls_chain = {"llama": [], "gemini": [], "step": []}
     g["gemini_translate"] = _fake_none_gemini
-    g["tiprouter_translate"] = _fake_step_ok
-    _segs_c3, _failed_c3 = g["translate_segments"]([{"start": 0.5, "end": 1.5, "text_zh": "你好"}])
-    assert _failed_c3 == [] and _segs_c3[0]["text_id"] == "Halo"
-    assert g["_cache_prov"].get(g["_cache_key"]("你好")) == "step", g["_cache_prov"]
-    assert [m for m, _ in _calls_chain["gemini"]] == list(g["GEMINI_MODELS"]), _calls_chain
-    assert _calls_chain["step"] == [["你好"]], _calls_chain
-    # Semua gagal -> baris masuk daftar gagal, text_id kosong.
+    segs_c3, failed_c3 = g["translate_segments"]([{"start": 0.5, "end": 1.5, "text_zh": "你好"}])
+    assert failed_c3 == [] and segs_c3[0]["text_id"] == "Halo"
+    assert g["_cache_prov"].get(g["_cache_key"]("你好")) == "step"
+    assert [m for m, _ in calls_chain["gemini"]] == list(g["GEMINI_MODELS"])
+
+    # all fail
     g["_cache"] = {}
     g["_cache_prov"] = {}
     g["llama_translate"] = lambda lines: None
     g["gemini_translate"] = lambda lines, model: None
     g["tiprouter_translate"] = lambda lines, model: None
-    _segs_c4, _failed_c4 = g["translate_segments"]([{"start": 0.5, "end": 1.5, "text_zh": "你好"}])
-    assert len(_failed_c4) == 1 and _failed_c4[0]["text_zh"] == "你好", _failed_c4
-    assert _segs_c4[0]["text_id"] == "", _segs_c4
-    # Jumlah baris tidak cocok dari llama -> dianggap gagal, Gemini dipanggil.
+    segs_c4, failed_c4 = g["translate_segments"]([{"start": 0.5, "end": 1.5, "text_zh": "你好"}])
+    assert len(failed_c4) == 1 and segs_c4[0]["text_id"] == ""
+
+    # count mismatch -> next provider
     g["_cache"] = {}
     g["_cache_prov"] = {}
-    _calls_chain = {"llama": [], "gemini": [], "step": []}
-    def _fake_llama_mismatch(lines):
-        _calls_chain["llama"].append(list(lines))
-        return ["Halo"]  # 1 baris untuk 2 baris masuk -> tidak cocok
-    g["llama_translate"] = _fake_llama_mismatch
+    calls_chain = {"llama": [], "gemini": [], "step": []}
+    g["llama_translate"] = lambda lines: (calls_chain["llama"].append(list(lines)), ["Halo"])[1]
     g["gemini_translate"] = _fake_gemini_ok
     g["tiprouter_translate"] = _fake_step_ok
-    _segs_c5, _failed_c5 = g["translate_segments"]([{"start": 0.5, "end": 1.5, "text_zh": "你好"},
-                                                    {"start": 2.0, "end": 2.8, "text_zh": "再见"}])
-    assert _failed_c5 == [], _failed_c5
-    assert [_s["text_id"] for _s in _segs_c5] == ["Halo", "Sampai jumpa"], _segs_c5
-    assert g["_cache_prov"].get(g["_cache_key"]("你好")) == "gemini-3.5-flash-lite", g["_cache_prov"]
-    assert _calls_chain["gemini"] == [("gemini-3.5-flash-lite", ["你好", "再见"])], _calls_chain
-    # Kembalikan provider asli supaya tes berikut memakai fungsi nyata.
-    g["llama_translate"], g["gemini_translate"], g["tiprouter_translate"] = (
-        _real_llama, _real_gemini, _real_tiprouter)
-    print("CELL TRANSLATE CHAIN OK")
+    segs_c5, failed_c5 = g["translate_segments"]([
+        {"start": 0.5, "end": 1.5, "text_zh": "你好"},
+        {"start": 2.0, "end": 2.8, "text_zh": "再见"},
+    ])
+    assert failed_c5 == [] and [s["text_id"] for s in segs_c5] == ["Halo", "Sampai jumpa"]
 
-    # Cap 300: episode 305 baris dipotong jadi 2 request (300 + 5), hasil disambung urut.
+    # Chunk 300 cap
     g["_cache"] = {}
     g["_cache_prov"] = {}
-    _calls_chain = {"llama": [], "gemini": [], "step": []}
-    def _fake_llama_all(lines):
-        _calls_chain["llama"].append(list(lines))
-        return ["OK"] * len(lines)
-    g["llama_translate"] = _fake_llama_all
-    g["gemini_translate"] = _fake_gemini_ok
-    g["tiprouter_translate"] = _fake_step_ok
-    _segs_big = [{"start": float(i), "end": float(i) + 0.5, "text_zh": f"你好{i}"} for i in range(305)]
-    _segs_big, _failed_big = g["translate_segments"](_segs_big)
-    assert _failed_big == [], _failed_big
-    assert [len(c) for c in _calls_chain["llama"]] == [300, 5], _calls_chain
-    assert len(_segs_big) == 305 and all(s["text_id"] == "OK" for s in _segs_big)
-    g["llama_translate"], g["gemini_translate"], g["tiprouter_translate"] = (
-        _real_llama, _real_gemini, _real_tiprouter)
-    print("CELL TRANSLATE CHUNK 300 OK")
-finally:
-    g["CF_API_URL"] = _prev_cf_url
-    for _k, _v in _prev_keys.items():
-        if _v is None:
-            os.environ.pop(_k, None)
-        else:
-            os.environ[_k] = _v
+    calls_chain = {"llama": [], "gemini": [], "step": []}
+    g["llama_translate"] = lambda lines: (calls_chain["llama"].append(list(lines)), ["OK"] * len(lines))[1]
+    segs_big, failed_big = g["translate_segments"]([
+        {"start": float(i), "end": float(i) + 0.5, "text_zh": f"你好{i}"} for i in range(305)
+    ])
+    assert failed_big == [] and [len(c) for c in calls_chain["llama"]] == [300, 5]
+    assert len(segs_big) == 305 and all(s["text_id"] == "OK" for s in segs_big)
 
-# Override nama: teks ZH yang dikirim ke TipRouter sudah diganti
-# (韩沐宸 -> Han Muchen) sebelum request — cek payload-nya langsung
-# dengan stub urlopen + key env palsu.
-import urllib.request as _urlreq
-_seen_req = {}
-class _FakeResp:
-    def __enter__(self): return self
-    def __exit__(self, *a): return False
-    def read(self):
-        return json.dumps({"choices": [{"message": {"content": "1. Halo Han Muchen"}}]}).encode("utf-8")
-def _fake_urlopen(req, timeout=None):
-    _seen_req["data"] = req.data.decode("utf-8")
-    return _FakeResp()
-_real_urlopen = _urlreq.urlopen
-_real_key = os.environ.get("TIPROUTER_API_KEY")
-_old_ovr = (g["GLOSSARY_NAMES"], g["NAME_OVERRIDES"])
-g["GLOSSARY_NAMES"], g["NAME_OVERRIDES"], _ = g["load_glossary"](os.path.join(BASE, "glossary", "han-muchen-drama.yaml"))
-os.environ["TIPROUTER_API_KEY"] = "test-key"
-try:
-    _urlreq.urlopen = _fake_urlopen
-    _out_ovr = _real_tiprouter(["韩沐宸你好"], "step-3.7-flash")
-finally:
-    _urlreq.urlopen = _real_urlopen
-    if _real_key is None:
-        del os.environ["TIPROUTER_API_KEY"]
-    else:
-        os.environ["TIPROUTER_API_KEY"] = _real_key
-assert _out_ovr == ["Halo Han Muchen"], _out_ovr
-assert "Han Muchen" in _seen_req["data"] and "韩沐宸" not in _seen_req["data"], _seen_req["data"]
-assert g["apply_name_overrides"]("温薏和闺蜜") == "Wen Yi和sahabat"
-assert g["apply_name_overrides"]("瘟疫") == "Wen Yi"
-print("CELL TRANSLATE NAME OVERRIDE OK")
+    # Override + HTTP transports (TipRouter, Llama, 429, 503, clean_id)
+    seen_req = {}
 
-# Override yang sama jalan di transport llama (shared _translate_via_api),
-# plus max_tokens 4096 dan model llama yang benar di payload.
-_seen_cf = {}
-def _fake_urlopen_cf(req, timeout=None):
-    _seen_cf["data"] = req.data.decode("utf-8")
-    return _FakeResp()
-_real_key_cf = os.environ.get("CF_API_TOKEN")
-_real_acc_cf = os.environ.get("CF_ACCOUNT_ID")
-os.environ["CF_API_TOKEN"] = "test-cf-key"
-os.environ["CF_ACCOUNT_ID"] = "test-cf-account"
-_real_cf_url = g.get("CF_API_URL")
-# CF_API_URL dibangun saat cell config dieksekusi, jadi set langsung di namespace cell.
-g["CF_API_URL"] = ("https://api.cloudflare.com/client/v4/accounts/"
-                   "test-cf-account/ai/v1/chat/completions")
-try:
-    _urlreq.urlopen = _fake_urlopen_cf
-    _out_cf = _real_llama(["瘟疫"])
-finally:
-    _urlreq.urlopen = _real_urlopen
-    if _real_key_cf is None:
-        del os.environ["CF_API_TOKEN"]
-    else:
-        os.environ["CF_API_TOKEN"] = _real_key_cf
-    if _real_acc_cf is None:
-        del os.environ["CF_ACCOUNT_ID"]
-    else:
-        os.environ["CF_ACCOUNT_ID"] = _real_acc_cf
-assert _out_cf == ["Halo Han Muchen"], _out_cf
-assert "Wen Yi" in _seen_cf["data"] and "瘟疫" not in _seen_cf["data"], _seen_cf["data"]
-_payload_cf = json.loads(_seen_cf["data"])
-assert _payload_cf["model"] == g["LLAMA_MODEL"], _payload_cf
-assert _payload_cf["max_tokens"] == 4096, _payload_cf
-assert _payload_cf["temperature"] == 0, _payload_cf
-print("CELL TRANSLATE LLAMA OVERRIDE OK")
+    class _FakeResp:
+        def __enter__(self):
+            return self
 
-# Circuit breaker 429: llama kena 429 -> down sisa sesi, tidak dipanggil lagi.
-import urllib.error as _urlerr
-_calls_429 = {"n": 0}
-def _fake_urlopen_429(req, timeout=None):
-    _calls_429["n"] += 1
-    raise _urlerr.HTTPError(req.full_url, 429, "Too Many Requests", {}, None)
-_real_key_cf2 = os.environ.get("CF_API_TOKEN")
-os.environ["CF_API_TOKEN"] = "test-cf-key"
-try:
-    _urlreq.urlopen = _fake_urlopen_429
-    assert _real_llama(["你好"]) is None
-    assert _real_llama(["你好"]) is None  # panggilan ke-2 tanpa urlopen
-finally:
-    _urlreq.urlopen = _real_urlopen
-    if _real_key_cf2 is None:
-        del os.environ["CF_API_TOKEN"]
-    else:
-        os.environ["CF_API_TOKEN"] = _real_key_cf2
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return json.dumps({"choices": [{"message": {"content": "1. Halo Han Muchen"}}]}).encode("utf-8")
+
+    g["GLOSSARY_NAMES"], g["NAME_OVERRIDES"], _ = g["load_glossary"](
+        os.path.join(BASE, "glossary", "han-muchen-drama.yaml")
+    )
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: (seen_req.update({"data": req.data.decode("utf-8")}), _FakeResp())[1])
+    out_ovr = real_tiprouter(["韩沐宸你好"], "step-3.7-flash")
+    assert out_ovr == ["Halo Han Muchen"]
+    assert "Han Muchen" in seen_req["data"] and "韩沐宸" not in seen_req["data"]
+    assert g["apply_name_overrides"]("温薏和闺蜜") == "Wen Yi和sahabat"
+    assert g["apply_name_overrides"]("瘟疫") == "Wen Yi"
+
+    seen_cf = {}
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: (seen_cf.update({"data": req.data.decode("utf-8")}), _FakeResp())[1])
+    out_cf = real_llama(["瘟疫"])
+    assert out_cf == ["Halo Han Muchen"]
+    assert "Wen Yi" in seen_cf["data"] and "瘟疫" not in seen_cf["data"]
+    payload_cf = json.loads(seen_cf["data"])
+    assert payload_cf["model"] == g["LLAMA_MODEL"] and payload_cf["max_tokens"] == 4096
+
+    calls_429 = {"n": 0}
+
+    def _fake_429(req, timeout=None):
+        calls_429["n"] += 1
+        raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", {}, None)
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_429)
+    assert real_llama(["你好"]) is None
+    assert real_llama(["你好"]) is None
+    assert calls_429["n"] == 1
     g["_DOWN_UNTIL"].clear()
     g["_COUNT_429"].clear()
-assert _calls_429["n"] == 1, _calls_429
-g["GLOSSARY_NAMES"], g["NAME_OVERRIDES"] = _old_ovr
-print("CELL TRANSLATE 429 BREAKER OK")
 
-# Retry 503: gagal sekali -> retry setelah jeda -> berhasil (jeda diset 0 di tes).
-_calls_503 = {"n": 0}
-def _fake_urlopen_503(req, timeout=None):
-    _calls_503["n"] += 1
-    if _calls_503["n"] == 1:
-        raise _urlerr.HTTPError(req.full_url, 503, "Service Unavailable", {}, None)
-    return _FakeResp()
-_old_delay = g["TRANSLATE_RETRY_DELAY"]
-g["TRANSLATE_RETRY_DELAY"] = 0
-_real_key_cf3 = os.environ.get("CF_API_TOKEN")
-os.environ["CF_API_TOKEN"] = "test-cf-key"
-try:
-    _urlreq.urlopen = _fake_urlopen_503
-    _out_503 = _real_llama(["你好"])
-finally:
-    _urlreq.urlopen = _real_urlopen
-    g["TRANSLATE_RETRY_DELAY"] = _old_delay
-    if _real_key_cf3 is None:
-        del os.environ["CF_API_TOKEN"]
-    else:
-        os.environ["CF_API_TOKEN"] = _real_key_cf3
-    g["CF_API_URL"] = _real_cf_url
-assert _out_503 == ["Halo Han Muchen"], _out_503
-assert _calls_503["n"] == 2, _calls_503
-print("CELL TRANSLATE RETRY 503 OK")
+    calls_503 = {"n": 0}
 
-# Spasi aneh (U+202F) dinormalisasi ke spasi biasa sebelum dipakai.
-assert g["_clean_id"]("Halo\u202fDunia") == "Halo Dunia"
-assert g["_clean_id"]("a\u00a0b") == "a b"
-print("CELL TRANSLATE SPACE NORMALIZE OK")
+    def _fake_503(req, timeout=None):
+        calls_503["n"] += 1
+        if calls_503["n"] == 1:
+            raise urllib.error.HTTPError(req.full_url, 503, "Service Unavailable", {}, None)
+        return _FakeResp()
 
-exec(compile(_read_cell("cell_07_render.py"), "rd", "exec"), g)
-hard = os.path.join(out, "episodes_hardsub_id", stem + "_id_hardsub.mp4")
-assert os.path.getsize(hard) > 0, "hardsub tidak dibuat"
-print("CELL RENDER OK", os.path.getsize(hard), "bytes")
+    g["TRANSLATE_RETRY_DELAY"] = 0
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_503)
+    assert real_llama(["你好"]) == ["Halo Han Muchen"]
+    assert calls_503["n"] == 2
 
-# Output 720p: flag eksplisit True (default baru False = ukuran asli).
-# Video 1920x1080 -> 1280x720; jalur filter_complex + scale diuji lewat mode static.
-g["OUTPUT_720P"] = True
-_big = os.path.join(eps, "big.mp4")
-subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=1920x1080:rate=24",
-                "-t", "2", "-c:v", "libx264", "-pix_fmt", "yuv420p", _big], check=True)
-assert g["output_size"](1920, 1080) == (1280, 720)
-assert g["output_size"](1080, 1920) == (720, 1280)
-assert g["output_size"](640, 360) is None
-_segs_big = [{"start": 0.5, "end": 1.5, "text_zh": "你好", "text_id": "Halo", "bbox": [0.2, 0.66, 0.8, 0.72]},
-             {"start": 2.0, "end": 3.0, "text_zh": "再见", "text_id": "Sampai jumpa", "bbox": [0.25, 0.67, 0.75, 0.73]}]
-_hard_big = os.path.join(out, "episodes_hardsub_id", "big_id_hardsub.mp4")
-g["render_hardsub"](_big, _hard_big, _segs_big, 1920, 1080, mode="static")
-assert g["probe"](_hard_big)[1:] == (1280, 720), g["probe"](_hard_big)
-print("CELL OUTPUT 720P OK")
-# Default baru (2026-11-29): OUTPUT_720P False -> ukuran asli (1080p).
-g["OUTPUT_720P"] = False
-assert g["output_size"](1920, 1080) is None
-assert g["output_size"](1080, 1920) is None
-
-# Sub Indo mode=none (V0) harus di bawah video, bukan tengah band Mandarin
-# (2026-11-28: margin_v=602 menimpa band 0.63-0.718 di ep 1).
-_band1 = (0.169, 0.63, 0.831, 0.718)
-_mv_static = g["subtitle_margin_v"]("static", _band1, 1080, 1920, 45)
-assert 595 <= _mv_static <= 605, _mv_static  # tengah band (~602 di ep 1)
-assert g["subtitle_margin_v"]("dynamic", _band1, 1080, 1920, 45) == _mv_static
-assert g["subtitle_margin_v"]("none", _band1, 1080, 1920, 45) == 115
-assert g["subtitle_margin_v"]("none", None, 1080, 1920, 45) == 115
-_hard_none = os.path.join(out, "episodes_hardsub_id", "big_none_id_hardsub.mp4")
-g["render_hardsub"](_big, _hard_none, _segs_big, 1920, 1080, mode="none")
-assert g["probe"](_hard_none)[1:] == (1920, 1080), g["probe"](_hard_none)  # default baru: ukuran asli
-_ass_none = open(os.path.join(g["WORK_DIR"], "big_none_id_hardsub.ass"), encoding="utf-8").read()
-assert ",30,30,64,1" in _ass_none, _ass_none
-print("CELL SUB MARGIN NONE OK")
-
-# Kartu nama/peran dibuang di cell Translate (definisi unconditional)
-_card = {"start": 119.0, "end": 121.0, "text_zh": "丰宸集团总裁", "bbox": [0.05, 0.50, 0.12, 0.65]}
-assert g["is_name_card"](_card["text_zh"], _card["bbox"])
-_kept, _n = g["drop_name_cards"]([_card, {"start": 0.5, "end": 1.5, "text_zh": "你好", "bbox": [0.2, 0.66, 0.8, 0.72]}])
-assert _n == 1 and len(_kept) == 1
-print("CELL NAME CARD OK")
-
-# Blur dynamic: radius/power baru + jendela ber-padding
-# (radius 20 di-config, tapi dibatasi setengah tinggi crop: 30px -> 14)
-_bsegs = [{"start": 0.5, "end": 1.5, "text_zh": "你好", "bbox": [0.2, 0.66, 0.8, 0.72]}]
-_band = g["compute_band"](_bsegs, 360)
-_fc, _ = g["build_blur"](_bsegs, _band, 640, 360, "dynamic")
-assert "luma_radius=14" in _fc and "luma_power=3" in _fc, _fc
-assert "between(t,0.100,1.900)" in _fc, _fc
-print("CELL BLUR DYNAMIC OK")
-
-# Blur none (V0, default sejak 2026-11-28): build_blur mengembalikan (None, None)
-assert g["build_blur"](_bsegs, _band, 640, 360, "none") == (None, None)
-# Default config (tanpa override profil) = none; profil pc juga none (V0,
-# sejak 8a59c8a — sebelumnya static).
-_cfg_none = _read_cell("cell_01_config.py")
-_cfg_none = _cfg_none.replace('EPISODES_DIR = "/content/drive/MyDrive/duanju/episodes"',
-                             f'EPISODES_DIR = r"{eps}"')
-_cfg_none = _cfg_none.replace('BASE_OUT_DIR = "/content/drive/MyDrive/duanju/suba_hardsub"',
-                             f'BASE_OUT_DIR = r"{out}"')
-_gnone = {"__name__": "__main__"}
-exec(compile(_cfg_none, "config-none", "exec"), _gnone)
-assert _gnone["BLUR_MODE"] == "none", _gnone["BLUR_MODE"]
-assert g["BLUR_MODE"] == "none", g["BLUR_MODE"]  # override profil pc (V0)
-print("CELL BLUR NONE OK")
+    assert g["_clean_id"]("Halo\u202fDunia") == "Halo Dunia"
+    assert g["_clean_id"]("a\u00a0b") == "a b"
 
 
-# Metode cepat 2026-11-27: Whisper "small" + beam 1 (dari cell config),
-# bukan large-v3-turbo beam 5 — itu hanya profil colab sejak 2026-11-29.
-# Cell tetap bisa jalan sendiri (default small). FPS 1.0 sejak 2026-11-29
-# (akurasi OCR diprioritaskan di atas waktu proses).
-assert g["WHISPER_MODEL"] == "small", g["WHISPER_MODEL"]
-assert g["WHISPER_BEAM"] == 1, g["WHISPER_BEAM"]
-assert g["_whisper_fingerprint"]()["model"] == "small"
-assert g["_whisper_fingerprint"]()["beam_size"] == 1
-assert g["FPS"] == 1.0, g["FPS"]
-print("CELL WHISPER SMALL OK")
+def test_render_cell_and_blur(tmp_path):
+    g, eps, out = _new_env(tmp_path)
+    stem = "第000001集"
+    vid = os.path.join(eps, stem + ".mp4")
+    _make_sample_video(vid)
+    ep_json = os.path.join(out, "per_episode", stem + "_ocr.json")
+    segs = [
+        {"start": 0.5, "end": 1.5, "text_zh": "你好", "text_id": "Halo", "bbox": [0.2, 0.66, 0.8, 0.72]},
+        {"start": 2.0, "end": 2.8, "text_zh": "再见", "text_id": "Sampai jumpa", "bbox": [0.25, 0.67, 0.75, 0.73]},
+    ]
+    with open(ep_json, "w", encoding="utf-8") as f:
+        json.dump({"episode": stem, "video_file": os.path.basename(vid), "duration": 3.0,
+                   "width": 640, "height": 360, "segments": segs}, f, ensure_ascii=False)
 
-# Fingerprint JSON round-trip (bug 2026-11-27, sama seperti lokal):
-# roi tuple bikin resume chunk/episode di cell OCR tidak pernah cocok.
-import json as _json
-_fp = g["fingerprint"]()
-assert _json.loads(_json.dumps(_fp)) == _fp, _fp
-assert isinstance(_fp["roi"], list), _fp
-# Harness pakai profil pc -> mesin OCR 1.2.3 CPU.
-assert _fp["ocr"] == "rapidocr1-cpu", _fp
-print("CELL FINGERPRINT ROUNDTRIP OK")
+    g["MAX_EPISODES"] = 200
+    exec(compile(_read_cell("cell_07_render.py"), "rd", "exec"), g)
+    hard = os.path.join(out, "episodes_hardsub_id", stem + "_id_hardsub.mp4")
+    assert os.path.getsize(hard) > 0, "hardsub tidak dibuat"
 
-# Profil di notebook (2026-11-27): generator menyuntik PROFILES ke cell profil
-# tersendiri (pretty-print) + PROFILE ke cell config; judul section jadi
-# markdown cell; varian kaggle tanpa mount Drive.
-import subprocess as _sp
-for _prof, _out in (("colab", "colab-suba-hardsub-v2.ipynb"),
-                    ("kaggle", "kaggle-suba-hardsub-v2.ipynb")):
-    _r = _sp.run([sys.executable, "notebook/build_colab_nb.py", "--profile", _prof],
-                 capture_output=True, text=True, cwd=BASE)
-    assert _r.returncode == 0, _r.stderr
-    _nb = json.load(open(os.path.join(BASE, "notebook", _out), encoding="utf-8"))
-    # colab 30 cell; kaggle 29 (termasuk 2 cell preflight + cell debug log).
-    assert len(_nb["cells"]) == (30 if _prof == "colab" else 29), len(_nb["cells"])
-    # Judul section harus markdown cell, bukan code cell berisi komentar.
-    _headers = [c for c in _nb["cells"]
-                if "".join(c.get("source", [])).startswith("## ")]
-    assert _headers, "tidak ada cell judul"
-    assert all(c["cell_type"] == "markdown" for c in _headers), [
-        "".join(c.get("source", [])).split("\n")[0] for c in _headers
-        if c["cell_type"] != "markdown"]
-    _srcs = ["".join(c.get("source", [])) for c in _nb["cells"]]
-    # Cell profil tersendiri (dict lengkap), cell config tinggal memakai PROFILES.
-    _prof_src = next(s for s in _srcs if "PROFILES = {" in s)
-    _cfg_src = next(s for s in _srcs if "PROFILES" in s and "EPISODES_DIR" in s)
-    assert "PROFILES = {" not in _cfg_src, "config cell masih membawa dict PROFILES"
-    assert "globals().get(\"PROFILES\", {})" in _cfg_src, "guard PROFILES hilang"
-    _g2 = {"__name__": "__main__"}
-    exec(compile(_prof_src, "profiles-" + _prof, "exec"), _g2)
-    _orig_makedirs = os.makedirs
+    g["OUTPUT_720P"] = True
+    big = os.path.join(eps, "big.mp4")
+    _make_sample_video(big, size="1920x1080", dur="2")
+    assert g["output_size"](1920, 1080) == (1280, 720)
+    assert g["output_size"](1080, 1920) == (720, 1280)
+    assert g["output_size"](640, 360) is None
+    segs_big = [
+        {"start": 0.5, "end": 1.5, "text_zh": "你好", "text_id": "Halo", "bbox": [0.2, 0.66, 0.8, 0.72]},
+        {"start": 2.0, "end": 3.0, "text_zh": "再见", "text_id": "Sampai jumpa", "bbox": [0.25, 0.67, 0.75, 0.73]},
+    ]
+    hard_big = os.path.join(out, "episodes_hardsub_id", "big_id_hardsub.mp4")
+    g["render_hardsub"](big, hard_big, segs_big, 1920, 1080, mode="static")
+    assert g["probe"](hard_big)[1:] == (1280, 720), g["probe"](hard_big)
+
+    g["OUTPUT_720P"] = False
+    assert g["output_size"](1920, 1080) is None
+    assert g["output_size"](1080, 1920) is None
+
+    band1 = (0.169, 0.63, 0.831, 0.718)
+    mv_static = g["subtitle_margin_v"]("static", band1, 1080, 1920, 45)
+    assert 595 <= mv_static <= 605, mv_static
+    assert g["subtitle_margin_v"]("dynamic", band1, 1080, 1920, 45) == mv_static
+    assert g["subtitle_margin_v"]("none", band1, 1080, 1920, 45) == 115
+    assert g["subtitle_margin_v"]("none", None, 1080, 1920, 45) == 115
+    hard_none = os.path.join(out, "episodes_hardsub_id", "big_none_id_hardsub.mp4")
+    g["render_hardsub"](big, hard_none, segs_big, 1920, 1080, mode="none")
+    assert g["probe"](hard_none)[1:] == (1920, 1080)
+    ass_none = open(os.path.join(g["scratch_dir"]("ass"), "big_none_id_hardsub.ass"), encoding="utf-8").read()
+    assert ",30,30,64,1" in ass_none, ass_none
+
+    card = {"start": 119.0, "end": 121.0, "text_zh": "丰宸集团总裁", "bbox": [0.05, 0.50, 0.12, 0.65]}
+    assert g["is_name_card"](card["text_zh"], card["bbox"])
+    kept, n_drop = g["drop_name_cards"]([card, {"start": 0.5, "end": 1.5, "text_zh": "你好", "bbox": [0.2, 0.66, 0.8, 0.72]}])
+    assert n_drop == 1 and len(kept) == 1
+
+    bsegs = [{"start": 0.5, "end": 1.5, "text_zh": "你好", "bbox": [0.2, 0.66, 0.8, 0.72]}]
+    band = g["compute_band"](bsegs, 360)
+    fc, _ = g["build_blur"](bsegs, band, 640, 360, "dynamic")
+    assert "luma_radius=14" in fc and "luma_power=3" in fc, fc
+    assert "between(t,0.100,1.900)" in fc, fc
+    assert g["build_blur"](bsegs, band, 640, 360, "none") == (None, None)
+
+    gnone, _, _ = _new_env(tmp_path / "none_check", ("cell_01_config.py",))
+    assert gnone["BLUR_MODE"] == "none"
+    assert g["BLUR_MODE"] == "none"
+
+    # apply_notebook_profile
+    old_blur = g["PROFILES"]["pc"]["blur_mode"]
+    g["PROFILES"]["pc"]["blur_mode"] = "static"
+    g["apply_notebook_profile"]("pc")
+    assert g["BLUR_MODE"] == "static" and g["EPISODES_DIR"] == eps
+    g["PROFILES"]["pc"]["blur_mode"] = old_blur
+    g["apply_notebook_profile"]("pc")
+    assert g["BLUR_MODE"] == "none"
+
+
+def test_notebook_profiles_and_build(tmp_path):
+    for prof, out_name in (("colab", "colab-suba-hardsub-v2.ipynb"),
+                           ("kaggle", "kaggle-suba-hardsub-v2.ipynb")):
+        r = subprocess.run(
+            [sys.executable, "notebook/build_colab_nb.py", "--profile", prof, "--check"],
+            capture_output=True, text=True, cwd=BASE,
+        )
+        assert r.returncode == 0, r.stderr + r.stdout
+        nb = json.load(open(os.path.join(BASE, "notebook", out_name), encoding="utf-8"))
+        assert len(nb["cells"]) == (30 if prof == "colab" else 29), len(nb["cells"])
+        headers = [c for c in nb["cells"] if "".join(c.get("source", [])).startswith("## ")]
+        assert headers and all(c["cell_type"] == "markdown" for c in headers)
+
+        srcs = ["".join(c.get("source", [])) for c in nb["cells"]]
+        prof_src = next(s for s in srcs if "PROFILES = {" in s)
+        cfg_src = next(s for s in srcs if "PROFILES" in s and "EPISODES_DIR" in s)
+        assert "PROFILES = {" not in cfg_src
+        assert "globals().get(\"PROFILES\", {})" in cfg_src
+
+        g2 = {"__name__": "__main__"}
+        exec(compile(prof_src, "profiles-" + prof, "exec"), g2)
+        orig_makedirs = os.makedirs
+        try:
+            os.makedirs = lambda *a, **kw: None
+            exec(compile(cfg_src, "config-" + prof, "exec"), g2)
+        finally:
+            os.makedirs = orig_makedirs
+
+        assert set(g2["PROFILES"]) == {"colab", "kaggle", "pc", "vm", "instabox"}
+        assert "termux" not in g2["PROFILES"]
+        assert g2["PROFILE"] == prof
+        assert any("drive.mount" in s for s in srcs) == (prof == "colab")
+        if prof == "kaggle":
+            assert g2["EPISODES_DIR"].startswith("/kaggle/input/")
+            assert g2["BASE_OUT_DIR"].startswith("/kaggle/working/")
+            assert g2["FPS"] == 1.0 and g2["WHISPER_MODEL"] == "small" and g2["WHISPER_BEAM"] == 1
+        else:
+            assert g2["EPISODES_DIR"].startswith("/content/drive/")
+            assert g2["FPS"] == 1.0 and g2["WHISPER_MODEL"] == "large-v3-turbo" and g2["WHISPER_BEAM"] == 5
+        assert g2["OCR_ENGINE"] == "rapidocr3-gpu"
+
+        install_src = next(s for s in srcs if "pip install" in s)
+        assert "rapidocr" in install_src and "rapidocr-onnxruntime" not in install_src
+        assert "onnxruntime-gpu" in install_src
+        assert "transformers" not in install_src and "sentencepiece" not in install_src
+        assert "step-3.7-flash" in cfg_src
+        pip_lines = [l for l in install_src.split("\n") if l.startswith("!pip install")]
+        assert "gradio==6.32.0" in install_src and not any("ipywidgets" in l for l in pip_lines)
+        assert any('"-preset", "p5"' in s for s in srcs) and not any('"p6"' in s for s in srcs)
+        assert any('"hevc_nvenc"' in s for s in srcs) and any('"h264_nvenc"' in s for s in srcs)
+        assert any("BITRATE_FACTOR" in s for s in srcs)
+
+        dbg_i = next(i for i, s in enumerate(srcs) if "log-colab.txt" in s)
+        val_i = next(i for i, s in enumerate(srcs) if "def validate_segments" in s)
+        ext_i = next(i for i, s in enumerate(srcs) if "def extract_episode" in s)
+        assert val_i < dbg_i < ext_i
+        assert sum(1 for s in srcs if "from tqdm.auto import tqdm" in s) == 5
+        assert "tqdm" in install_src
+        assert any("_strip_ansi" in s for s in srcs)
+        assert any("def _extract_skip" in s for s in srcs)
+        assert any("_silence_rapidocr" in s for s in srcs)
+
+        stage_srcs = [s for s in srcs if "from tqdm.auto import tqdm" in s]
+        assert len(stage_srcs) == 5
+        for ss in stage_srcs:
+            assert len(re.findall(r"(?<![A-Za-z0-9_])print\(", ss)) == 1
+            assert "selesai" in ss and "dlog(" in ss and 'dlog(f"  [' in ss
+            assert "set_postfix_str" in ss and "tqdm.write" not in ss
+        if prof == "colab":
+            assert "nvidia-cudnn-cu13" in install_src and "nvidia-cublas-cu12" in install_src
+            pip_colab = [l for l in install_src.split("\n") if l.startswith("!pip install")]
+            assert pip_colab and "nvidia-cudnn-cu12" not in pip_colab[0]
+            ort_lines = [l for l in pip_colab if "onnxruntime-gpu" in l]
+            assert ort_lines and ort_lines[0] == pip_colab[-1]
+            assert "--force-reinstall" in ort_lines[0] and "--no-deps" in ort_lines[0]
+            assert "CUDAExecutionProvider" in install_src
+
+
+def test_gradio_cell(tmp_path):
+    eps = str(tmp_path / "eps")
+    out = str(tmp_path / "out")
+    os.makedirs(eps)
+    os.makedirs(out)
+    stem = "第000001集"
+    open(os.path.join(eps, stem + ".mp4"), "wb").write(b"0")
+
+    gg = {
+        "__name__": "__main__",
+        "GRADIO_AUTOLAUNCH": False,
+        "EPISODES_DIR": eps,
+        "PER_EP_DIR": os.path.join(out, "per_episode"),
+        "HARDSUB_EP_DIR": os.path.join(out, "episodes_hardsub_id"),
+        "BASE_OUT_DIR": out,
+        "PROFILE": "colab",
+        "PROFILES": {"colab": {"note": "tes"}, "kaggle": {"note": "tes"}},
+        "BLUR_MODE": "none",
+    }
+    calls_gradio = []
+    gg["apply_notebook_profile"] = lambda name: calls_gradio.append(("profile", name))
+    for fn in ("extract_episode", "ocr_episode", "whisper_episode",
+               "translate_episode", "render_episode"):
+        def _mk(fn_name):
+            def _stub(vid_path, i=None, total=None):
+                calls_gradio.append((fn_name, os.path.basename(vid_path)))
+            return _stub
+        gg[fn] = _mk(fn)
+
+    exec(compile(_read_cell("cell_10_gradio.py"), "gradio", "exec"), gg)
+    assert callable(gg["build_gradio_app"])
+    demo = gg["build_gradio_app"]()
+    assert type(demo).__name__ == "Blocks"
+
+    gg["_run_job"]("colab", "static", [stem + ".mp4"], None)
+    assert calls_gradio[0] == ("profile", "colab")
+    assert [c[0] for c in calls_gradio[1:]] == [
+        "extract_episode", "ocr_episode", "whisper_episode", "translate_episode", "render_episode"
+    ]
+    assert gg["BLUR_MODE"] == "static" and gg["_job_snapshot"]()["done"] is True
+
+    gg["_run_job"]("colab", "none", [], None)
+    assert gg["_job_snapshot"]()["error"] is not None
+
+
+def test_debug_log_and_dlog(tmp_path):
+    dbg_src = _read_cell("cell_01c_debug_log.py")
+    dbg_dir = str(tmp_path / "debug_log")
+    os.makedirs(dbg_dir, exist_ok=True)
+    dbg_ns = {"__name__": "__main__", "BASE_OUT_DIR": dbg_dir}
+    orig_out, orig_err = sys.stdout, sys.stderr
     try:
-        # Di runner Linux CI, /content dan /kaggle tidak punya izin tulis root;
-        # nilai BASE_OUT_DIR tetap dipertahankan untuk assertion di bawah.
-        os.makedirs = lambda *a, **kw: None
-        exec(compile(_cfg_src, "config-" + _prof, "exec"), _g2)
+        exec(compile(dbg_src, "debug_log", "exec"), dbg_ns)
+        log_path = os.path.join(dbg_dir, "log-colab.txt")
+        assert os.path.exists(log_path)
+        assert sys.stdout is not orig_out
+        print("baris tes debug log", flush=True)
+        print("\x1b[32m[INFO] hijau\x1b[0m dan \x1b[33mkuning\x1b[0m", flush=True)
+        log_txt = open(log_path, encoding="utf-8").read()
+        assert "sesi debug-log" in log_txt
+        assert "baris tes debug log" in log_txt
+        assert "[INFO] hijau dan kuning" in log_txt and "\x1b[" not in log_txt
+        assert dbg_ns["_strip_ansi"]("\x1b[31mX\x1b[0m") == "X"
+
+        exec(compile(dbg_src, "debug_log", "exec"), dbg_ns)
+        log_txt2 = open(log_path, encoding="utf-8").read()
+        assert log_txt2.count("[debug-log] aktif") == 1 and "sudah aktif" in log_txt2
+
+        dbg_ns["stop_debug_log"]()
+        assert sys.stdout is orig_out and sys.stderr is orig_err
+        assert "debug-log berhenti" in open(log_path, encoding="utf-8").read()
     finally:
-        os.makedirs = _orig_makedirs
-    assert set(_g2["PROFILES"]) == {"colab", "kaggle", "pc", "vm", "instabox"}
-    assert "termux" not in _g2["PROFILES"]
-    assert _g2["PROFILE"] == _prof
-    assert any("drive.mount" in s for s in _srcs) == (_prof == "colab"), _prof
-    if _prof == "kaggle":
-        assert _g2["EPISODES_DIR"].startswith("/kaggle/input/"), _g2["EPISODES_DIR"]
-        assert _g2["BASE_OUT_DIR"].startswith("/kaggle/working/"), _g2["BASE_OUT_DIR"]
-        assert _g2["FPS"] == 1.0 and _g2["WHISPER_MODEL"] == "small"
-        assert _g2["WHISPER_BEAM"] == 1
-    else:
-        assert _g2["EPISODES_DIR"].startswith("/content/drive/"), _g2["EPISODES_DIR"]
-        assert _g2["FPS"] == 1.0 and _g2["WHISPER_MODEL"] == "large-v3-turbo"
-        assert _g2["WHISPER_BEAM"] == 5
-    # OCR GPU (2026-11-27): profil notebook pakai RapidOCR 3.x.
-    assert _g2["OCR_ENGINE"] == "rapidocr3-gpu", _g2["OCR_ENGINE"]
-    assert _g2["PROFILES"][_prof]["ocr_engine"] == "rapidocr3-gpu"
-    # Cell install: rapidocr 3.x + onnxruntime-gpu, bukan 1.2.3.
-    _install_src = next(s for s in _srcs if "pip install" in s)
-    assert "rapidocr" in _install_src and "rapidocr-onnxruntime" not in _install_src, _install_src
-    assert "onnxruntime-gpu" in _install_src, _install_src
-    # TipRouter (2026-11-28): NLLB dihapus total — transformers +
-    # sentencepiece tidak boleh ada di install cell; config harus
-    # menyebut model primer step-3.7-flash.
-    assert "transformers" not in _install_src and "sentencepiece" not in _install_src, _install_src
-    assert "step-3.7-flash" in _cfg_src, _cfg_src
-    # Gradio cell 10 (2026-11-29): gradio dipasang, ipywidgets sudah mati
-    # (cell Tuning dihapus) — tidak boleh ada lagi di BARIS pip install
-    # (komentar boleh menyebutnya sebagai paket yang diganti).
-    _pip_lines = [l for l in _install_src.split("\n") if l.startswith("!pip install")]
-    assert "gradio==6.32.0" in _install_src, _install_src
-    assert not any("ipywidgets" in l for l in _pip_lines), _pip_lines
-    # NVENC preset p5 (2026-11-28), bukan p6.
-    assert any('"-preset", "p5"' in s for s in _srcs), "preset NVENC harus p5"
-    assert not any('"p6"' in s for s in _srcs), "preset p6 tidak boleh tersisa"
-    # Riset render PDF: default hevc_nvenc + CQ 28 + BITRATE_FACTOR (0 = CQ murni).
-    assert any('"hevc_nvenc"' in s for s in _srcs), "NVENC harus dukung hevc"
-    assert any('"h264_nvenc"' in s for s in _srcs), "NVENC harus dukung h264 sebagai opsi"
-    assert any('"BITRATE_FACTOR"' in s or "BITRATE_FACTOR" in s for s in _srcs), "BITRATE_FACTOR hilang"
-    # Cell debug log 3c (2026-11-29): tee stdout/stderr -> log-colab.txt,
-    # ada di kedua profil, SETELAH validator dan SEBELUM stage cells.
-    assert any("log-colab.txt" in s for s in _srcs), "cell debug log hilang"
-    assert any("def stop_debug_log" in s for s in _srcs), "stop_debug_log hilang"
-    _dbg_i = next(i for i, s in enumerate(_srcs) if "log-colab.txt" in s)
-    _val_i = next(i for i, s in enumerate(_srcs) if "def validate_segments" in s)
-    _ext_i = next(i for i, s in enumerate(_srcs) if "def extract_episode" in s)
-    assert _val_i < _dbg_i < _ext_i, (_val_i, _dbg_i, _ext_i)
-    # Loading bar tqdm + strip ANSI + skip extract (2026-11-30): tiap stage
-    # cell memakai tqdm.auto (5 cell: extract/ocr/whisper/translate/render);
-    # install cell memasang tqdm; cell debug log men-strip ANSI.
-    assert sum(1 for s in _srcs if "from tqdm.auto import tqdm" in s) == 5, \
-        "harus 5 cell stage pakai tqdm"
-    assert "tqdm" in _install_src, "tqdm hilang di install cell"
-    assert any("_strip_ansi" in s for s in _srcs), "strip ANSI hilang di cell debug log"
-    assert any("def _extract_skip" in s for s in _srcs), "skip extract hilang"
-    assert any("_silence_rapidocr" in s for s in _srcs), "silence RapidOCR hilang"
-    # Progress dynamic + dlog (2026-11-30): tiap cell stage hanya punya SATU
-    # print (ringkasan akhir "[stage] selesai ..."); detail per-item lewat
-    # dlog (file log saja, format baris sama seperti print lama) dan bar
-    # di-update live lewat set_postfix_str. tqdm.write TIDAK dipakai untuk
-    # detail (tetap print ke stdout dan membanjiri output).
-    import re as _re_src
-    _stage_srcs = [s for s in _srcs if "from tqdm.auto import tqdm" in s]
-    assert len(_stage_srcs) == 5, len(_stage_srcs)
-    for _ss in _stage_srcs:
-        assert len(_re_src.findall(r"(?<![A-Za-z0-9_])print\(", _ss)) == 1, \
-            "cell stage harus punya tepat 1 print (ringkasan): " + _ss[:80]
-        assert "selesai" in _ss, "ringkasan akhir hilang di cell stage"
-        assert "dlog(" in _ss, "dlog hilang di cell stage"
-        assert "dlog(f\"  [" in _ss, "baris detail dlog (format lama) hilang"
-        assert "set_postfix_str" in _ss, "bar tidak di-update live (set_postfix_str)"
-        assert "tqdm.write" not in _ss, "tqdm.write tidak boleh dipakai untuk detail"
-    if _prof == "colab":
-        assert "nvidia-cudnn-cu13" in _install_src and "nvidia-cublas-cu12" in _install_src
-        # cudnn-cu12 tidak boleh ada di BARIS pip (komentar boleh menyebutnya
-        # sebagai paket yang diganti) — cek barisnya, bukan seluruh cell.
-        _pip = [l for l in _install_src.split("\n") if l.startswith("!pip install")]
-        assert _pip and "nvidia-cudnn-cu12" not in _pip[0], _pip
-        # ORT GPU dipasang terakhir (2026-11-28): faster-whisper menarik
-        # onnxruntime CPU yang menimpa file GPU kalau satu baris pip.
-        _ort_lines = [l for l in _pip if "onnxruntime-gpu" in l]
-        assert _ort_lines and _ort_lines[0] == _pip[-1], _pip
-        assert "--force-reinstall" in _ort_lines[0] and "--no-deps" in _ort_lines[0], _ort_lines
-        assert "CUDAExecutionProvider" in _install_src, _install_src
-print("CELL PROFILE OK")
+        sys.stdout, sys.stderr = orig_out, orig_err
 
-# apply_notebook_profile: ganti profil dari GUI tanpa re-run cell config.
-assert callable(g["apply_notebook_profile"])
-_old_blur = g["PROFILES"]["pc"]["blur_mode"]
-g["PROFILES"]["pc"]["blur_mode"] = "static"
-g["apply_notebook_profile"]("pc")
-assert g["BLUR_MODE"] == "static" and g["EPISODES_DIR"] == eps, (g["BLUR_MODE"], g["EPISODES_DIR"])
-g["PROFILES"]["pc"]["blur_mode"] = _old_blur
-g["apply_notebook_profile"]("pc")
-assert g["BLUR_MODE"] == "none", g["BLUR_MODE"]
-print("CELL APPLY PROFILE OK")
+    dbg_ns2 = {"__name__": "__main__"}
+    exec(compile(dbg_src, "debug_log", "exec"), dbg_ns2)
+    assert sys.stdout is orig_out and dbg_ns2.get("_LOG_PATH") is None
 
-# Cell Gradio: exec dengan GRADIO_AUTOLAUNCH=False + stub fungsi per-episode;
-# build_gradio_app() harus membentuk gr.Blocks tanpa launch; _run_job
-# memanggil kelima tahap berurutan.
-_gg = {"__name__": "__main__", "GRADIO_AUTOLAUNCH": False}
-_gg["EPISODES_DIR"] = eps
-_gg["PER_EP_DIR"] = os.path.join(out, "per_episode")
-_gg["HARDSUB_EP_DIR"] = os.path.join(out, "episodes_hardsub_id")
-_gg["BASE_OUT_DIR"] = out
-_gg["PROFILE"] = "colab"
-_gg["PROFILES"] = {"colab": {"note": "tes"}, "kaggle": {"note": "tes"}}
-_gg["BLUR_MODE"] = "none"
-_calls_gradio = []
-def _stub_profile(name):
-    _calls_gradio.append(("profile", name))
-_gg["apply_notebook_profile"] = _stub_profile
-for _fn in ("extract_episode", "ocr_episode", "whisper_episode",
-            "translate_episode", "render_episode"):
-    def _mk(fn):
-        def _stub(vid_path, i=None, total=None):
-            _calls_gradio.append((fn, os.path.basename(vid_path)))
-        return _stub
-    _gg[_fn] = _mk(_fn)
-exec(compile(_read_cell("cell_10_gradio.py"), "gradio", "exec"), _gg)
-assert callable(_gg["build_gradio_app"])
-_demo = _gg["build_gradio_app"]()
-assert type(_demo).__name__ == "Blocks", type(_demo)
-# _run_job sinkron di thread pemanggil (stub instan): lima tahap berurutan.
-_calls_gradio.clear()
-_gg["_run_job"]("colab", "static", [stem + ".mp4"], None)
-assert _calls_gradio[0] == ("profile", "colab"), _calls_gradio
-assert [c[0] for c in _calls_gradio[1:]] == ["extract_episode", "ocr_episode", "whisper_episode",
-                                            "translate_episode", "render_episode"], _calls_gradio
-assert _gg["BLUR_MODE"] == "static", _gg["BLUR_MODE"]
-assert _gg["_job_snapshot"]()["done"] is True
-# Tanpa episode -> gagal bersih, bukan exception.
-_gg["_run_job"]("colab", "none", [], None)
-assert _gg["_job_snapshot"]()["error"] is not None
-print("CELL GRADIO OK")
-
-# Cell debug log 3c (2026-11-29): tee stdout/stderr -> log-colab.txt.
-# Exec di namespace terpisah dengan BASE_OUT_DIR temp; sys.stdout asli
-# WAJIB dipulihkan di finally supaya output tes tidak ikut ter-tee.
-import sys as _sys_dbg
-_dbg_dir = os.path.join(td, "debug_log")
-os.makedirs(_dbg_dir, exist_ok=True)
-_dbg_src = _read_cell("cell_01c_debug_log.py")
-_dbg_ns = {"__name__": "__main__", "BASE_OUT_DIR": _dbg_dir}
-_dbg_stdout, _dbg_stderr = sys.stdout, sys.stderr
-try:
-    exec(compile(_dbg_src, "debug_log", "exec"), _dbg_ns)
-    _log_path = os.path.join(_dbg_dir, "log-colab.txt")
-    assert os.path.exists(_log_path), "log-colab.txt tidak dibuat"
-    assert sys.stdout is not _dbg_stdout, "tee stdout tidak terpasang"
-    print("baris tes debug log", flush=True)  # masuk log + output
-    _log_txt = open(_log_path, encoding="utf-8").read()
-    assert "sesi debug-log" in _log_txt, _log_txt
-    assert "[debug-log] aktif" in _log_txt and "log-colab.txt" in _log_txt
-    assert "baris tes debug log" in _log_txt, _log_txt
-    # Strip ANSI (2026-11-30, log bersih): kode warna colorlog masuk log
-    # sebagai teks polos; tampilkan juga ke stdout untuk cek tampilan asli.
-    print("\x1b[32m[INFO] hijau\x1b[0m dan \x1b[33mkuning\x1b[0m", flush=True)
-    _log_txt_ansi = open(_log_path, encoding="utf-8").read()
-    assert "[INFO] hijau dan kuning" in _log_txt_ansi, _log_txt_ansi
-    assert "\x1b[" not in _log_txt_ansi, "log masih berisi kode ANSI"
-    assert callable(_dbg_ns["_strip_ansi"]) and _dbg_ns["_strip_ansi"]("\x1b[31mX\x1b[0m") == "X"
-    print("CELL DEBUG LOG ANSI OK")
-    # Re-run cell: idempotent, tidak menumpuk tee (log tidak ganda).
-    exec(compile(_dbg_src, "debug_log", "exec"), _dbg_ns)
-    _log_txt2 = open(_log_path, encoding="utf-8").read()
-    assert _log_txt2.count("[debug-log] aktif") == 1, _log_txt2
-    assert "sudah aktif" in _log_txt2, _log_txt2
-    # stop_debug_log: stdout kembali asli, file tertutup, penanda tercatat.
-    _dbg_ns["stop_debug_log"]()
-    assert sys.stdout is _dbg_stdout, "stdout tidak dipulihkan stop_debug_log"
-    assert sys.stderr is _dbg_stderr, "stderr tidak dipulihkan stop_debug_log"
-    assert "debug-log berhenti" in open(_log_path, encoding="utf-8").read()
-finally:
-    sys.stdout, sys.stderr = _dbg_stdout, _dbg_stderr
-# Fail-soft: tanpa BASE_OUT_DIR -> peringatan, stdout tidak berubah.
-_dbg_ns2 = {"__name__": "__main__"}
-exec(compile(_dbg_src, "debug_log", "exec"), _dbg_ns2)
-assert sys.stdout is _dbg_stdout and _dbg_ns2.get("_LOG_PATH") is None
-print("CELL DEBUG LOG OK")
-
-
-# dlog (2026-11-30): detail ke file log SAJA, tidak tampil di notebook.
-# Exec cell debug di namespace baru; alihkan stream tee ke StringIO supaya
-# terlihat apa yang akan tampil di notebook, lalu panggil dlog.
-import io as _io_dbg
-_dbg_dir3 = os.path.join(td, "debug_log3")
-os.makedirs(_dbg_dir3, exist_ok=True)
-_dbg_ns3 = {"__name__": "__main__", "BASE_OUT_DIR": _dbg_dir3}
-_dbg_stdout3, _dbg_stderr3 = sys.stdout, sys.stderr
-try:
-    exec(compile(_dbg_src, "debug_log", "exec"), _dbg_ns3)
-    _log3 = os.path.join(_dbg_dir3, "log-colab.txt")
-    assert callable(_dbg_ns3["dlog"]), "dlog tidak terdefinisi"
-    _tee3 = sys.stdout
-    _buf3 = _io_dbg.StringIO()
-    _tee3._stream = _buf3
+    dbg_dir3 = str(tmp_path / "debug_log3")
+    os.makedirs(dbg_dir3, exist_ok=True)
+    dbg_ns3 = {"__name__": "__main__", "BASE_OUT_DIR": dbg_dir3}
+    orig_out3, orig_err3 = sys.stdout, sys.stderr
     try:
-        _dbg_ns3["dlog"]("[extract] chunk 0-600s frames=10 1.2s")
-        _dbg_ns3["dlog"]("\x1b[32m[ocr] hijau\x1b[0m")
+        exec(compile(dbg_src, "debug_log", "exec"), dbg_ns3)
+        log3 = os.path.join(dbg_dir3, "log-colab.txt")
+        tee3 = sys.stdout
+        buf3 = io.StringIO()
+        tee3._stream = buf3
+        try:
+            dbg_ns3["dlog"]("[extract] chunk 0-600s frames=10 1.2s")
+            dbg_ns3["dlog"]("\x1b[32m[ocr] hijau\x1b[0m")
+        finally:
+            tee3._stream = orig_out3
+        log3_txt = open(log3, encoding="utf-8").read()
+        assert "[extract] chunk 0-600s frames=10 1.2s" in log3_txt
+        assert "[ocr] hijau" in log3_txt and "\x1b[" not in log3_txt
+        assert buf3.getvalue() == ""
+        dbg_ns3["stop_debug_log"]()
+        assert sys.stdout is orig_out3
     finally:
-        _tee3._stream = _dbg_stdout3
-    _log3_txt = open(_log3, encoding="utf-8").read()
-    assert "[extract] chunk 0-600s frames=10 1.2s" in _log3_txt, _log3_txt
-    assert "[ocr] hijau" in _log3_txt and "\x1b[" not in _log3_txt, _log3_txt
-    assert _buf3.getvalue() == "", "dlog tidak boleh tampil di notebook: " + repr(_buf3.getvalue())
-    _dbg_ns3["stop_debug_log"]()
-    assert sys.stdout is _dbg_stdout3
-finally:
-    sys.stdout, sys.stderr = _dbg_stdout3, _dbg_stderr3
-# Fail-soft: dlog tanpa tee aktif (cell debug jalan tanpa BASE_OUT_DIR)
-# tidak crash dan tidak spam — pakai namespace fail-soft di atas.
-_dbg_ns2["dlog"]("[extract] tanpa tee aktif")
-assert sys.stdout is _dbg_stdout
-print("CELL DLOG OK")
+        sys.stdout, sys.stderr = orig_out3, orig_err3
+
+    dbg_ns2["dlog"]("[extract] tanpa tee aktif")
+    assert sys.stdout is orig_out

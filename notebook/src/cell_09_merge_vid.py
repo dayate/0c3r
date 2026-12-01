@@ -1,4 +1,4 @@
-import glob, json, os, re, subprocess
+import glob, json, os, re, shutil, subprocess
 
 if "dlog" not in globals():
     def dlog(msg):
@@ -7,12 +7,13 @@ if "dlog" not in globals():
 MERGE_ALL_VIDEOS = True
 
 # @include srt_utils.py
+# @include media.py
 
 
 def probe_streams(path):
     out = subprocess.check_output([
         "ffprobe", "-v", "error", "-show_entries",
-        "stream=codec_name,width,height,r_frame_rate,sample_rate",
+        "stream=codec_name,width,height,r_frame_rate,sample_rate,pix_fmt,profile",
         "-of", "json", path])
     return json.loads(out)["streams"]
 
@@ -41,7 +42,20 @@ if MERGE_ALL_VIDEOS:
             subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0",
                             "-i", list_path, "-c", "copy", out_merged_mp4], check=True)
         else:
-            subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0",
-                            "-i", list_path, "-c:v", "libx264", "-c:a", "aac",
-                            "-movflags", "+faststart", out_merged_mp4], check=True)
+            _crf = str(globals().get("CRF", 26))
+            _base = ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", list_path]
+            _done = False
+            if has_nvenc():
+                _r = subprocess.run(
+                    _base + ["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr",
+                             "-cq", "24", "-b:v", "0", "-c:a", "aac",
+                             "-movflags", "+faststart", out_merged_mp4]
+                )
+                _done = _r.returncode == 0
+            if not _done:
+                subprocess.run(
+                    _base + ["-c:v", "libx264", "-preset", "veryfast", "-crf", _crf,
+                             "-c:a", "aac", "-movflags", "+faststart", out_merged_mp4],
+                    check=True,
+                )
         print("Video maraton hardsub selesai:", out_merged_mp4)

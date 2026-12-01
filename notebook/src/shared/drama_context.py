@@ -1,0 +1,388 @@
+import base64
+import glob
+import hashlib
+import io
+import json
+import os
+import re
+import urllib.request
+
+IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
+DEFAULT_ROLE_WORDS = ("总裁", "董事长", "总经理", "副总裁", "集团", "董事", "总裁夫人")
+_DEFAULT_GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+_DEFAULT_GEMINI_MODELS = (
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-flash-lite-latest",
+)
+_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+
+_EXTRACTION_PROMPT = (
+    "Analisa screenshot halaman detail drama pendek Mandarin ini dan ekstrak konteks "
+    "terjemahan menjadi JSON murni (tanpa markdown/komentar).\n"
+    "ATURAN KETAT:\n"
+    "1. Ekstrak HANYA informasi yang benar-benar terlihat di gambar. Jangan mengarang nama "
+    "atau sinopsis jika gambar hanya poster kosong tanpa teks detail.\n"
+    "2. Masukkan HANYA nama karakter/tokoh (kolom 角色) ke 'names' dan 'characters'. "
+    "ABAIKAN nama aktor/pemeran, jumlah penayangan (热度), jumlah episode, atau figuran anonim.\n"
+    "3. Jika seorang tokoh punya alias/dua nama (mis. 角色: A（B）), masukkan kedua nama "
+    "Mandarin ke 'names' dan jelaskan relasi aliasnya di 'characters'.\n"
+    "4. Format JSON wajib persis dengan key:\n"
+    '{\n'
+    '  "title_zh": "judul Mandarin atau string kosong",\n'
+    '  "title_id": "terjemahan judul Indonesia yang natural",\n'
+    '  "synopsis": "ringkasan cerita dalam bahasa Indonesia (gender, relasi, latar)",\n'
+    '  "names": {"NamaMandarin": "Pinyin/NamaIndonesia"},\n'
+    '  "overrides": {"SalahDengarAtauAlias": "NamaIndonesia"},\n'
+    '  "characters": [{"name": "Nama", "zh": "Mandarin", "aliases": ["AliasMandarin"], '
+    '"gender": "male/female/unknown", "note": "peran dan hubungan"}],\n'
+    '  "terms": {"IstilahMandarin": "PadananIndonesia"},\n'
+    '  "role_words": ["总裁", "董事长", "总经理", "副总裁", "集团", "董事", "总裁夫人"],\n'
+    '  "translation_style": "panduan register panggilan (aku/kamu vs saya/Tuan/Nyonya)"\n'
+    '}'
+)
+
+
+def find_context_images(directory):
+    """Daftar path gambar info drama di directory (lewati file tersembunyi)."""
+    if not directory or not os.path.isdir(directory):
+        return []
+    paths = []
+    for p in glob.glob(os.path.join(directory, "*")):
+        base = os.path.basename(p)
+        if base.startswith("."):
+            continue
+        if p.lower().endswith(IMAGE_EXTS) and os.path.isfile(p):
+            paths.append(p)
+    paths.sort(key=lambda p: os.path.basename(p).lower())
+    return paths
+
+
+def hash_files(paths):
+    """Hash SHA-256[:16] gabungan nama dan isi daftar file."""
+    h = hashlib.sha256()
+    for p in sorted(paths, key=lambda x: os.path.basename(x).lower()):
+        h.update(os.path.basename(p).encode("utf-8"))
+        h.update(b"\x00")
+        with open(p, "rb") as f:
+            while True:
+                chunk = f.read(65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+        h.update(b"\x00")
+    return h.hexdigest()[:16]
+
+
+def encode_image_data_url(path, max_side=1600):
+    """Resize proporsional bila terlalu besar lalu kembalikan data URL JPEG base64."""
+    from PIL import Image
+    with Image.open(path) as img:
+        rgb = img.convert("RGB")
+        w, h = rgb.size
+        m = max(w, h)
+        if max_side and m > max_side:
+            scale = float(max_side) / float(m)
+            rgb = rgb.resize((max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+                             Image.LANCZOS)
+        buf = io.BytesIO()
+        rgb.save(buf, format="JPEG", quality=85)
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    return f"data:image/jpeg;base64,{b64}"
+
+
+def _parse_json_object(text):
+    if not text:
+        return None
+    s = str(text).strip()
+    m = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", s, re.IGNORECASE)
+    if m:
+        s = m.group(1).strip()
+    if not s.startswith("{"):
+        start = s.find("{")
+        end = s.rfind("}")
+        if start != -1 and end > start:
+            s = s[start:end + 1]
+    try:
+        obj = json.loads(s)
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
+
+
+def _normalize_context_dict(raw):
+    raw = raw if isinstance(raw, dict) else {}
+
+    def _str_map(val):
+        if not isinstance(val, dict):
+            return {}
+        return {str(k).strip(): str(v).strip()
+                for k, v in val.items() if str(k).strip() and str(v).strip()}
+
+    chars = []
+    for c in (raw.get("characters") or []):
+        if not isinstance(c, dict):
+            continue
+        aliases = [str(a).strip() for a in (c.get("aliases") or []) if str(a).strip()]
+        item = {
+            "name": str(c.get("name") or "").strip(),
+            "zh": str(c.get("zh") or "").strip(),
+            "aliases": aliases,
+            "gender": str(c.get("gender") or "unknown").strip().lower(),
+            "note": str(c.get("note") or "").strip(),
+        }
+        if item["name"] or item["zh"]:
+            chars.append(item)
+
+    rw = [str(x).strip() for x in (raw.get("role_words") or []) if str(x).strip()]
+    if not rw:
+        rw = list(DEFAULT_ROLE_WORDS)
+
+    return {
+        "title_zh": str(raw.get("title_zh") or "").strip(),
+        "title_id": str(raw.get("title_id") or "").strip(),
+        "synopsis": str(raw.get("synopsis") or "").strip(),
+        "names": _str_map(raw.get("names")),
+        "overrides": _str_map(raw.get("overrides")),
+        "characters": chars,
+        "terms": _str_map(raw.get("terms")),
+        "role_words": rw,
+        "translation_style": str(raw.get("translation_style") or "").strip(),
+    }
+
+
+def extract_context_from_images(image_paths, gemini_key="", gemini_url=_DEFAULT_GEMINI_URL,
+                                gemini_models=_DEFAULT_GEMINI_MODELS, timeout=90,
+                                ocr_fn=None, text_llm_fn=None):
+    """Ekstrak konteks drama dari screenshot via Gemini Multimodal, atau fallback OCR+LLM."""
+    if not image_paths:
+        return None
+
+    if gemini_key:
+        content = [{"type": "text", "text": _EXTRACTION_PROMPT}]
+        for p in image_paths:
+            content.append({"type": "image_url", "image_url": {"url": encode_image_data_url(p)}})
+        for model in (gemini_models or _DEFAULT_GEMINI_MODELS):
+            payload = {
+                "model": model,
+                "messages": [{"role": "user", "content": content}],
+                "temperature": 0,
+            }
+            req = urllib.request.Request(
+                gemini_url or _DEFAULT_GEMINI_URL,
+                method="POST",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {gemini_key}",
+                },
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    body = json.loads(resp.read() or b"{}")
+                txt = body["choices"][0]["message"]["content"]
+                parsed = _parse_json_object(txt)
+                if parsed is not None:
+                    return _normalize_context_dict(parsed)
+            except Exception:
+                continue
+
+    if callable(ocr_fn) and callable(text_llm_fn):
+        raw_texts = []
+        for p in image_paths:
+            try:
+                t = ocr_fn(p)
+                if t and str(t).strip():
+                    raw_texts.append(f"[{os.path.basename(p)}]\n{str(t).strip()}")
+            except Exception:
+                continue
+        if raw_texts:
+            prompt = _EXTRACTION_PROMPT + "\n\nTeks hasil OCR screenshot:\n" + "\n\n".join(raw_texts)
+            try:
+                txt = text_llm_fn(prompt)
+                parsed = _parse_json_object(txt)
+                if parsed is not None:
+                    return _normalize_context_dict(parsed)
+            except Exception:
+                pass
+    return None
+
+
+def context_hash(ctx):
+    """Hash SHA-256[:16] atas field semantik konteks drama untuk fingerprint/cache."""
+    norm = _normalize_context_dict(ctx)
+    raw = json.dumps(norm, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _load_yaml_dict(path):
+    if not path or not os.path.exists(path):
+        return {}
+    import yaml
+    with open(path, encoding="utf-8") as f:
+        data = yaml.safe_load(f) or {}
+    return data if isinstance(data, dict) else {}
+
+
+def _save_yaml_atomic(path, data):
+    import yaml
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        yaml.safe_dump(data, f, allow_unicode=True, sort_keys=False)
+    os.replace(tmp, path)
+
+
+def _has_semantic_context(raw):
+    if not isinstance(raw, dict):
+        return False
+    return any(bool(raw.get(k)) for k in (
+        "title_zh", "title_id", "synopsis", "names", "overrides",
+        "characters", "terms", "translation_style",
+    ))
+
+
+def load_or_build_drama_context(episodes_dir, base_out_dir, glossary_file="",
+                                gemini_key="", gemini_url=_DEFAULT_GEMINI_URL,
+                                gemini_models=_DEFAULT_GEMINI_MODELS,
+                                ocr_fn=None, text_llm_fn=None,
+                                auto_extract=True, log_fn=None):
+    """Muat drama_context.yaml atau bangun otomatis dari screenshot di episodes_dir."""
+    _log = log_fn or globals().get("dlog") or (lambda _m: None)
+    ctx_path = os.path.join(base_out_dir, "drama_context.yaml") if base_out_dir else ""
+    imgs = find_context_images(episodes_dir) if auto_extract else []
+    img_hash = hash_files(imgs) if imgs else ""
+
+    existing = _load_yaml_dict(ctx_path) if ctx_path else {}
+    if existing:
+        if existing.get("locked") is True:
+            _log(f"[context] pakai drama_context.yaml (locked=True): {ctx_path}")
+            norm = _normalize_context_dict(existing)
+            return norm, context_hash(norm)
+        if imgs and existing.get("images_hash") == img_hash:
+            _log(f"[context] pakai cache drama_context.yaml ({len(imgs)} gambar sama)")
+            norm = _normalize_context_dict(existing)
+            return norm, context_hash(norm)
+        if not imgs and _has_semantic_context(existing):
+            _log(f"[context] pakai drama_context.yaml tersimpan: {ctx_path}")
+            norm = _normalize_context_dict(existing)
+            return norm, context_hash(norm)
+
+    if imgs:
+        _log(f"[context] mengekstrak konteks drama dari {len(imgs)} gambar...")
+        extracted = extract_context_from_images(
+            imgs,
+            gemini_key=gemini_key,
+            gemini_url=gemini_url,
+            gemini_models=gemini_models,
+            ocr_fn=ocr_fn,
+            text_llm_fn=text_llm_fn,
+        )
+        if extracted is not None:
+            payload = {
+                "locked": False,
+                "images_hash": img_hash,
+                "source_images": [os.path.basename(p) for p in imgs],
+                **extracted,
+            }
+            if ctx_path:
+                _save_yaml_atomic(ctx_path, payload)
+                _log(f"[context] tersimpan ke {ctx_path} ({len(extracted['names'])} nama)")
+            return extracted, context_hash(extracted)
+        _log("[context] ekstraksi gambar gagal/dilewati, fallback ke glosarium")
+
+    if glossary_file and os.path.exists(glossary_file):
+        raw_g = _load_yaml_dict(glossary_file)
+        norm = _normalize_context_dict(raw_g)
+        with open(glossary_file, "rb") as f:
+            gh = hashlib.sha256(f.read()).hexdigest()[:16]
+        return norm, gh
+
+    norm = _normalize_context_dict({})
+    return norm, "default"
+
+
+def build_whisper_initial_prompt(ctx):
+    """Bangun initial_prompt Mandarin Sederhana berisi nama tokoh dari konteks/glosarium."""
+    ctx = ctx if isinstance(ctx, dict) else {}
+    candidates = []
+    for zh in (ctx.get("names") or {}):
+        candidates.append(str(zh).strip())
+    for ch in (ctx.get("characters") or []):
+        if isinstance(ch, dict):
+            if ch.get("zh"):
+                candidates.append(str(ch["zh"]).strip())
+            for al in (ch.get("aliases") or []):
+                candidates.append(str(al).strip())
+
+    seen = set()
+    zh_names = []
+    for c in candidates:
+        if c and c not in seen and _CJK_CHAR_RE.search(c):
+            seen.add(c)
+            zh_names.append(c)
+
+    prefix = "以下是简体中文对话，人物："
+    if not zh_names:
+        return "以下是简体中文对话。"
+    picked = []
+    total = len(prefix) + 1
+    for name in zh_names:
+        add_len = len(name) + (1 if picked else 0)
+        if total + add_len > 220:
+            break
+        picked.append(name)
+        total += add_len
+    return (prefix + "、".join(picked) + "。") if picked else "以下是简体中文对话。"
+
+
+def build_translate_system_prompt(ctx, names_override=None):
+    """Bangun system prompt terjemahan dari konteks drama + glosarium."""
+    ctx = ctx if isinstance(ctx, dict) else {}
+    parts = [
+        "Kamu penerjemah subtitle drama Mandarin ke bahasa Indonesia. "
+        "Terjemahkan tiap baris ke bahasa Indonesia natural untuk subtitle."
+    ]
+    title_zh = str(ctx.get("title_zh") or "").strip()
+    title_id = str(ctx.get("title_id") or "").strip()
+    if title_zh or title_id:
+        t = f"{title_zh} ({title_id})" if (title_zh and title_id) else (title_zh or title_id)
+        parts.append(f"Judul drama: {t}.")
+
+    synopsis = str(ctx.get("synopsis") or "").strip()
+    if synopsis:
+        parts.append(f"Sinopsis: {synopsis}")
+
+    chars = ctx.get("characters") or []
+    if chars:
+        c_desc = []
+        for c in chars[:15]:
+            if not isinstance(c, dict):
+                continue
+            label = c.get("name") or c.get("zh") or ""
+            if not label:
+                continue
+            meta = [x for x in (c.get("gender"), c.get("note")) if x and x != "unknown"]
+            c_desc.append(f"{label} ({', '.join(meta)})" if meta else label)
+        if c_desc:
+            parts.append("Tokoh: " + "; ".join(c_desc) + ".")
+
+    names = dict(ctx.get("names") or {})
+    if isinstance(names_override, dict) and names_override:
+        names.update(names_override)
+    if names:
+        daftar = "; ".join(f"{zh} = {idn}" for zh, idn in names.items())
+        parts.append(f"Gunakan penulisan nama ini: {daftar}.")
+
+    terms = ctx.get("terms") or {}
+    if isinstance(terms, dict) and terms:
+        daftar_t = "; ".join(f"{zh} = {idn}" for zh, idn in terms.items())
+        parts.append(f"Istilah khusus: {daftar_t}.")
+
+    style = str(ctx.get("translation_style") or "").strip()
+    if style:
+        parts.append(f"Gaya terjemahan: {style}")
+
+    parts.append("Jawab HANYA dengan daftar bernomor, satu terjemahan per baris, tanpa penjelasan.")
+    return " ".join(parts)
+

@@ -252,9 +252,10 @@ def test_render_constant_quality_default_no_bitrate_cap(monkeypatch, tmp_path):
     enc, _ = ns["render_hardsub"](str(vid), str(out), [{"start": 0.1, "end": 0.9, "text_zh": "你好", "text_id": "Halo"}], 640, 360, mode="none")
     assert enc == "hevc_nvenc"
     assert "-preset" in cmds[0] and "p5" in cmds[0]
+    assert "-rc" in cmds[0] and "vbr" in cmds[0]
     assert "-cq" in cmds[0] and "28" in cmds[0]
+    assert "-b:v" in cmds[0] and cmds[0][cmds[0].index("-b:v") + 1] == "0"
     assert "-maxrate" not in cmds[0]
-    assert "-b:v" not in cmds[0]
 
 
 def test_c8_whisper_episode_updates_global_dropped_and_lines(tmp_path):

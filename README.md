@@ -54,8 +54,8 @@ dan `local_pipeline.py`, yang benar adalah notebook.
 ## Quickstart
 
 1. Buka `notebook/colab-suba-hardsub-v2.ipynb` di Colab (atau `kaggle-suba-hardsub-v2.ipynb` di Kaggle).
-2. Isi secret (lihat tabel di bawah) dan path folder episode di cell konfigurasi.
-3. Taruh video di folder input (`input/` lokal, atau folder Drive/dataset).
+2. Isi secret (lihat tabel di bawah) dan `DRAMA_NAME` (opsional, untuk struktur `duanju/input/<DRAMA_NAME>/` dan `duanju/output/<DRAMA_NAME>/`) atau path folder episode di cell konfigurasi.
+3. Taruh video `.mp4` (dan opsional screenshot `.jpg`/`.png` info drama berisi judul, sinopsis, dan daftar `角色` untuk auto-ekstrak `drama_context.yaml`) di folder input.
 4. Run all.
 5. Ambil hasil di folder `merged` (video utuh) dan `episodes_hardsub_id` (per episode).
 

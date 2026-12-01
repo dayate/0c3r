@@ -18,10 +18,12 @@ def fmt_srt_time(t):
 
 def write_srt(segs, path, key="text_id"):
     with open(path, "w", encoding="utf-8") as f:
-        for idx, seg in enumerate(segs, 1):
+        idx = 0
+        for seg in segs:
             txt = (seg.get(key) or "").strip()
             if not txt:
                 continue
+            idx += 1
             f.write(f"{idx}\n{fmt_srt_time(seg['start'])} --> {fmt_srt_time(seg['end'])}\n{txt}\n\n")
 
 

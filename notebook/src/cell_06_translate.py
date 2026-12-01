@@ -11,6 +11,7 @@ if "dlog" not in globals():
 # @include require.py
 # @include srt_utils.py
 # @include namecard.py
+# @include drama_context.py
 require("has_mandarin", "Validator SRT")
 require("normalize_segments", "Validator SRT")
 require("assert_valid_segments", "Validator SRT")
@@ -20,16 +21,10 @@ require("assert_valid_segments", "Validator SRT")
 # Rantai free-first (keputusan 2026-11-29): lihat docs/adr/003-translate-rantai-free-first.md
 # Ukuran nyata: lihat docs/PERFORMANCE.md
 def _build_translate_system():
-    """Bangun system prompt secara dinamis dari glosarium aktif (C4)."""
-    names = globals().get("GLOSSARY_NAMES") or {}
-    daftar = "; ".join(f"{zh} = {idn}" for zh, idn in names.items())
-    prompt_nama = f" Gunakan penulisan nama ini: {daftar}." if daftar else ""
-    return (
-        "Kamu penerjemah subtitle drama Mandarin ke bahasa Indonesia. "
-        "Terjemahkan tiap baris ke bahasa Indonesia natural untuk subtitle."
-        + prompt_nama
-        + " Jawab HANYA dengan daftar bernomor, satu terjemahan per baris, "
-        "tanpa penjelasan."
+    """Bangun system prompt secara dinamis dari konteks drama & glosarium aktif."""
+    return build_translate_system_prompt(
+        globals().get("DRAMA_CONTEXT") or {},
+        names_override=globals().get("GLOSSARY_NAMES") or {},
     )
 
 
@@ -284,25 +279,42 @@ def translate_segments(segs, bar=None, stem=""):
         return [zh for zh in uniq
                 if _cache_get(zh) is None or has_mandarin(_cache_get(zh) or zh)]
 
-    def _run_rung(fn, label):
+    def _run_rung(fn, label, down_key=None):
         """Satu rung rantai untuk baris yang belum masuk cache.
-        Chunk TRANSLATE_CHUNK baris (satu request per episode kalau <= 300)."""
+        Chunk TRANSLATE_CHUNK baris; jika jumlah baris LLM meleset, pecah adaptif
+        sampai TRANSLATE_BISECT_MIN sebelum naik ke provider berikutnya."""
         still = _belum()
         if not still:
             return
         dlog(f"  [tr] {len(still)} baris -> {label}")
         if bar is not None:
             bar.set_postfix_str(f"{stem} {label} {len(still)} baris")
+        bisect_min = max(1, int(globals().get("TRANSLATE_BISECT_MIN", 25)))
+
+        def _call_with_bisect(chunk):
+            if down_key and is_down(down_key):
+                return 0
+            out = fn(chunk)
+            if _batch_ok(chunk, out):
+                n_saved = _simpan(chunk, out, label)
+                save_cache()
+                return n_saved
+            if down_key and is_down(down_key):
+                return 0
+            if len(chunk) > bisect_min:
+                mid = len(chunk) // 2
+                dlog(f"  [tr] {label} pecah chunk {len(chunk)} -> {mid}+{len(chunk) - mid}")
+                return _call_with_bisect(chunk[:mid]) + _call_with_bisect(chunk[mid:])
+            return 0
+
         n_total = 0
         for i in range(0, len(still), TRANSLATE_CHUNK):
             chunk = still[i:i + TRANSLATE_CHUNK]
-            out = fn(chunk)
-            n_saved = _simpan(chunk, out, label) if _batch_ok(chunk, out) else 0
+            n_saved = _call_with_bisect(chunk)
             n_total += n_saved
             dlog(f"  [tr] {label} tersimpan {n_saved}/{len(chunk)} (sisa {len(_belum())})")
             if bar is not None:
                 bar.set_postfix_str(f"{stem} {label} {n_saved}/{len(chunk)}")
-            save_cache()
         dlog(f"  [tr] {label} total tersimpan {n_total}/{len(still)} (sisa {len(_belum())})")
         if bar is not None:
             bar.set_postfix_str(f"{stem} {label} {n_total}/{len(still)}")
@@ -310,28 +322,39 @@ def translate_segments(segs, bar=None, stem=""):
     # Cek key sekali di awal rantai terjemahan (C5): lewati semua varian
     # provider tanpa key, dan gagal cepat jika tidak ada satu pun yang aktif.
     if _belum():
+        global _CF_KEY_WARNED, _GEMINI_KEY_WARNED, _TIPROUTER_KEY_WARNED
         aktif = []
+        warn_cf = warn_gem = warn_tip = False
         if _get_secret("CF_API_TOKEN") and CF_API_URL:
             aktif.append("llama")
-        else:
+        elif not _CF_KEY_WARNED:
             dlog("  [tr] Llama dilewati: CF_ACCOUNT_ID atau CF_API_TOKEN tidak ada")
+            warn_cf = True
         if _get_secret("GEMINI_API_KEY"):
             aktif.extend(GEMINI_MODELS)
-        else:
+        elif not _GEMINI_KEY_WARNED:
             dlog("  [tr] Gemini (3 varian) dilewati: GEMINI_API_KEY tidak ada")
+            warn_gem = True
         if _get_secret("TIPROUTER_API_KEY"):
             aktif.append("step")
-        else:
+        elif not _TIPROUTER_KEY_WARNED:
             dlog("  [tr] Step dilewati: TIPROUTER_API_KEY tidak ada")
+            warn_tip = True
         if not aktif:
             raise RuntimeError("Tidak ada provider terjemahan yang punya key")
+        if warn_cf:
+            _CF_KEY_WARNED = True
+        if warn_gem:
+            _GEMINI_KEY_WARNED = True
+        if warn_tip:
+            _TIPROUTER_KEY_WARNED = True
         if "llama" in aktif:
-            _run_rung(llama_translate, "llama")
+            _run_rung(llama_translate, "llama", down_key="llama")
         for _m in GEMINI_MODELS:
             if _m in aktif:
-                _run_rung(lambda chunk, _m=_m: gemini_translate(chunk, _m), _m)
+                _run_rung(lambda chunk, _m=_m: gemini_translate(chunk, _m), _m, down_key=_m)
         if "step" in aktif:
-            _run_rung(lambda chunk: tiprouter_translate(chunk, STEP_MODEL), "step")
+            _run_rung(lambda chunk: tiprouter_translate(chunk, STEP_MODEL), "step", down_key="step")
 
     for s in segs:
         if s.get("drop"):
@@ -465,6 +488,8 @@ t_tr0 = time.time()
 exts = (".mp4", ".mkv", ".webm", ".mov", ".avi")
 videos = sorted([p for p in glob.glob(os.path.join(EPISODES_DIR, "*")) if p.lower().endswith(exts)],
                 key=natural_key)[:MAX_EPISODES]
+if videos and globals().get("AUTO_DRAMA_CONTEXT", True) and callable(globals().get("refresh_drama_context")):
+    refresh_drama_context(auto_extract=True)
 dlog(f"[tr] {len(videos)} episode (maks {MAX_EPISODES}) | cache {len(_cache)} entri")
 
 _n_tr_proc = 0

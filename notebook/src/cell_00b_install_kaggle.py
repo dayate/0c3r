@@ -29,7 +29,11 @@ _ort = 'onnxruntime-gpu>=1.27' if _cuda13 else 'onnxruntime-gpu<1.27'
 _cudnn = 'nvidia-cudnn-cu13' if _cuda13 else 'nvidia-cudnn-cu12'
 print('CUDA dirs:', _cuda_dirs, '-> ORT:', _ort, '| cuDNN:', _cudnn)
 import subprocess
-subprocess.run(['pip', 'install', '-q', _ort, _cudnn], check=True)
+subprocess.run(['pip', 'install', '-q', _cudnn], check=True)
+subprocess.run(['pip', 'install', '-q', '--force-reinstall', '--no-deps', _ort], check=True)
+import onnxruntime as _ort_mod
+assert "CUDAExecutionProvider" in _ort_mod.get_available_providers(), \
+    "CUDA EP tidak terdaftar setelah install — cek pip (onnxruntime CPU menimpa GPU?)"
 !apt-get -qq update && apt-get -qq install -y fonts-noto-core fonts-dejavu-core || true
 !ffmpeg -version | head -1
 !nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || true

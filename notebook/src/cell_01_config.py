@@ -1,5 +1,7 @@
 import hashlib, json, os, time
 
+# @include drama_context.py
+
 STAGE_TIMES = {
     "extract": 0.0, "ocr": 0.0, "whisper": 0.0,
     "rescan": 0.0, "fusi": 0.0, "translate": 0.0, "render": 0.0,
@@ -19,6 +21,10 @@ PROFILE = "colab"  # __PROFILE_NAME__
 PROFILES = {}  # __PROFILES_JSON__
 
 # ================= EDIT BAGIAN INI (default profil colab) =================
+DRAMA_NAME = ""         # isi nama folder drama di input/<DRAMA_NAME>/ untuk auto-path & auto-konteks
+DUANJU_ROOT = "/content/drive/MyDrive/duanju"
+AUTO_DRAMA_CONTEXT = True
+DRAMA_CONTEXT = {}
 EPISODES_DIR = "/content/drive/MyDrive/duanju/episodes"
 BASE_OUT_DIR = "/content/drive/MyDrive/duanju/suba_hardsub"
 # Scratch di disk lokal (BUKAN Drive): salinan episode + frame hasil
@@ -38,6 +44,7 @@ OCR_ENGINE = "rapidocr3-gpu"
 ROI = (0.05, 0.55, 0.95, 0.93)   # (x_min, y_min, x_max, y_max) rasio 0.0 - 1.0
 MIN_CONF = 0.55         # nilai hasil tuning episode 1 di Colab
 UPSCALE = 3             # nilai hasil tuning episode 1 di Colab
+OCR_RESIZE_FILTER = "lanczos"  # "lanczos" atau "bilinear" untuk uji A/B upscale OCR
 MAX_WIDTH = 1080        # frame lebih lebar dari ini di-resize sebelum crop
 BATCH_SIZE = 8          # frame per panggilan OCR (det per frame, rec satu batch)
 MIN_DUR = 0.35          # segmen lebih pendek dari ini dibuang
@@ -114,6 +121,7 @@ GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-flash
 TIPROUTER_URL = "https://api.ciprouter.com/v1/chat/completions"
 STEP_MODEL = "step-3.7-flash"
 TRANSLATE_CHUNK = 300    # baris per request (satu request per episode kalau <= 300)
+TRANSLATE_BISECT_MIN = 25  # pecah chunk sampai ukuran ini kalau jumlah baris LLM meleset
 TRANSLATE_TIMEOUT = 120  # detik per request
 TRANSLATE_RETRY_DELAY = 8  # detik sebelum retry sekali (503/500/timeout)
 PASSTHROUGH_MIN_LEN = 5  # baris non-Mandarin lebih pendek dari ini dibuang sebagai noise OCR
@@ -171,7 +179,8 @@ TIPROUTER_API_KEY = ""   # JANGAN tulis key di sini; pakai Colab Secrets atau en
 def apply_notebook_profile(name):
     global PROFILE, EPISODES_DIR, BASE_OUT_DIR, LOCAL_DIR, FPS, OCR_ENGINE, ROI, \
         MIN_CONF, UPSCALE, MAX_WIDTH, BATCH_SIZE, MIN_DUR, WHISPER_MODEL, WHISPER_BEAM, \
-        BLUR_MODE, BLUR_RADIUS, BLUR_TIME_PAD, ALWAYS_BLUR, CRF, PER_EP_DIR, \
+        BLUR_MODE, BLUR_RADIUS, BLUR_TIME_PAD, ALWAYS_BLUR, CRF, PARALLEL_OCR_WHISPER, \
+        VIDEO_CODEC, NVENC_CQ, BITRATE_FACTOR, OCR_RESIZE_FILTER, PER_EP_DIR, \
         HARDSUB_EP_DIR, MERGED_DIR, WORK_DIR, CACHE_PATH, CACHE_PROV_PATH, _cache, _cache_prov
     PROFILE = name
     _p = PROFILES.get(PROFILE, {}) if isinstance(PROFILES, dict) else {}
@@ -194,7 +203,32 @@ def apply_notebook_profile(name):
         BLUR_TIME_PAD = float(_p.get("blur_time_pad", BLUR_TIME_PAD))
         ALWAYS_BLUR = bool(_p.get("always_blur", ALWAYS_BLUR))
         CRF = int(_p.get("crf", CRF))
+        if "parallel_ocr_whisper" in _p:
+            PARALLEL_OCR_WHISPER = bool(_p["parallel_ocr_whisper"])
+        if "video_codec" in _p:
+            VIDEO_CODEC = str(_p["video_codec"])
+        if "nvenc_cq" in _p:
+            NVENC_CQ = _p["nvenc_cq"]
+        if "bitrate_factor" in _p:
+            BITRATE_FACTOR = float(_p["bitrate_factor"])
+        if "ocr_resize_filter" in _p:
+            OCR_RESIZE_FILTER = str(_p["ocr_resize_filter"])
         print("Profil:", PROFILE, "|", _p.get("note", ""))
+    _dn = str(globals().get("DRAMA_NAME") or "").strip()
+    if _dn:
+        _plat = _p.get("platform") or (
+            "colab" if PROFILE == "colab" else ("kaggle" if PROFILE == "kaggle" else "local")
+        )
+        if _plat == "colab":
+            _root = str(globals().get("DUANJU_ROOT") or "/content/drive/MyDrive/duanju").strip()
+            EPISODES_DIR = os.path.join(_root, "input", _dn)
+            BASE_OUT_DIR = os.path.join(_root, "output", _dn)
+        elif _plat == "kaggle":
+            EPISODES_DIR = f"/kaggle/input/{_dn}"
+            BASE_OUT_DIR = f"/kaggle/working/suba_hardsub/{_dn}"
+        else:
+            EPISODES_DIR = os.path.join("input", _dn)
+            BASE_OUT_DIR = os.path.join("output", _dn)
     PER_EP_DIR = os.path.join(BASE_OUT_DIR, "per_episode")
     HARDSUB_EP_DIR = os.path.join(BASE_OUT_DIR, "episodes_hardsub_id")
     MERGED_DIR = os.path.join(BASE_OUT_DIR, "merged")
@@ -221,6 +255,8 @@ def apply_notebook_profile(name):
                 _cache_prov = json.load(f)
         except Exception:
             _cache_prov = {}
+    if "refresh_drama_context" in globals():
+        refresh_drama_context(auto_extract=False)
 
 
 apply_notebook_profile(PROFILE)
@@ -251,6 +287,73 @@ CF_API_URL = (
     f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/v1/chat/completions"
     if CF_ACCOUNT_ID else ""
 )
+
+
+def _fallback_ocr_image(img_path):
+    """Cadangan OCR screenshot memakai RapidOCR jika Gemini key tidak tersedia."""
+    eng_fn = globals().get("get_engine")
+    if not callable(eng_fn):
+        return ""
+    import numpy as _np_ctx
+    from PIL import Image as _Im_ctx
+    with _Im_ctx.open(img_path) as im:
+        arr = _np_ctx.asarray(im.convert("RGB"))
+    out = eng_fn()(arr)
+    return "\n".join(str(t).strip() for t in (out.txts or ()) if str(t).strip())
+
+
+def _fallback_text_llm(prompt):
+    """Cadangan LLM teks (Llama / Step) untuk merapikan hasil OCR screenshot."""
+    import urllib.request as _ur_ctx
+    cands = []
+    cf_tok = _get_secret("CF_API_TOKEN")
+    if cf_tok and CF_API_URL:
+        cands.append((CF_API_URL, cf_tok, LLAMA_MODEL))
+    tr_tok = _get_secret("TIPROUTER_API_KEY")
+    if tr_tok:
+        cands.append((TIPROUTER_URL, tr_tok, STEP_MODEL))
+    for url, key, model in cands:
+        payload = {"model": model, "messages": [{"role": "user", "content": prompt}], "temperature": 0}
+        req = _ur_ctx.Request(
+            url, method="POST",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
+        )
+        try:
+            with _ur_ctx.urlopen(req, timeout=90) as r:
+                body = json.loads(r.read() or b"{}")
+            return body["choices"][0]["message"]["content"]
+        except Exception:
+            continue
+    return ""
+
+
+def refresh_drama_context(auto_extract=False):
+    """Muat/ekstrak drama_context.yaml lalu sinkronkan GLOSSARY_* global."""
+    global DRAMA_CONTEXT, GLOSSARY_NAMES, NAME_OVERRIDES, ROLE_WORDS, GLOSSARY_HASH
+    gpath = _resolve_glossary_path(GLOSSARY_FILE)
+    gem_key = _get_secret("GEMINI_API_KEY") if auto_extract else ""
+    ctx, chash = load_or_build_drama_context(
+        EPISODES_DIR,
+        BASE_OUT_DIR,
+        glossary_file=gpath,
+        gemini_key=gem_key,
+        gemini_url=GEMINI_API_URL,
+        gemini_models=GEMINI_MODELS,
+        ocr_fn=_fallback_ocr_image if auto_extract else None,
+        text_llm_fn=_fallback_text_llm if auto_extract else None,
+        auto_extract=bool(auto_extract and globals().get("AUTO_DRAMA_CONTEXT", True)),
+        log_fn=globals().get("dlog"),
+    )
+    DRAMA_CONTEXT = ctx
+    GLOSSARY_NAMES = dict(ctx.get("names") or {})
+    NAME_OVERRIDES = dict(ctx.get("overrides") or {})
+    ROLE_WORDS = tuple(ctx.get("role_words") or _DEFAULT_ROLE_WORDS)
+    GLOSSARY_HASH = chash
+    return ctx
+
+
+refresh_drama_context(auto_extract=False)
 
 # _cache / _cache_prov dimuat di apply_notebook_profile() di atas.
 

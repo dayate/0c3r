@@ -19,6 +19,8 @@ from PIL import Image
 
 # @include srt_utils.py
 # @include namecard.py
+# @include media.py
+# @include fingerprints.py
 
 
 _engine = None
@@ -93,73 +95,28 @@ def get_engine():
     return _engine
 
 
-def fingerprint():
-    # roi harus list (bukan tuple) supaya sama setelah JSON round-trip;
-    # kalau tuple, resume chunk/episode tidak pernah cocok dan OCR selalu ulang.
-    # profile ikut: ganti profil = setting beda = cache lama tidak dipakai.
-    # ocr ikut: RapidOCR 3.x GPU hasilnya beda dari 1.2.3 CPU — checkpoint
-    # lama tidak boleh dipakai ulang setelah ganti engine.
-    return {"profile": globals().get("PROFILE", "colab"),
-            "ocr": globals().get("OCR_ENGINE", "rapidocr3-gpu"),
-            "fps": FPS, "roi": list(ROI), "min_conf": MIN_CONF, "upscale": UPSCALE,
-            "max_width": MAX_WIDTH, "gate": TEXT_GATE, "gate_min": TEXT_GATE_MIN_BRIGHT,
-            "dedupe": float(globals().get("FRAME_DEDUPE_THRESHOLD", 2.0)),
-            "batch": BATCH_SIZE}
+fingerprint = ocr_fingerprint
 
 
 # ========================= video / ffmpeg =========================
-def probe(path):
-    r = subprocess.run(
-        ["ffprobe", "-v", "error", "-select_streams", "v:0",
-         "-show_entries", "stream=width,height:format=duration", "-of", "json", path],
-        capture_output=True, text=True)
-    try:
-        info = json.loads(r.stdout)
-        st = info.get("streams") or [{}]
-        return (float(info.get("format", {}).get("duration", 0.0)),
-                int(st[0].get("width", 0)), int(st[0].get("height", 0)))
-    except Exception:
-        return 0.0, 0, 0
-
-
-def has_nvenc():
-    if not shutil.which("nvidia-smi"):
-        return False
-    try:
-        r = subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True, timeout=10)
-        if r.returncode != 0 or "GPU" not in r.stdout:
-            return False
-        enc = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"],
-                             capture_output=True, text=True).stdout
-        return "h264_nvenc" in enc
-    except Exception:
-        return False
-
-
-_SHAPE_CACHE = {}
-
-
-def _frame_shape(vid_path):
-    """Lebar, tinggi frame asli yang dikeluarkan ffmpeg rawvideo (cached)."""
-    if vid_path in _SHAPE_CACHE:
-        return _SHAPE_CACHE[vid_path]
-    _, w, h = probe(vid_path)
-    r = subprocess.run(["ffmpeg", "-v", "error", "-i", vid_path, "-frames:v", "1",
-                        "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"],
-                       capture_output=True)
-    n = len(r.stdout)
-    if w and h and w * h * 3 == n:
-        shape = (w, h)
-    elif w and h and h * w * 3 == n:
-        shape = (h, w)
-    else:
-        raise RuntimeError(f"ukuran frame tidak dikenali ({n} bytes): {vid_path}")
-    _SHAPE_CACHE[vid_path] = shape
-    return shape
+# probe, has_nvenc, _frame_shape, resolve_video_path, scratch_dir dari media.py
 
 
 # ========================= OCR =========================
-def load_crop(source):
+def _pil_resample():
+    flt = str(globals().get("OCR_RESIZE_FILTER", "lanczos")).lower()
+    return Image.BILINEAR if flt == "bilinear" else Image.LANCZOS
+
+
+def upscale_crop(crop_arr, cw, ch, scale=None):
+    """Upscale array RGB crop ROI (dipanggil hanya untuk frame lolos gate & dedupe)."""
+    up = int(UPSCALE if scale is None else scale)
+    if up <= 1:
+        return crop_arr
+    return np.asarray(Image.fromarray(crop_arr).resize((cw * up, ch * up), _pil_resample()))
+
+
+def load_crop(source, do_upscale=True, upscale=None):
     """Path file atau RGB ndarray -> (array ROI siap OCR, w, h, crop_w, crop_h, ada_teks, thumb_64x16)."""
     if isinstance(source, (str, os.PathLike)):
         img = Image.open(source).convert("RGB")
@@ -172,19 +129,21 @@ def load_crop(source):
     crop = img.crop((int(w * ROI[0]), int(h * ROI[1]), int(w * ROI[2]), int(h * ROI[3])))
     cw, ch = crop.size
 
+    a = np.asarray(crop, dtype=np.uint8)
     gate = True
     if TEXT_GATE:
-        a = np.asarray(crop, dtype=np.uint8)
         mx = a.max(axis=2)
         mn = a.min(axis=2)
         bright = ((mx > 235) & ((mx - mn) < 40)).mean() * 100
-        gate = bright >= TEXT_GATE_MIN_BRIGHT
+        gate = bool(bright >= TEXT_GATE_MIN_BRIGHT)
 
     # Thumbnail ROI grayscale 64x16 untuk dedupe frame identik (E3)
     thumb = np.asarray(crop.convert("L").resize((64, 16), Image.BILINEAR), dtype=np.uint8)
-    arr = np.asarray(crop)
-    if UPSCALE > 1:
-        arr = np.asarray(Image.fromarray(arr).resize((cw * UPSCALE, ch * UPSCALE), Image.LANCZOS))
+    up = int(UPSCALE if upscale is None else upscale)
+    if do_upscale and gate and up > 1:
+        arr = np.asarray(crop.resize((cw * up, ch * up), _pil_resample()))
+    else:
+        arr = a
     return arr, w, h, cw, ch, gate, thumb
 
 
@@ -208,11 +167,12 @@ def _bbox(quads, up, cw, ch):
     return [clamp(x0), clamp(y0), clamp(x1), clamp(y1)]
 
 
-def ocr_batch(engine, frames):
+def ocr_batch(engine, frames, upscale=None):
     """frames: [(arr, cw, ch)] -> [(text, bbox|None)].
     API RapidOCR 3.x: out = engine(arr) -> RapidOCROutput (.txts/.scores/
     .boxes ndarray (n,4,2)). Frame tanpa teks mengembalikan txts/scores
     None (bukan list kosong) — dijaga dengan `or ()`."""
+    up = UPSCALE if upscale is None else upscale
     results = []
     for arr, cw, ch in frames:
         out = engine(arr)
@@ -232,7 +192,7 @@ def ocr_batch(engine, frames):
                 texts.append(str(t).strip())
                 quads.append(b)
         if texts:
-            results.append((" ".join(texts), _bbox(quads, UPSCALE, cw, ch)))
+            results.append((" ".join(texts), _bbox(quads, up, cw, ch)))
         else:
             results.append(("", None))
     return results
@@ -292,7 +252,7 @@ def ocr_chunk(vid_path, start, dur, out_json, bar=None, stem=""):
                 break
             nframes += 1
             arr, fw, fh, cw, ch, gate, thumb = load_crop(
-                np.frombuffer(raw, np.uint8).reshape(h, w, 3))
+                np.frombuffer(raw, np.uint8).reshape(h, w, 3), do_upscale=False)
             if gate:
                 frame_berteks += 1
             if prev_thumb is not None and roi_sama(thumb, prev_thumb):
@@ -301,6 +261,8 @@ def ocr_chunk(vid_path, start, dur, out_json, bar=None, stem=""):
                 parsed.append((prev_out[0] if gate else "", prev_out[1], fw, fh))
                 continue
             prev_thumb = thumb
+            if gate:
+                arr = upscale_crop(arr, cw, ch, UPSCALE)
             buf.append((arr, cw, ch, fw, fh, gate))
             if len(buf) >= BATCH_SIZE:
                 flush()
@@ -350,11 +312,7 @@ def ocr_chunk(vid_path, start, dur, out_json, bar=None, stem=""):
 
 def ocr_segments(vid_path, dur, bar=None):
     """OCR per chunk langsung dari video (rawvideo pipe); chunk selesai dilewati saat resume."""
-    src_vid = vid_path
-    if "local_episode_path" in globals():
-        cand = local_episode_path(vid_path)
-        if os.path.exists(cand):
-            src_vid = cand
+    src_vid = resolve_video_path(vid_path)
     stem = os.path.splitext(os.path.basename(vid_path))[0]
     cdir = os.path.join(WORK_DIR, "chunks", stem)
     os.makedirs(cdir, exist_ok=True)

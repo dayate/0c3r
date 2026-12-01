@@ -66,6 +66,20 @@ sys.stdout.reconfigure(encoding="utf-8")
 os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+_SHARED_PARENT = os.path.join(BASE_DIR, "notebook", "src")
+if _SHARED_PARENT not in sys.path:
+    sys.path.insert(0, _SHARED_PARENT)
+
+from shared.srt_utils import natural_key, fmt_srt_time, write_srt, write_json_atomic  # noqa: E402
+from shared.validate import (  # noqa: E402
+    has_mandarin, _wrap_text, _is_credit_line, _wrap_field, _split_segment,
+    normalize_segments, validate_segments, assert_valid_segments, collect_non_mandarin,
+)
+from shared.namecard import is_name_card as _shared_is_name_card  # noqa: E402
+from shared.zh_norm import to_simplified, clean_zh_for_match, zh_match_score  # noqa: E402
+from shared.drama_context import (  # noqa: E402
+    load_or_build_drama_context, build_whisper_initial_prompt, build_translate_system_prompt,
+)
 INPUT_DIR = os.path.join(BASE_DIR, "input")
 OUTPUT_DIR = os.path.join(BASE_DIR, "output")
 PER_EP_DIR = os.path.join(OUTPUT_DIR, "per_episode")
@@ -198,6 +212,10 @@ DROP_REPEAT_ASR = 3  # buang rangkaian teks ASR sama >=3x berturut-turut
 # shortcut: subtitle berwarna/gelap bisa lolos gate ini (false negative) -> set False.
 TEXT_GATE = True
 TEXT_GATE_MIN_BRIGHT = 0.05  # persen pixel sangat terang di ROI
+FRAME_DEDUPE_THRESHOLD = 2.0
+PASSTHROUGH_MIN_LEN = 5
+TRANSLATE_BISECT_MIN = 25
+DRAMA_CONTEXT = {}
 
 BLUR_PAD_X = 0.02
 BLUR_PAD_Y = 0.012
@@ -299,206 +317,22 @@ def setup_logging():
     logging.getLogger("RapidOCR").setLevel(logging.ERROR)
 
 
-# ───────────────────────── util ─────────────────────────
-def natural_key(path):
-    name = os.path.basename(path).lower()
-    return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", name)]
+# ───────────────────────── util (diimpor dari notebook/src/shared/) ─────────────────────────
+def is_name_card(text, bbox=None, **kw):
+    """Wrapper ke shared.namecard.is_name_card dengan ROLE_WORDS lokal."""
+    kw.setdefault("role_words", globals().get("ROLE_WORDS", ()))
+    return _shared_is_name_card(text, bbox, **kw)
 
 
-def fmt_srt_time(t):
-    t = max(0.0, float(t))
-    h = int(t // 3600)
-    m = int((t % 3600) // 60)
-    return f"{h:02d}:{m:02d}:{t % 60:06.3f}".replace(".", ",")
-
-
-def write_srt(segs, path, key):
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        idx = 1
-        for s in segs:
-            txt = (s.get(key) or "").strip()
-            if not txt:
-                continue
-            f.write(f"{idx}\n{fmt_srt_time(s['start'])} --> {fmt_srt_time(s['end'])}\n{txt}\n\n")
-            idx += 1
-    os.replace(tmp, path)
-
-
-_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
-
-
-def has_mandarin(text):
-    return bool(text and _CJK_RE.search(text))
-
-
-def _wrap_text(text, max_len=42):
-    """Bungkus teks di batas kata jadi baris-baris <= max_len karakter."""
-    text = (text or "").strip()
-    if not text:
-        return []
-    lines, cur = [], ""
-    for word in text.replace("\n", " ").split(" "):
-        if not word:
+def drop_name_cards(segs):
+    """Buang segmen kartu nama/peran dari daftar. Return (segs_baru, jumlah)."""
+    kept, dropped = [], 0
+    for s in segs:
+        if is_name_card(s):
+            dropped += 1
             continue
-        while len(word) > max_len:
-            if cur:
-                lines.append(cur)
-                cur = ""
-            lines.append(word[:max_len])
-            word = word[max_len:]
-        cand = (cur + " " + word).strip() if cur else word
-        if len(cand) <= max_len:
-            cur = cand
-        else:
-            lines.append(cur)
-            cur = word
-    if cur:
-        lines.append(cur)
-    return lines
-
-
-def _is_credit_line(text):
-    """Kartu kredit (mis. '字幕by索兰娅') bukan dialog — buang.
-    Pola sempit: kata '字幕' diikuti 'by' (nama pembuat subtitle)."""
-    return "字幕by" in (text or "").lower().replace(" ", "")
-
-
-def _wrap_field(text, max_len=42):
-    """Bungkus teks kalau ada baris > max_len. Teks yang sudah rapi dibiarkan
-    apa adanya supaya normalize_segments idempoten."""
-    txt = (text or "").strip()
-    if not txt:
-        return txt, False
-    lines = txt.split("\n")
-    if len(lines) <= 2 and all(len(l) <= max_len for l in lines):
-        return txt, False
-    return "\n".join(_wrap_text(txt, max_len)), True
-
-
-def _split_segment(s):
-    """Pecah segmen yang text_id-nya lebih dari 2 baris jadi potongan
-    maksimal 2 baris (dipandu text_id, durasi sebanding karakter)."""
-    lines = [l for l in (s.get("text_id") or "").split("\n") if l.strip()]
-    if len(lines) <= 2:
-        return [s]
-    groups = [lines[i:i + 2] for i in range(0, len(lines), 2)]
-    start, end = float(s["start"]), float(s["end"])
-    left_dur = end - start
-    left_w = sum(len("".join(g)) or 1 for g in groups)
-    parts, t = [], start
-    for i, g in enumerate(groups):
-        w = len("".join(g)) or 1
-        if i == len(groups) - 1:
-            d = left_dur
-        else:
-            d = left_dur * w / left_w
-            d = max(d, 0.2)
-            d = min(d, left_dur - 0.2 * (len(groups) - i - 1))
-        d = max(d, 0.0)
-        parts.append({**s, "start": round(t, 3), "end": round(t + d, 3),
-                      "text_id": "\n".join(g),
-                      "text_zh": (s.get("text_zh") or "") if i == 0 else ""})
-        t += d
-        left_dur -= d
-        left_w -= w
-    return parts
-
-
-def normalize_segments(segs):
-    """Rapikan segmen supaya lolos validator (cermin cell_01b_validate.py):
-    potong overlap, bungkus baris > 42 char, pecah segmen yang text_id-nya
-    tetap > 2 baris (idempoten). Return (segs_baru, stats)."""
-    stats = {"trimmed": 0, "dropped": 0, "wrapped": 0, "split": 0}
-    ordered = sorted(segs, key=lambda s: (float(s.get("start", 0.0)),
-                                          float(s.get("end", 0.0))))
-    out = []
-    for s in ordered:
-        s = dict(s)
-        start = float(s.get("start", 0.0))
-        end = float(s.get("end", 0.0))
-        if _is_credit_line(s.get("text_zh") or ""):
-            stats["dropped"] += 1
-            continue
-        if not end > start:
-            stats["dropped"] += 1
-            continue
-        for key in ("text_zh", "text_id"):
-            txt, wrapped = _wrap_field(s.get(key))
-            s[key] = txt
-            if wrapped:
-                stats["wrapped"] += 1
-        parts = _split_segment(s)
-        stats["split"] += len(parts) - 1
-        out.extend(parts)
-    fixed = []
-    for i, s in enumerate(out):
-        start = float(s["start"])
-        end = float(s["end"])
-        if i + 1 < len(out):
-            nxt = float(out[i + 1]["start"])
-            if end > nxt - 0.04:
-                s = dict(s)
-                s["end"] = round(nxt - 0.04, 3)
-                end = float(s["end"])
-                stats["trimmed"] += 1
-        if end - start < 0.2:
-            stats["dropped"] += 1
-            continue
-        if end - start > 7.0:
-            s = dict(s)
-            s["end"] = round(start + 7.0, 3)
-            stats["trimmed"] += 1
-        fixed.append(s)
-    return fixed, stats
-
-
-def validate_segments(segs, check_id=True):
-    """Validator SRT (cermin notebook/src/cell_01b_validate.py)."""
-    errors = []
-    prev_end = None
-    for idx, s in enumerate(segs):
-        start = float(s.get("start", 0.0))
-        end = float(s.get("end", 0.0))
-        if not end > start:
-            errors.append(f"segmen {idx}: end ({end}) tidak lebih besar dari start ({start})")
-            continue
-        if prev_end is not None and start < prev_end - 0.001:
-            errors.append(f"segmen {idx}: overlap / tidak monoton (start {start} < prev end {prev_end})")
-        prev_end = max(prev_end or 0.0, end)
-        if end - start < 0.2 - 1e-6 or end - start > 7.0:
-            errors.append(f"segmen {idx}: durasi {end - start:.2f}s di luar batas wajar")
-        for key in ("text_zh", "text_id"):
-            txt = (s.get(key) or "").strip()
-            if not txt:
-                continue
-            if len(txt.split("\n")) > 2:
-                errors.append(f"segmen {idx} ({key}): lebih dari 2 baris")
-            for line in txt.split("\n"):
-                if len(line) > 42:
-                    errors.append(f"segmen {idx} ({key}): baris {len(line)} karakter, maks 42")
-        if check_id:
-            txt_id = (s.get("text_id") or "").strip()
-            zh = (s.get("text_zh") or "").strip()
-            if zh and not txt_id:
-                errors.append(f"segmen {idx}: belum diterjemah (text_id kosong)")
-            elif txt_id and has_mandarin(txt_id):
-                errors.append(f"segmen {idx}: SRT ID masih berisi Mandarin")
-    return errors
-
-
-def assert_valid_segments(segs, where=""):
-    errors = validate_segments(segs)
-    if errors:
-        raise ValueError(f"validator SRT gagal {where}: " + "; ".join(errors[:10]))
-    return True
-
-
-def write_json_atomic(path, payload):
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+        kept.append(s)
+    return kept, dropped
 
 
 def probe(path):
@@ -569,6 +403,7 @@ def fingerprint():
     return {"profile": PROFILE, "ocr": OCR_ENGINE,
             "fps": FPS, "roi": list(ROI), "min_conf": MIN_CONF, "upscale": UPSCALE,
             "max_width": MAX_WIDTH, "gate": TEXT_GATE, "gate_min": TEXT_GATE_MIN_BRIGHT,
+            "dedupe": float(globals().get("FRAME_DEDUPE_THRESHOLD", 2.0)),
             "batch": BATCH_SIZE}
 
 
@@ -613,7 +448,7 @@ def grab_frame(vid_path, t):
     return np.frombuffer(r.stdout[:w * h * 3], np.uint8).reshape(h, w, 3)
 
 
-def load_crop(frame):
+def load_crop(frame, do_upscale=True):
     """Frame RGB (ndarray) -> (array ROI siap OCR, w, h, crop_w, crop_h, ada_teks)."""
     import numpy as np
     from PIL import Image
@@ -626,18 +461,18 @@ def load_crop(frame):
     crop = img.crop((int(w * ROI[0]), int(h * ROI[1]), int(w * ROI[2]), int(h * ROI[3])))
     cw, ch = crop.size
 
+    a = np.asarray(crop, dtype=np.uint8)
     gate = True
     if TEXT_GATE:
-        a = np.asarray(crop, dtype=np.uint8)
         mx = a.max(axis=2)
         mn = a.min(axis=2)
         bright = ((mx > 235) & ((mx - mn) < 40)).mean() * 100
-        gate = bright >= TEXT_GATE_MIN_BRIGHT
+        gate = bool(bright >= TEXT_GATE_MIN_BRIGHT)
 
-    arr = np.asarray(crop)
-    if UPSCALE > 1:
-        from PIL import Image as I
-        arr = np.asarray(I.fromarray(arr).resize((cw * UPSCALE, ch * UPSCALE), I.LANCZOS))
+    if do_upscale and gate and UPSCALE > 1:
+        arr = np.asarray(crop.resize((cw * UPSCALE, ch * UPSCALE), Image.LANCZOS))
+    else:
+        arr = a
     return arr, w, h, cw, ch, gate
 
 
@@ -728,7 +563,7 @@ def ocr_chunk(vid_path, start, dur, out_json):
                 break
             nframes += 1
             arr, fw, fh, cw, ch, gate = load_crop(
-                np.frombuffer(raw, np.uint8).reshape(h, w, 3))
+                np.frombuffer(raw, np.uint8).reshape(h, w, 3), do_upscale=False)
             sig = _frame_sig(arr)
             if prev_sig is not None and sig == prev_sig:
                 # ROI identik dengan frame sebelumnya -> hasil OCR pasti sama.
@@ -736,6 +571,9 @@ def ocr_chunk(vid_path, start, dur, out_json):
                 parsed.append((prev_out[0] if gate else "", prev_out[1], fw, fh))
                 continue
             prev_sig = sig
+            if gate and UPSCALE > 1:
+                from PIL import Image as _I_lp
+                arr = np.asarray(_I_lp.fromarray(arr).resize((cw * UPSCALE, ch * UPSCALE), _I_lp.LANCZOS))
             buf.append((arr, cw, ch, fw, fh, gate))
             if len(buf) >= BATCH_SIZE:
                 flush()
@@ -973,13 +811,17 @@ def _transcribe_intervals(model, audio, start):
     speech = get_speech_timestamps(audio, vad_options=opts, sampling_rate=16000)
     out = []
     n_nospeech = 0
+    init_prompt = build_whisper_initial_prompt(
+        globals().get("DRAMA_CONTEXT") or {"names": globals().get("GLOSSARY_NAMES") or {}}
+    )
     for iv in speech:
         s0 = iv["start"] / 16000.0
         chunk = audio[iv["start"]:iv["end"]]
         segments, _info = model.transcribe(
             chunk, language=WHISPER_LANG, vad_filter=False,
             condition_on_previous_text=False, temperature=WHISPER_TEMPERATURES,
-            beam_size=WHISPER_BEAM, word_timestamps=True)
+            beam_size=WHISPER_BEAM, word_timestamps=True,
+            initial_prompt=init_prompt)
         for seg in segments:
             nsp = float(getattr(seg, "no_speech_prob", 0.0) or 0.0)
             if nsp > NO_SPEECH_MAX:
@@ -1082,7 +924,7 @@ def fuse_segments(ocr_segs, whisper_segs):
                     word_times.append((wd["start"], wd["end"]))
         whisper_text = " ".join(whisper_texts).strip()
         conflict = False
-        if whisper_text and _similarity(o.get("text_zh", ""), whisper_text) < 0.5:
+        if whisper_text and zh_match_score(o.get("text_zh", ""), whisper_text) < 0.5:
             conflict = True
             stats["conflict"] += 1
         new_start, new_end = o_start, o_end
@@ -1131,9 +973,13 @@ def rescan_misses(vid_path, fused):
     (transisi 55 dtk) lolos dari sampling 0,5 fps; upscale 3 di frame
     5,5 dtk tidak menemukan apa-apa, jadi re-scan pakai sampling rapat
     0,25 dtk + upscale lebih besar (RESCAN_UPSCALE)."""
+    import numpy as np
     stats = {"rescanned": 0, "recovered": 0, "still_missing": 0, "dropped": 0}
     dropped = []
     engine = get_engine()
+    w, h = _frame_shape(vid_path)
+    nbytes = w * h * 3
+    rfps = 1.0 / max(0.05, float(RESCAN_STEP))
     out = []
     for s in fused:
         if s.get("source") != "asr":
@@ -1151,20 +997,22 @@ def rescan_misses(vid_path, fused):
         stats["rescanned"] += 1
         t0 = max(0.0, float(s["start"]) - RESCAN_PAD)
         t1 = float(s["end"]) + RESCAN_PAD
-        times, t = [], t0
-        while t <= t1 + 1e-9:
-            times.append(round(t, 3))
-            t += RESCAN_STEP
+        span = max(float(RESCAN_STEP), t1 - t0)
         found = {}  # teks -> [bbox...]
         global UPSCALE
         _old_up = UPSCALE
+        cmd = ["ffmpeg", "-v", "error", "-ss", f"{t0:.3f}", "-t", f"{span:.3f}",
+               "-i", vid_path, "-vf", f"fps={rfps:.4f}", "-f", "rawvideo",
+               "-pix_fmt", "rgb24", "pipe:1"]
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         try:
             UPSCALE = RESCAN_UPSCALE
-            for t in times:
-                frame = grab_frame(vid_path, t)
-                if frame is None:
-                    continue
-                arr, _w, _h, cw, ch, gate = load_crop(frame)
+            while True:
+                raw = p.stdout.read(nbytes)
+                if len(raw) < nbytes:
+                    break
+                frame = np.frombuffer(raw, np.uint8).reshape(h, w, 3)
+                arr, _w, _h, cw, ch, gate = load_crop(frame)[:6]
                 if not gate:
                     continue
                 txt, box = ocr_batch(engine, [(arr, cw, ch)])[0]
@@ -1172,6 +1020,8 @@ def rescan_misses(vid_path, fused):
                     found.setdefault(txt, []).append(box)
         finally:
             UPSCALE = _old_up
+            p.stdout.close()
+            p.wait()
         if not found:
             dropped.append({"start": round(float(s["start"]), 3),
                             "end": round(float(s["end"]), 3),
@@ -1458,15 +1308,9 @@ def apply_name_overrides(text):
 
 
 def _build_translate_system():
-    names = globals().get("GLOSSARY_NAMES") or {}
-    daftar = "; ".join(f"{zh} = {idn}" for zh, idn in names.items())
-    prompt_nama = f" Gunakan penulisan nama ini: {daftar}." if daftar else ""
-    return (
-        "Kamu penerjemah subtitle drama Mandarin ke bahasa Indonesia. "
-        "Terjemahkan tiap baris ke bahasa Indonesia natural untuk subtitle."
-        + prompt_nama
-        + " Jawab HANYA dengan daftar bernomor, satu terjemahan per baris, "
-        "tanpa penjelasan."
+    return build_translate_system_prompt(
+        globals().get("DRAMA_CONTEXT") or {},
+        names_override=globals().get("GLOSSARY_NAMES") or {},
     )
 
 
@@ -1549,6 +1393,8 @@ def translate_segments(segs):
     """
     todo = []
     n_passthrough = 0
+    n_noise = 0
+    min_pt = int(globals().get("PASSTHROUGH_MIN_LEN", 5))
     for s in segs:
         zh = (s.get("text_zh") or "").strip()
         cached = _cache_get(zh) if zh else None
@@ -1557,6 +1403,12 @@ def translate_segments(segs):
         elif cached is not None:
             s["text_id"] = cached
         elif not has_mandarin(zh):
+            inti = re.sub(r"[^0-9A-Za-z]", "", zh)
+            if len(inti) < min_pt:
+                s["text_id"] = ""
+                s["drop"] = True
+                n_noise += 1
+                continue
             ck = _cache_key(zh)
             _cache[ck] = zh
             _cache_prov[ck] = "passthrough"
@@ -1566,6 +1418,8 @@ def translate_segments(segs):
             todo.append(zh)
     if n_passthrough:
         log.info("[tr] %d baris non-Mandarin diteruskan apa adanya", n_passthrough)
+    if n_noise:
+        log.info("[tr] %d baris noise non-Mandarin pendek dibuang", n_noise)
 
     uniq = list(dict.fromkeys(todo))
     stats = {"llama": 0, "gemini-3.5-flash-lite": 0, "gemini-3.1-flash-lite": 0,
@@ -1590,44 +1444,61 @@ def translate_segments(segs):
         return [zh for zh in uniq
                 if _cache_get(zh) is None or has_mandarin(_cache_get(zh) or zh)]
 
-    def _run_rung(fn, label):
-        """Satu rung rantai untuk baris yang belum masuk cache.
-        Chunk TRANSLATE_CHUNK baris (satu request per episode kalau <= 300)."""
+    def _run_rung(fn, label, down_key=None):
+        """Satu rung rantai untuk baris yang belum masuk cache."""
         still = _belum()
         if not still:
             return
         log.info("[tr] %d baris -> %s", len(still), label)
+        bisect_min = max(1, int(globals().get("TRANSLATE_BISECT_MIN", 25)))
+
+        def _call_with_bisect(chunk):
+            if down_key and is_down(down_key):
+                return 0
+            out = fn(chunk)
+            if _batch_ok(chunk, out):
+                n_saved = _simpan(chunk, out, label)
+                save_cache()
+                return n_saved
+            if down_key and is_down(down_key):
+                return 0
+            if len(chunk) > bisect_min:
+                mid = len(chunk) // 2
+                log.info("[tr] %s pecah chunk %d -> %d+%d", label, len(chunk), mid, len(chunk) - mid)
+                return _call_with_bisect(chunk[:mid]) + _call_with_bisect(chunk[mid:])
+            return 0
+
         n_total = 0
         for i in range(0, len(still), TRANSLATE_CHUNK):
             chunk = still[i:i + TRANSLATE_CHUNK]
-            out = fn(chunk)
-            n_saved = _simpan(chunk, out, label) if _batch_ok(chunk, out) else 0
+            n_saved = _call_with_bisect(chunk)
             n_total += n_saved
             log.info("[tr] %s tersimpan %d/%d (sisa %d)", label, n_saved, len(chunk), len(_belum()))
-            save_cache()
         log.info("[tr] %s total tersimpan %d/%d (sisa %d)", label, n_total, len(still), len(_belum()))
 
     # Rung 1: llama (Cloudflare, gratis).
-    _run_rung(llama_translate, "llama")
+    _run_rung(llama_translate, "llama", down_key="llama")
     # Rung 2: Gemini, model per model (kuota per model terpisah).
     for _m in GEMINI_MODELS:
-        _run_rung(lambda chunk, _m=_m: gemini_translate(chunk, _m), _m)
+        _run_rung(lambda chunk, _m=_m: gemini_translate(chunk, _m), _m, down_key=_m)
     # Rung 3: step (TipRouter, berbayar) — benteng terakhir.
-    _run_rung(lambda chunk: tiprouter_translate(chunk, STEP_MODEL), "step")
+    _run_rung(lambda chunk: tiprouter_translate(chunk, STEP_MODEL), "step", down_key="step")
 
     for s in segs:
+        if s.get("drop"):
+            continue
         zh = (s.get("text_zh") or "").strip()
         if zh:
             cand = _cache_get(zh)
             # Jangan pernah menulis Mandarin ke text_id
             s["text_id"] = _clean_id(cand) if (cand and not has_mandarin(cand)) else ""
 
-    done = sum(1 for s in segs if s.get("text_id"))
+    done = sum(1 for s in segs if not s.get("drop") and s.get("text_id"))
     failed_final = [{"start": s.get("start"), "end": s.get("end"),
                      "text_zh": (s.get("text_zh") or "").strip(),
                      "reason": "all_providers_failed"}
                     for s in segs
-                    if (s.get("text_zh") or "").strip() and not s.get("text_id")]
+                    if not s.get("drop") and (s.get("text_zh") or "").strip() and not s.get("text_id")]
     log.info("[tr] llama=%d gemini35=%d gemini31=%d gemini-latest=%d step=%d gagal=%d | %d/%d segmen",
              stats["llama"], stats["gemini-3.5-flash-lite"], stats["gemini-3.1-flash-lite"],
              stats["gemini-flash-lite-latest"], stats["step"], len(failed_final), done, len(segs))
@@ -1636,7 +1507,13 @@ def translate_segments(segs):
 
 # ───────────────────────── render ─────────────────────────
 def _sub_path(p):
-    return p.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+    return (p.replace("\\", "/")
+            .replace(":", "\\:")
+            .replace("'", "\\'")
+            .replace("[", "\\[")
+            .replace("]", "\\]")
+            .replace(",", "\\,")
+            .replace(";", "\\;"))
 
 
 def _ass_time(t):
@@ -1664,6 +1541,7 @@ def write_ass(segs, path, vw, vh, font_size, margin_v):
         txt = (s.get("text_id") or "").strip().replace("\r", "").replace("\n", "\\N")
         if not txt:
             continue
+        txt = txt.replace("{", "｛").replace("}", "｝")
         lines.append(f"Dialogue: 0,{_ass_time(s['start'])},{_ass_time(s['end'])},Default,,0,0,0,,{txt}\n")
     with open(path, "w", encoding="utf-8") as f:
         f.write("".join(lines))
@@ -1763,6 +1641,8 @@ def build_blur(segs, band, vw, vh, mode):
         return (f"[0:v]split=2[main][cut];[cut]crop={w}:{h}:{x}:{y},{blur(h)}[b];"
                 f"[main][b]overlay={x}:{y}[bg]", "[bg]")
     win = "+".join(f"between(t,{s['start']},{s['end']})" for s in segs if s.get("bbox"))
+    if not win:
+        return None, None
     return (f"[0:v]split=2[main][cut];[cut]crop={w}:{h}:{x}:{y},{blur(h)}[b];"
             f"[main][b]overlay={x}:{y}:enable='{win}'[bg]", "[bg]")
 
@@ -1880,7 +1760,7 @@ def render_hardsub(vid_path, srt_path, out_mp4, segs, vw, vh, blur_mode=None,
 
     variants = []
     if use_nvenc:
-        variants.append(["-c:v", "hevc_nvenc", "-preset", "p5", "-cq", "28"])
+        variants.append(["-c:v", "hevc_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "28", "-b:v", "0"])
     variants.append(["-c:v", "libx264", "-preset", "veryfast", "-crf", str(CRF)])
 
     dur = probe(vid_path)[0]

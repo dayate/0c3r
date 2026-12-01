@@ -54,6 +54,15 @@ class JobState:
             "finished": [],
         }
 
+    def try_start(self, **kw):
+        """Klaim job secara atomik; return False kalau sudah berjalan (cegah double-click race)."""
+        with self._lock:
+            if self._data.get("running"):
+                return False
+            self._data["running"] = True
+            self._data.update(kw)
+            return True
+
     def update(self, **kw):
         with self._lock:
             self._data.update(kw)

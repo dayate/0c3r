@@ -45,42 +45,12 @@ DROP_REPEAT_ASR = 3  # buang rangkaian teks ASR sama >=3x berturut-turut
 
 
 # @include srt_utils.py
+# @include media.py
+# @include zh_norm.py
+# @include drama_context.py
+# @include fingerprints.py
 
-
-def probe(path):
-    r = subprocess.run(
-        ["ffprobe", "-v", "error", "-select_streams", "v:0",
-         "-show_entries", "stream=width,height:format=duration", "-of", "json", path],
-        capture_output=True, text=True)
-    try:
-        info = json.loads(r.stdout)
-        st = info.get("streams") or [{}]
-        return (float(info.get("format", {}).get("duration", 0.0)),
-                int(st[0].get("width", 0)), int(st[0].get("height", 0)))
-    except Exception:
-        return 0.0, 0, 0
-
-
-def _whisper_fingerprint():
-    return {
-        "profile": globals().get("PROFILE", "colab"),
-        "model": WHISPER_MODEL,
-        "lang": WHISPER_LANG,
-        "vad_mode": "per-chunk",
-        "condition_on_previous_text": False,
-        "temperature": WHISPER_TEMPERATURES,
-        "beam_size": WHISPER_BEAM,
-        "word_timestamps": True,
-        "no_speech_max": NO_SPEECH_MAX,
-        "drop_repeat_asr": DROP_REPEAT_ASR,
-        "drop_failed_asr": 1,
-        "chunk_seconds": CHUNK_SECONDS,
-        "rescan_step": RESCAN_STEP,
-        "rescan_pad": RESCAN_PAD,
-        "rescan_upscale": RESCAN_UPSCALE,
-        "rescan_min_dur": RESCAN_MIN_DUR,
-        "credit_filter": 1,
-    }
+_whisper_fingerprint = whisper_fingerprint
 
 
 def _extract_audio(vid_path, wav_path):
@@ -206,13 +176,17 @@ def _transcribe_intervals(model, audio, start):
     speech = get_speech_timestamps(audio, vad_options=opts, sampling_rate=16000)
     out = []
     n_nospeech = 0
+    init_prompt = build_whisper_initial_prompt(
+        globals().get("DRAMA_CONTEXT") or {"names": globals().get("GLOSSARY_NAMES") or {}}
+    )
     for iv in speech:
         s0 = iv["start"] / 16000.0
         chunk = audio[iv["start"]:iv["end"]]
         segments, _info = model.transcribe(
             chunk, language=WHISPER_LANG, vad_filter=False,
             condition_on_previous_text=False, temperature=WHISPER_TEMPERATURES,
-            beam_size=WHISPER_BEAM, word_timestamps=True)
+            beam_size=WHISPER_BEAM, word_timestamps=True,
+            initial_prompt=init_prompt)
         for seg in segments:
             nsp = float(getattr(seg, "no_speech_prob", 0.0) or 0.0)
             if nsp > NO_SPEECH_MAX:
@@ -314,7 +288,7 @@ def fuse_segments(ocr_segs, whisper_segs):
                 if _overlap(o_start, o_end, wd["start"], wd["end"]) > 0:
                     word_times.append((wd["start"], wd["end"]))
         whisper_text = " ".join(whisper_texts).strip()
-        skor_cocok = _similarity(o.get("text_zh", ""), whisper_text) if whisper_text else 1.0
+        skor_cocok = zh_match_score(o.get("text_zh", ""), whisper_text) if whisper_text else 1.0
         conflict = False
         if whisper_text and skor_cocok < 0.5:
             conflict = True
@@ -380,14 +354,16 @@ def rescan_misses(vid_path, fused):
     0,25 dtk + upscale lebih besar (RESCAN_UPSCALE)."""
     stats = {"rescanned": 0, "recovered": 0, "still_missing": 0, "dropped": 0}
     dropped = []
-    need = ("get_engine", "load_crop", "ocr_batch", "_merge_boxes")
+    need = ("get_engine", "load_crop", "ocr_batch", "_merge_boxes", "_frame_shape")
     if any(n not in globals() for n in need):
         dlog("  [rescan] fungsi OCR tidak ada di sesi ini, dilewati "
              "(jalankan cell OCR dulu)")
         return fused, stats, dropped
     engine = get_engine()
-    tmpd = os.path.join(WORK_DIR, "rescan")
-    os.makedirs(tmpd, exist_ok=True)
+    src_vid = resolve_video_path(vid_path)
+    w, h = _frame_shape(src_vid)
+    nbytes = w * h * 3
+    rfps = 1.0 / max(0.05, float(RESCAN_STEP))
     out = []
     for s in fused:
         if s.get("source") != "asr":
@@ -405,23 +381,22 @@ def rescan_misses(vid_path, fused):
         stats["rescanned"] += 1
         t0 = max(0.0, float(s["start"]) - RESCAN_PAD)
         t1 = float(s["end"]) + RESCAN_PAD
-        times, t = [], t0
-        while t <= t1 + 1e-9:
-            times.append(round(t, 3))
-            t += RESCAN_STEP
+        span = max(float(RESCAN_STEP), t1 - t0)
         found = {}  # teks -> [bbox...]
         global UPSCALE
         _old_up = globals().get("UPSCALE", 1)
+        cmd = ["ffmpeg", "-v", "error", "-ss", f"{t0:.3f}", "-t", f"{span:.3f}",
+               "-i", src_vid, "-vf", f"fps={rfps:.4f}", "-f", "rawvideo",
+               "-pix_fmt", "rgb24", "pipe:1"]
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         try:
             UPSCALE = RESCAN_UPSCALE
-            for t in times:
-                fp = os.path.join(tmpd, "r.png")
-                r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{t:.3f}",
-                                    "-i", vid_path, "-frames:v", "1", fp],
-                                   capture_output=True)
-                if r.returncode != 0 or not os.path.exists(fp):
-                    continue
-                arr, _w, _h, cw, ch, gate = load_crop(fp)[:6]
+            while True:
+                raw = p.stdout.read(nbytes)
+                if len(raw) < nbytes:
+                    break
+                frame = np.frombuffer(raw, np.uint8).reshape(h, w, 3)
+                arr, _w, _h, cw, ch, gate = load_crop(frame)[:6]
                 if not gate:
                     continue
                 txt, box = ocr_batch(engine, [(arr, cw, ch)])[0]
@@ -429,6 +404,8 @@ def rescan_misses(vid_path, fused):
                     found.setdefault(txt, []).append(box)
         finally:
             UPSCALE = _old_up
+            p.stdout.close()
+            p.wait()
         if not found:
             dropped.append({"start": round(float(s["start"]), 3),
                             "end": round(float(s["end"]), 3),
@@ -441,7 +418,6 @@ def rescan_misses(vid_path, fused):
         out.append({**s, "text_zh": best, "bbox": _merge_boxes(found[best]),
                     "source": "ocr-rescan", "conflict": False})
         stats["recovered"] += 1
-    shutil.rmtree(tmpd, ignore_errors=True)
     out.sort(key=lambda s: (float(s["start"]), float(s["end"])))
     return out, stats, dropped
 
@@ -489,8 +465,9 @@ def _transcribe_episode_asr(vid_path, stem, dur, tag="", bar=None):
     if _whisper_model is None:
         _whisper_model = _get_model()
     model = _whisper_model
-    wav_path = os.path.join(WORK_DIR, "audio", stem + ".wav")
-    _extract_audio(vid_path, wav_path)
+    src_vid = resolve_video_path(vid_path)
+    wav_path = os.path.join(scratch_dir("audio"), stem + ".wav")
+    _extract_audio(src_vid, wav_path)
 
     cdir = os.path.join(WORK_DIR, "chunks", stem)
     os.makedirs(cdir, exist_ok=True)

@@ -172,10 +172,13 @@ def _run_job(profile, blur, selected, uploaded_path):
 
 def _start_run(profile, blur, selected, uploaded):
     """Handler tombol Run: mulai thread, langsung kembali (UI tidak blok)."""
-    if _job_snapshot()["running"]:
-        return "Job masih berjalan, tunggu sampai selesai dulu."
     if not selected and not uploaded:
         return "Pilih minimal 1 episode dari folder, atau upload video baru."
+    if not _JOB_STATE.try_start(
+        done=False, error=None, finished=[], srt=None, mp4=None,
+        episode=None, stage="menyiapkan", message="Memulai job...",
+    ):
+        return "Job masih berjalan, tunggu sampai selesai dulu."
     threading.Thread(target=_run_job,
                      args=(profile, blur, list(selected or []),
                            uploaded if isinstance(uploaded, str) else None),
@@ -196,10 +199,15 @@ def _refresh_status():
 def _profile_choices():
     try:
         profiles = lp.load_profiles()
-        names = sorted(profiles)
+        names = sorted(
+            k for k, v in profiles.items()
+            if (v or {}).get("ocr_engine", "rapidocr1-cpu") == "rapidocr1-cpu"
+        )
+        if names:
+            return names
     except Exception:
-        names = ["pc", "vm", "instabox", "colab", "kaggle"]
-    return names
+        pass
+    return ["pc", "vm", "instabox"]
 
 
 def build_app():

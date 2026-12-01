@@ -1,4 +1,4 @@
-import glob, json, os, subprocess, time
+import glob, json, os, shutil, subprocess, time
 import re as _re
 
 from tqdm.auto import tqdm
@@ -12,6 +12,7 @@ if "dlog" not in globals():
 # @include require.py
 # @include srt_utils.py
 # @include namecard.py
+# @include media.py
 require("normalize_segments", "Validator SRT")
 require("assert_valid_segments", "Validator SRT")
 
@@ -148,13 +149,21 @@ def build_blur(segs, band, vw, vh, mode):
         return (f"[0:v]split=2[main][cut];[cut]crop={w}:{h}:{x}:{y},{blur(h)}[b];"
                 f"[main][b]overlay={x}:{y}[bg]", "[bg]")
     win = "+".join(f"between(t,{s['start']},{s['end']})" for s in segs if s.get("bbox"))
+    if not win:
+        return None, None
     return (f"[0:v]split=2[main][cut];[cut]crop={w}:{h}:{x}:{y},{blur(h)}[b];"
             f"[main][b]overlay={x}:{y}:enable='{win}'[bg]", "[bg]")
 
 
 # ========================= ASS subtitle =========================
 def _sub_path(p):
-    return p.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+    return (p.replace("\\", "/")
+            .replace(":", "\\:")
+            .replace("'", "\\'")
+            .replace("[", "\\[")
+            .replace("]", "\\]")
+            .replace(",", "\\,")
+            .replace(";", "\\;"))
 
 
 def _ass_time(t):
@@ -182,6 +191,7 @@ def write_ass(segs, path, vw, vh, font_size, margin_v):
         txt = (s.get("text_id") or "").strip().replace("\r", "").replace("\n", "\\N")
         if not txt:
             continue
+        txt = txt.replace("{", "｛").replace("}", "｝")
         lines.append(f"Dialogue: 0,{_ass_time(s['start'])},{_ass_time(s['end'])},Default,,0,0,0,,{txt}\n")
     with open(path, "w", encoding="utf-8") as f:
         f.write("".join(lines))
@@ -231,11 +241,12 @@ def source_bitrate(path):
 def render_hardsub(vid_path, out_mp4, segs, vw, vh, mode=None, bar=None, stem=""):
     mode = mode or BLUR_MODE
     stem = stem or os.path.splitext(os.path.basename(vid_path))[0]
+    src_vid = resolve_video_path(vid_path)
     out_size = output_size(vw, vh)
     dlog("  [render] ukuran output "
          + (f"{out_size[0]}x{out_size[1]}" if out_size else "asli"))
     use_nvenc = has_nvenc()
-    dur = probe(vid_path)[0]
+    dur = probe(src_vid)[0]
     band = compute_band(segs, vh)
     dlog(f"  [blur] band={tuple(round(v, 3) for v in band) if band else None} mode={mode} "
          f"segmen={sum(1 for s in segs if s.get('bbox'))} radius={BLUR_RADIUS} "
@@ -244,7 +255,7 @@ def render_hardsub(vid_path, out_mp4, segs, vw, vh, mode=None, bar=None, stem=""
     font_size = max(20, round(vw * 0.042))
     margin_v = subtitle_margin_v(mode, band, vw, vh, font_size)
 
-    ass_path = os.path.join(WORK_DIR, os.path.splitext(os.path.basename(out_mp4))[0] + ".ass")
+    ass_path = os.path.join(scratch_dir("ass"), os.path.splitext(os.path.basename(out_mp4))[0] + ".ass")
     write_ass(segs, ass_path, vw, vh, font_size, margin_v)
     nsub = sum(1 for s in segs if (s.get("text_id") or "").strip())
     dlog(f"  [sub] {nsub} baris font={font_size} margin_v={margin_v}")
@@ -262,7 +273,7 @@ def render_hardsub(vid_path, out_mp4, segs, vw, vh, mode=None, bar=None, stem=""
         else:
             fc = f"{blur_prefix};{bg_label}{sub}[v]"
             vmap = "[v]"
-        cmd = ["ffmpeg", "-y", "-v", "error", "-i", vid_path, "-filter_complex", fc,
+        cmd = ["ffmpeg", "-y", "-v", "error", "-i", src_vid, "-filter_complex", fc,
                "-map", vmap, "-map", "0:a?", "-c:a", "copy"]
     else:
         if mode != "none":
@@ -271,7 +282,7 @@ def render_hardsub(vid_path, out_mp4, segs, vw, vh, mode=None, bar=None, stem=""
             else:
                 dlog("  [blur] tidak ada bbox teks, blur dilewati")
         vf = f"{sub},scale={out_size[0]}:{out_size[1]}" if out_size else sub
-        cmd = ["ffmpeg", "-y", "-v", "error", "-i", vid_path, "-vf", vf, "-map", "0:v:0",
+        cmd = ["ffmpeg", "-y", "-v", "error", "-i", src_vid, "-vf", vf, "-map", "0:v:0",
                "-map", "0:a?", "-c:a", "copy"]
 
     codec = str(globals().get("VIDEO_CODEC", "hevc")).lower()
@@ -281,7 +292,7 @@ def render_hardsub(vid_path, out_mp4, segs, vw, vh, mode=None, bar=None, stem=""
 
     variants = []
     if bfactor > 0:
-        src_br = source_bitrate(vid_path)
+        src_br = source_bitrate(src_vid)
         target_br = max(400_000, int(src_br * bfactor))
         br_flags = ["-b:v", str(target_br),
                     "-maxrate", str(int(target_br * 1.5)),
@@ -291,21 +302,29 @@ def render_hardsub(vid_path, out_mp4, segs, vw, vh, mode=None, bar=None, stem=""
             variants.append(["-c:v", nv_enc, "-preset", "p5", "-rc", "vbr", "-cq", str(cq)] + br_flags)
         variants.append(["-c:v", "libx264", "-preset", "veryfast", "-crf", str(CRF)] + br_flags)
     else:
-        # Mode kualitas konstan sesuai riset: hevc_nvenc p5 CQ 28 (~20.6 MB/ep)
-        # atau libx264 veryfast CRF 26 (~16.7 MB/ep), tanpa paksaan -b:v 0 / cap bitrate.
+        # Mode kualitas konstan CQ/CRF tanpa batas bitrate atas (-maxrate).
+        # Di NVENC, -rc vbr -b:v 0 diperlukan agar -cq konsisten di semua build ffmpeg.
         if use_nvenc:
             nv_enc = "hevc_nvenc" if codec == "hevc" else "h264_nvenc"
-            variants.append(["-c:v", nv_enc, "-preset", "p5", "-cq", str(cq)])
+            variants.append(["-c:v", nv_enc, "-preset", "p5", "-rc", "vbr", "-cq", str(cq), "-b:v", "0"])
         variants.append(["-c:v", "libx264", "-preset", "veryfast", "-crf", str(CRF)])
 
+    render_dir = scratch_dir("render")
+    out_dir = os.path.dirname(os.path.abspath(out_mp4))
+    os.makedirs(out_dir, exist_ok=True)
+    use_local_tmp = out_dir != os.path.abspath(render_dir)
+    tmp_mp4 = os.path.join(render_dir, os.path.basename(out_mp4)) if use_local_tmp else out_mp4
+
     for enc in variants:
-        full = cmd + enc + ["-movflags", "+faststart", out_mp4]
+        full = cmd + enc + ["-movflags", "+faststart", tmp_mp4]
         dlog(f"  [render] enc={enc[1]}")
         if bar is not None:
             bar.set_postfix_str(f"{stem} {enc[1]}")
         rc, err, t_enc = run_ffmpeg(full, dur, "render", bar=bar, stem=stem)
-        if rc == 0 and os.path.exists(out_mp4) and os.path.getsize(out_mp4) > 0:
-            src_mb = os.path.getsize(vid_path) / 1e6
+        if rc == 0 and os.path.exists(tmp_mp4) and os.path.getsize(tmp_mp4) > 0:
+            if use_local_tmp:
+                shutil.move(tmp_mp4, out_mp4)
+            src_mb = os.path.getsize(src_vid) / 1e6
             out_mb = os.path.getsize(out_mp4) / 1e6
             ratio = (out_mb / src_mb) if src_mb > 0 else 0.0
             dlog(f"  [render] ukuran output {out_mb:.1f} MB (source {src_mb:.1f} MB, {ratio:.1f}x)")
@@ -314,8 +333,8 @@ def render_hardsub(vid_path, out_mp4, segs, vw, vh, mode=None, bar=None, stem=""
                 bar.set_postfix_str(f"{stem} OK {os.path.getsize(out_mp4) / 1048576:.1f} MB {t_enc:.1f}s")
             return enc[1], t_enc
         dlog(f"  [render] {enc[1]} gagal: {err[-300:]}")
-        if os.path.exists(out_mp4):
-            os.remove(out_mp4)
+        if os.path.exists(tmp_mp4):
+            os.remove(tmp_mp4)
     raise RuntimeError("semua encoder gagal")
 
 
