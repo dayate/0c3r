@@ -52,8 +52,8 @@ profiles:
     mount_drive: true
     install_cublas: true
     ocr_engine: rapidocr3-gpu
-    episodes_dir: /content/drive/MyDrive/duanju/episodes
-    base_out_dir: /content/drive/MyDrive/duanju/suba_hardsub
+    episodes_dir: /content/drive/MyDrive/duanju/input
+    base_out_dir: /content/drive/MyDrive/duanju/output
     # Scratch di disk lokal (BUKAN Drive): salinan episode + frame extract.
     local_dir: /content/suba_local
     # fps 1,0 (akurasi OCR diprioritaskan di atas waktu proses, keputusan

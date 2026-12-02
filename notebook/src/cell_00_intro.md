@@ -30,6 +30,11 @@ Indonesia. Ubah `BLUR_MODE` kalau ingin menutupnya.
 Subtitle burn pakai ASS dengan `PlayResX/Y` = ukuran video (bukan `force_style` di SRT,
 yang di-scale libass terhadap 384x288 sehingga teks jadi raksasa).
 
-**Isi dulu cell "3 — Konfigurasi Utama"** (path Drive + secret), lalu jalankan
-cell 4 (Extract) → 5 (OCR) → 5b (Whisper) → 6 (Translate) → 7 (Blur + Burn) →
-8 (Merge SRT) → 9 (Merge video, opsional).
+**Alur jalankan notebook (6 cell kode):**
+
+1. **Setup Runtime** *(1x per sesi)* — mount Google Drive + install dependensi & font.
+2. **Konfigurasi Drama** — edit `DRAMA_NAME` dan setting di baris paling atas, lalu jalankan cell.
+3. **Run Pipeline Auto (1 Klik)** — otomatis menyalakan `log-colab.txt` → Preflight → Extract → OCR + Whisper Paralel → Translate (Llama → Gemini → Step).
+4. **Render Hardsub Video** — burn subtitle Indonesia tepat di bawah hardsub Mandarin (`below_zh`).
+5. **Merge SRT** — gabungkan semua `*_id.srt` menjadi 1 file.
+6. **Merge Video (Opsional)** — gabungkan semua episode hardsub menjadi 1 file utuh.

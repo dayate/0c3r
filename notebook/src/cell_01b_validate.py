@@ -1,2 +1,2 @@
-"""Validator + normalisasi SRT / segmen Suba."""
+pass
 # @include validate.py

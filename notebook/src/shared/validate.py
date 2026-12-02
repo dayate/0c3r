@@ -4,6 +4,8 @@ _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 MAX_CHARS_PER_LINE = 42
 MIN_DUR = 0.2
 MAX_DUR = 7.0
+MAX_DUR_NAMECARD = 10.0
+_TRACK_ORDER = {"dialog": 0, "secondary": 1, "namecard": 2}
 
 
 def has_mandarin(text):
@@ -11,7 +13,6 @@ def has_mandarin(text):
 
 
 def _wrap_text(text, max_len=MAX_CHARS_PER_LINE):
-    """Bungkus teks di batas kata jadi baris-baris <= max_len karakter."""
     text = (text or "").strip()
     if not text:
         return []
@@ -37,12 +38,10 @@ def _wrap_text(text, max_len=MAX_CHARS_PER_LINE):
 
 
 def _is_credit_line(text):
-    """Kartu kredit (mis. '字幕by索兰娅') bukan dialog — buang."""
     return "字幕by" in (text or "").lower().replace(" ", "")
 
 
 def _wrap_field(text, max_len=MAX_CHARS_PER_LINE):
-    """Bungkus teks kalau ada baris > max_len; teks rapi dibiarkan (idempoten)."""
     txt = (text or "").strip()
     if not txt:
         return txt, False
@@ -53,7 +52,6 @@ def _wrap_field(text, max_len=MAX_CHARS_PER_LINE):
 
 
 def _split_segment(s):
-    """Pecah segmen dengan text_id > 2 baris jadi potongan maks 2 baris."""
     lines = [l for l in (s.get("text_id") or "").split("\n") if l.strip()]
     if len(lines) <= 2:
         return [s]
@@ -81,15 +79,6 @@ def _split_segment(s):
 
 
 def normalize_segments(segs):
-    """Rapikan segmen supaya lolos validator. Return (segs_baru, stats).
-
-    Aturan:
-    1. Pemecahan dipandu hanya oleh text_id (yang dirender).
-    2. Pecah berulang sampai tiap potongan maksimal 2 baris.
-    3. Durasi dibagi sebanding jumlah karakter, tiap potongan minimal MIN_DUR.
-    4. text_zh hanya di potongan pertama; potongan lain text_zh = "".
-    5. Idempoten: memanggil dua kali memberi hasil yang sama.
-    """
     stats = {"trimmed": 0, "dropped": 0, "wrapped": 0, "split": 0}
     ordered = sorted(segs, key=lambda s: (float(s.get("start", 0.0)),
                                           float(s.get("end", 0.0))))
@@ -112,43 +101,55 @@ def normalize_segments(segs):
         parts = _split_segment(s)
         stats["split"] += len(parts) - 1
         out.extend(parts)
+    by_track = {}
+    for s in out:
+        tr = s.get("track") or "dialog"
+        by_track.setdefault(tr, []).append(s)
+
     fixed = []
-    for i, s in enumerate(out):
-        start = float(s["start"])
-        end = float(s["end"])
-        if i + 1 < len(out):
-            nxt = float(out[i + 1]["start"])
-            if end > nxt - 0.04:
+    for tr, grp in by_track.items():
+        grp.sort(key=lambda x: (float(x["start"]), float(x["end"])))
+        max_dur = MAX_DUR_NAMECARD if tr == "namecard" else MAX_DUR
+        for i, s in enumerate(grp):
+            start = float(s["start"])
+            end = float(s["end"])
+            if i + 1 < len(grp):
+                nxt = float(grp[i + 1]["start"])
+                if end > nxt - 0.04:
+                    s = dict(s)
+                    s["end"] = round(nxt - 0.04, 3)
+                    end = float(s["end"])
+                    stats["trimmed"] += 1
+            if end - start < MIN_DUR:
+                stats["dropped"] += 1
+                continue
+            if end - start > max_dur:
                 s = dict(s)
-                s["end"] = round(nxt - 0.04, 3)
-                end = float(s["end"])
+                s["end"] = round(start + max_dur, 3)
                 stats["trimmed"] += 1
-        if end - start < MIN_DUR:
-            stats["dropped"] += 1
-            continue
-        if end - start > MAX_DUR:
-            s = dict(s)
-            s["end"] = round(start + MAX_DUR, 3)
-            stats["trimmed"] += 1
-        fixed.append(s)
+            fixed.append(s)
+    fixed.sort(key=lambda s: (float(s["start"]), float(s["end"]),
+                              _TRACK_ORDER.get(s.get("track") or "dialog", 9)))
     return fixed, stats
 
 
 def validate_segments(segs, check_id=True):
-    """Return list error (string). Kosong = lolos."""
     errors = []
-    prev_end = None
+    prev_end_by_track = {}
     for idx, s in enumerate(segs):
         start = float(s.get("start", 0.0))
         end = float(s.get("end", 0.0))
         if not end > start:
             errors.append(f"segmen {idx}: end ({end}) tidak lebih besar dari start ({start})")
             continue
+        track = s.get("track") or "dialog"
+        prev_end = prev_end_by_track.get(track)
         if prev_end is not None and start < prev_end - 0.001:
-            errors.append(f"segmen {idx}: overlap / tidak monoton (start {start} < prev end {prev_end})")
-        prev_end = max(prev_end or 0.0, end)
+            errors.append(f"segmen {idx} ({track}): overlap / tidak monoton (start {start} < prev end {prev_end})")
+        prev_end_by_track[track] = max(prev_end or 0.0, end)
         dur = end - start
-        if dur < MIN_DUR - 1e-6 or dur > MAX_DUR:
+        max_dur = MAX_DUR_NAMECARD if track == "namecard" else MAX_DUR
+        if dur < MIN_DUR - 1e-6 or dur > max_dur:
             errors.append(f"segmen {idx}: durasi {dur:.2f}s di luar batas wajar")
         for key in ("text_zh", "text_id"):
             txt = (s.get(key) or "").strip()
@@ -171,7 +172,6 @@ def validate_segments(segs, check_id=True):
 
 
 def collect_non_mandarin(segs):
-    """Kumpulkan segmen yang text_zh-nya tidak berisi karakter Mandarin (C11)."""
     out = []
     for s in segs:
         zh = (s.get("text_zh") or "").strip()
@@ -185,4 +185,3 @@ def assert_valid_segments(segs, where=""):
     if errors:
         raise ValueError(f"validator SRT gagal {where}: " + "; ".join(errors[:10]))
     return True
-

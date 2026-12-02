@@ -1,8 +1,3 @@
-"""Test normalisasi segmen (shared/validate.py).
-
-Jaring pengaman untuk C2: idempoten, tidak ada overlap, dan tidak ada
-text_id kosong setelah segmen dipecah.
-"""
 import copy
 import importlib.util
 from pathlib import Path

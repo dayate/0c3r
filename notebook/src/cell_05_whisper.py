@@ -1,8 +1,3 @@
-"""Cell 5b — Whisper timing + fusi (opsional paralel dengan OCR).
-
-Input: video episode + hasil OCR; output: <stem>_ocr.json (terfusi) + _zh.srt.
-Detail keputusan VAD per-interval & re-scan: lihat docs/adr/002-whisper-vad-dan-rescan.md.
-"""
 import difflib
 import glob
 import json
@@ -16,32 +11,23 @@ from concurrent.futures import ThreadPoolExecutor
 
 from tqdm.auto import tqdm
 
-# dlog didefinisikan cell debug log (3c, jalan sebelum cell ini); fallback
-# no-op kalau cell itu belum jalan, supaya cell ini tetap bisa jalan sendiri.
 if "dlog" not in globals():
     def dlog(msg):
         return None
 
 import numpy as np
 
-# Nilai dari cell config kalau ada; default di sini supaya cell ini tetap
-# bisa jalan sendiri (mis. sesi baru yang cell confignya belum diubah).
 WHISPER_MODEL = globals().get("WHISPER_MODEL", "small")
 WHISPER_BEAM = globals().get("WHISPER_BEAM", 1)
 WHISPER_LANG = globals().get("WHISPER_LANG", "zh")
-WHISPER_MAX_SHIFT = 1.5  # detik, batas geser timing OCR ke timing Whisper
+WHISPER_MAX_SHIFT = 1.5
 RESCAN_STEP = globals().get("RESCAN_STEP", 0.25)
 RESCAN_PAD = globals().get("RESCAN_PAD", 0.2)
 RESCAN_UPSCALE = globals().get("RESCAN_UPSCALE", 4)
 RESCAN_MIN_DUR = globals().get("RESCAN_MIN_DUR", 0.2)
-WHISPER_TEMPERATURES = [0.0, 0.2, 0.4]  # fallback temperature decode
-NO_SPEECH_MAX = 0.5  # buang segmen ASR dengan no_speech_prob di atas ini
-# Decoder faster-whisper sendiri sudah membuang segmen dengan
-# no_speech_prob > 0.6 (default no_speech_threshold), TAPI segmen itu
-# diselamatkan lagi kalau avg_logprob > log_prob_threshold (-1.0, sering
-# terpenuhi) — jadi 0.5 di sini lebih ketat dan bukan no-op: menangkap
-# segmen borderline 0.5-0.6 yang lolos, biasanya halusinasi/sunyi.
-DROP_REPEAT_ASR = 3  # buang rangkaian teks ASR sama >=3x berturut-turut
+WHISPER_TEMPERATURES = [0.0, 0.2, 0.4]
+NO_SPEECH_MAX = 0.5
+DROP_REPEAT_ASR = 3
 
 
 # @include srt_utils.py
@@ -64,16 +50,10 @@ def _extract_audio(vid_path, wav_path):
     return wav_path
 
 
-_cpu_model = None  # diisi saat fallback CPU karena libcublas hilang
+_cpu_model = None
 
 
 def _preload_cublas():
-    """Preload libcublas.so.12 dari paket nvidia-cublas-cu12 (kalau ada).
-
-    Di Colab, faster-whisper/ctranslate2 butuh libcublas.so.12 saat encode
-    di GPU, tapi library itu tidak selalu ada di image Colab. Kalau tidak
-    di-preload, encode gagal: "Library libcublas.so.12 is not found".
-    """
     try:
         import ctypes
         import glob as _glob
@@ -94,7 +74,6 @@ def _preload_cublas():
 
 
 def _get_model(force_cpu=False):
-    # Unduh model HF berkinerja tinggi via Xet (pengganti hf_transfer).
     os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
     _hf_fn = globals().get("_get_secret")
     if callable(_hf_fn):
@@ -123,13 +102,6 @@ def _get_model(force_cpu=False):
 
 
 def _load_wav_array(path):
-    """Baca WAV ke float32 ndarray (mono, -1.0..1.0).
-
-    Jangan serahkan path WAV ke faster-whisper: versi 1.2.1 + PyAV 19
-    crash di decode_audio -> av.open(..., metadata_errors="ignore")
-    karena PyAV 19 tidak lagi menerima argumen itu. Membaca WAV
-    langsung dengan stdlib wave + numpy melewati jalur itu.
-    """
     with wave.open(path, "rb") as wf:
         n_channels = wf.getnchannels()
         sampwidth = wf.getsampwidth()
@@ -149,26 +121,6 @@ def _load_wav_array(path):
 
 
 def _transcribe_intervals(model, audio, start):
-    """Transkrip audio per interval VAD (tanpa concat), timestamp di-offset.
-
-    faster-whisper 1.2.1 saat vad_filter=True memanggil
-    get_speech_timestamps lalu collect_chunks yang MENGGABUNG semua
-    chunk speech tanpa jeda sebelum decode — model tidak bisa dengar
-    batas antar-chunk dan menggabung kata di seberang celah VAD jadi
-    segmen monster (ep 1 run 4: 24 dtk, celah 23 dtk di tengah segmen;
-    tuning VAD tidak bisa memperbaikinya, teruji 2026-11-29).
-    Di sini interval speech dihitung sendiri dengan setting yang sama
-    persis dengan default internal faster-whisper, lalu tiap interval
-    diiris dan di-transcribe terpisah (vad_filter=False) dan timestamp
-    segmen + kata di-offset ke waktu video. Teruji di VM 2026-11-29
-    (model small, CPU int8): 38 interval -> 37 segmen, maks 2,1 dtk,
-    0 segmen >10 dtk, 0 tumpang tindih, 1 segmen 1 kata.
-
-    JANGAN oper clip_timestamps dict ke model.transcribe — method itu
-    mengharapkan str/List[float] dan dict akan crash (terbukti di
-    eksperimen); iris array + offset seperti di sini yang jalan.
-    Return (segmen, n_nospeech_dibuang).
-    """
     from faster_whisper.vad import VadOptions, get_speech_timestamps
     opts = VadOptions(threshold=0.5, min_speech_duration_ms=0,
                       max_speech_duration_s=30, min_silence_duration_ms=160,
@@ -176,9 +128,9 @@ def _transcribe_intervals(model, audio, start):
     speech = get_speech_timestamps(audio, vad_options=opts, sampling_rate=16000)
     out = []
     n_nospeech = 0
-    init_prompt = build_whisper_initial_prompt(
-        globals().get("DRAMA_CONTEXT") or {"names": globals().get("GLOSSARY_NAMES") or {}}
-    )
+    n_leaks = 0
+    _ctx = globals().get("DRAMA_CONTEXT") or {"names": globals().get("GLOSSARY_NAMES") or {}}
+    init_prompt = build_whisper_initial_prompt(_ctx)
     for iv in speech:
         s0 = iv["start"] / 16000.0
         chunk = audio[iv["start"]:iv["end"]]
@@ -186,11 +138,15 @@ def _transcribe_intervals(model, audio, start):
             chunk, language=WHISPER_LANG, vad_filter=False,
             condition_on_previous_text=False, temperature=WHISPER_TEMPERATURES,
             beam_size=WHISPER_BEAM, word_timestamps=True,
-            initial_prompt=init_prompt)
+            initial_prompt=(init_prompt or None))
         for seg in segments:
             nsp = float(getattr(seg, "no_speech_prob", 0.0) or 0.0)
             if nsp > NO_SPEECH_MAX:
                 n_nospeech += 1
+                continue
+            seg_text = str(seg.text).strip()
+            if is_whisper_prompt_leak(seg_text, _ctx):
+                n_leaks += 1
                 continue
             words = []
             for w in (seg.words or []):
@@ -200,21 +156,17 @@ def _transcribe_intervals(model, audio, start):
             out.append({
                 "start": round(start + s0 + float(seg.start), 3),
                 "end": round(start + s0 + float(seg.end), 3),
-                "text": str(seg.text).strip(),
+                "text": seg_text,
                 "words": words,
                 "avg_logprob": float(getattr(seg, "avg_logprob", 0.0) or 0.0),
                 "no_speech_prob": nsp,
             })
+    if n_leaks:
+        dlog(f"  [whisper] chunk {start:.0f}s: {n_leaks} segmen prompt-leak dibuang")
     return out, n_nospeech
 
 
 def _transcribe_chunk(model, wav_path, start, dur):
-    """Transkrip satu chunk audio, timestamp di-offset ke waktu video.
-
-    Kalau encode GPU gagal karena libcublas.so.12 tidak ditemukan,
-    otomatis ganti ke model CPU int8 dan coba sekali lagi — cell tidak
-    crash, cuma lebih lambat. Model CPU dipakai untuk chunk berikutnya.
-    """
     global _cpu_model
     if _cpu_model is not None:
         model = _cpu_model
@@ -254,32 +206,29 @@ def _similarity(a, b):
 
 
 def fuse_segments(ocr_segs, whisper_segs):
-    """Gabung OCR + Whisper. Return (fused, stats).
-
-    OCR sumber terpercaya; saat konflik, timing OCR dipertahankan.
-    Konflik dihitung DULU dari similarity teks, baru geseran timing
-    diterapkan — segmen konflik tidak digeser sama sekali, segmen yang
-    tidak konflik digeser ke timing kata Whisper seperti sebelumnya.
-    """
     fused = []
     used_whisper = set()
     stats = {"timing_fixed": 0, "whisper_only": 0, "conflict": 0, "ocr_only": 0}
     conflict_samples = []
 
-    for o in ocr_segs:
+    dialog_ocr = [o for o in ocr_segs if (o.get("track") or "dialog") == "dialog"]
+    overlay_ocr = [o for o in ocr_segs if (o.get("track") or "dialog") != "dialog"]
+
+    for o in dialog_ocr:
         o_start, o_end = float(o["start"]), float(o["end"])
         overlapping = []
         for wi, w in enumerate(whisper_segs):
             if _overlap(o_start, o_end, float(w["start"]), float(w["end"])) > 0:
                 overlapping.append((wi, w))
         if not overlapping:
-            fused.append({**o, "source": "ocr", "conflict": False,
-                          "timing_unverified": True})
+            if callable(globals().get("is_unverified_single_char_noise")) and is_unverified_single_char_noise(o.get("text_zh", "")):
+                continue
+            fused.append({**o, "track": o.get("track") or "dialog", "source": "ocr",
+                          "conflict": False, "timing_unverified": True})
             stats["ocr_only"] += 1
             continue
         for wi, _w in overlapping:
             used_whisper.add(wi)
-        # Timing dari word timestamp Whisper di dalam overlap
         word_times = []
         whisper_texts = []
         for _wi, w in overlapping:
@@ -305,16 +254,28 @@ def fuse_segments(ocr_segs, whisper_segs):
         if not conflict and word_times:
             ws = min(t[0] for t in word_times)
             we = max(t[1] for t in word_times)
-            # Batas geser supaya satu kesalahan Whisper tidak merusak timing
             new_start = max(o_start - WHISPER_MAX_SHIFT, min(o_start + WHISPER_MAX_SHIFT, ws))
             new_end = max(o_end - WHISPER_MAX_SHIFT, min(o_end + WHISPER_MAX_SHIFT, we))
             if new_end - new_start < 0.35:
                 new_end = new_start + 0.35
             if abs(new_start - o_start) > 0.05 or abs(new_end - o_end) > 0.05:
                 stats["timing_fixed"] += 1
-        fused.append({**o, "start": round(new_start, 3), "end": round(new_end, 3),
+        fused.append({**o, "track": o.get("track") or "dialog",
+                      "start": round(new_start, 3), "end": round(new_end, 3),
                       "source": "ocr", "conflict": conflict,
                       "timing_unverified": False})
+
+    for ov in overlay_ocr:
+        if (ov.get("track") or "") == "secondary":
+            ov_start, ov_end = float(ov["start"]), float(ov["end"])
+            ov_txt = ov.get("text_zh", "")
+            for wi, w in enumerate(whisper_segs):
+                if _overlap(ov_start, ov_end, float(w["start"]), float(w["end"])) > 0:
+                    w_txt = (w.get("text") or "").strip()
+                    if w_txt and zh_match_score(ov_txt, w_txt) >= 0.55:
+                        used_whisper.add(wi)
+        fused.append({**ov, "source": ov.get("source") or "ocr",
+                      "conflict": False, "timing_unverified": True})
 
     for wi, w in enumerate(whisper_segs):
         if wi in used_whisper:
@@ -325,7 +286,7 @@ def fuse_segments(ocr_segs, whisper_segs):
             continue
         fused.append({"start": float(w["start"]), "end": float(w["end"]),
                       "text_zh": w["text"].strip(), "bbox": None,
-                      "source": "asr", "conflict": False,
+                      "track": "dialog", "source": "asr", "conflict": False,
                       "timing_unverified": False})
         stats["whisper_only"] += 1
 
@@ -335,23 +296,6 @@ def fuse_segments(ocr_segs, whisper_segs):
 
 
 def rescan_misses(vid_path, fused):
-    """Re-scan target: segmen Whisper-only (suara ada, OCR tidak menemukan
-    teks) di-OCR ulang dengan sampling rapat di sekitar intervalnya.
-    Return (fused_baru, stats, dropped). Segmen yang pulih jadi
-    source="ocr-rescan" (teks dari OCR, timing tetap dari Whisper);
-    yang tidak pulih DIBUANG dari fused dan dikumpulkan ke `dropped`
-    (termasuk yang terlalu pendek untuk di-rescan, dur < RESCAN_MIN_DUR)
-    — pemanggil menulisnya ke file review `<stem>_review_asr.json`
-    supaya tidak ada baris yang hilang diam-diam.
-
-    Butuh fungsi OCR dari cell OCR (get_engine/load_crop/ocr_batch/
-    _merge_boxes). Kalau cell OCR belum jalan di sesi ini (mis. resume dari
-    sesi lama), re-scan dilewati dengan pesan — jalankan cell OCR dulu
-    kalau mau re-scan ikut jalan.
-    Kasus nyata (ep 1): 睡了 (2 karakter kecil, ~5,5 dtk) dan 干杯
-    (transisi 55 dtk) lolos dari sampling 0,5 fps; upscale 3 di frame
-    5,5 dtk tidak menemukan apa-apa, jadi re-scan pakai sampling rapat
-    0,25 dtk + upscale lebih besar (RESCAN_UPSCALE)."""
     stats = {"rescanned": 0, "recovered": 0, "still_missing": 0, "dropped": 0}
     dropped = []
     need = ("get_engine", "load_crop", "ocr_batch", "_merge_boxes", "_frame_shape")
@@ -364,6 +308,17 @@ def rescan_misses(vid_path, fused):
     w, h = _frame_shape(src_vid)
     nbytes = w * h * 3
     rfps = 1.0 / max(0.05, float(RESCAN_STEP))
+    dialog_with_bbox = [
+        x for x in fused
+        if (x.get("track") or "dialog") == "dialog" and x.get("bbox")
+    ]
+    db_lo = db_hi = None
+    if dialog_with_bbox and callable(globals().get("detect_dialog_band")):
+        db_lo, db_hi, _ = detect_dialog_band(dialog_with_bbox, globals().get("DIALOG_BAND", None))
+    elif isinstance(globals().get("DIALOG_BAND"), (tuple, list)) and len(globals().get("DIALOG_BAND")) >= 2:
+        db_lo, db_hi = float(DIALOG_BAND[0]), float(DIALOG_BAND[1])
+    sec_segs = [x for x in fused if (x.get("track") or "dialog") == "secondary"]
+    cleaner = globals().get("clean_dialog_ocr_text")
     out = []
     for s in fused:
         if s.get("source") != "asr":
@@ -382,7 +337,7 @@ def rescan_misses(vid_path, fused):
         t0 = max(0.0, float(s["start"]) - RESCAN_PAD)
         t1 = float(s["end"]) + RESCAN_PAD
         span = max(float(RESCAN_STEP), t1 - t0)
-        found = {}  # teks -> [bbox...]
+        found = {}
         global UPSCALE
         _old_up = globals().get("UPSCALE", 1)
         cmd = ["ffmpeg", "-v", "error", "-ss", f"{t0:.3f}", "-t", f"{span:.3f}",
@@ -401,6 +356,17 @@ def rescan_misses(vid_path, fused):
                     continue
                 txt, box = ocr_batch(engine, [(arr, cw, ch)])[0]
                 if txt and box:
+                    bh = float(box[3]) - float(box[1])
+                    if bh > 0.14:
+                        continue
+                    if db_lo is not None and db_hi is not None:
+                        yc = (float(box[1]) + float(box[3])) / 2.0
+                        if not (db_lo <= yc <= db_hi):
+                            continue
+                    if callable(cleaner):
+                        txt = cleaner(txt)
+                    if not txt:
+                        continue
                     found.setdefault(txt, []).append(box)
         finally:
             UPSCALE = _old_up
@@ -415,6 +381,13 @@ def rescan_misses(vid_path, fused):
             stats["dropped"] += 1
             continue
         best = max(found.items(), key=lambda kv: len(kv[1]))[0]
+        if any(
+            _overlap(float(s["start"]), float(s["end"]), float(sec["start"]), float(sec["end"])) > 0
+            and zh_match_score(best, sec.get("text_zh", "")) >= 0.7
+            for sec in sec_segs
+        ):
+            stats["dropped"] += 1
+            continue
         out.append({**s, "text_zh": best, "bbox": _merge_boxes(found[best]),
                     "source": "ocr-rescan", "conflict": False})
         stats["recovered"] += 1
@@ -423,14 +396,6 @@ def rescan_misses(vid_path, fused):
 
 
 def drop_repeat_asr(segs):
-    """Buang rangkaian teks ASR yang SAMA >= DROP_REPEAT_ASR kali
-    berturut-turut, simpan yang pertama saja.
-
-    Whisper kadang mengulang satu frasa yang sama (halusinasi) di segmen
-    berurutan. Hanya yang berurutan dan >=3x; 2x berturut-turut tetap
-    dipertahankan (bisa jadi pengulangan asli). Teks dibandingkan
-    setelah strip + normalisasi whitespace. Return (segs_baru, n_dibuang).
-    """
     out = []
     dropped = 0
     i = 0
@@ -446,7 +411,6 @@ def drop_repeat_asr(segs):
                 break
         run = j - i
         if t and run >= DROP_REPEAT_ASR:
-            # Rangkaian >=3x: simpan yang PERTAMA saja, buang sisanya.
             out.append(segs[i])
             dropped += run - 1
         else:
@@ -455,12 +419,10 @@ def drop_repeat_asr(segs):
     return out, dropped
 
 
-# ========================= tahap 5b: Whisper =========================
-_whisper_model = None  # cache model antar episode (load sekali per sesi)
+_whisper_model = None
 
 
 def _transcribe_episode_asr(vid_path, stem, dur, tag="", bar=None):
-    """Ekstrak audio + transkrip semua chunk Whisper untuk satu episode."""
     global _whisper_model
     if _whisper_model is None:
         _whisper_model = _get_model()
@@ -510,8 +472,6 @@ def _transcribe_episode_asr(vid_path, stem, dur, tag="", bar=None):
 
 
 def whisper_episode(vid_path, i=None, total=None, bar=None):
-    """OCR (jika mode paralel & belum ada) + Whisper + fusi satu episode.
-    Return True kalau diproses, False kalau dilewati (belum OCR / sudah fusi)."""
     stem = os.path.splitext(os.path.basename(vid_path))[0]
     ep_json = os.path.join(PER_EP_DIR, f"{stem}_ocr.json")
     whisper_json = os.path.join(PER_EP_DIR, f"{stem}_whisper.json")
@@ -604,11 +564,6 @@ def whisper_episode(vid_path, i=None, total=None, bar=None):
         write_json_atomic(review_path, {"episode": stem, "dropped": dropped})
         dlog(f"[whisper] {tag}{stem}: {len(dropped)} segmen ASR gagal "
              f"re-scan dibuang, lihat {review_path}")
-    # Fusi bisa menimbulkan overlap (timing OCR digeser ke timing kata
-    # Whisper + segmen Whisper-only disisipkan). Rapikan di sini kalau
-    # normalisasi tersedia; kalau tidak (mis. cell 3b lama yang jalan),
-    # potong overlap secara sederhana — cell Translate tetap menormalisasi
-    # lagi sebelum menulis SRT ID, jadi ini bukan satu-satunya pengaman.
     if "normalize_segments" in globals():
         fused, _nstats = normalize_segments(fused)
         dlog(f"[whisper] {tag}{stem}: normalisasi "
@@ -639,9 +594,7 @@ def whisper_episode(vid_path, i=None, total=None, bar=None):
     return True
 
 
-exts = (".mp4", ".mkv", ".webm", ".mov", ".avi")
-videos = sorted([p for p in glob.glob(os.path.join(EPISODES_DIR, "*")) if p.lower().endswith(exts)],
-                key=natural_key)[:MAX_EPISODES]
+videos = list_episode_videos(EPISODES_DIR, MAX_EPISODES)
 dlog(f"[whisper] {len(videos)} episode (maks {MAX_EPISODES}) | model {WHISPER_MODEL}")
 
 _t_wh0 = time.time()

@@ -31,7 +31,7 @@ def seragam(paths):
 
 
 if MERGE_ALL_VIDEOS:
-    hard_vids = sorted(glob.glob(os.path.join(HARDSUB_EP_DIR, "*_id_hardsub.mp4")), key=natural_key)[:MAX_EPISODES]
+    hard_vids = list_files_by_suffix(HARDSUB_EP_DIR, ("_id_hardsub.mp4",))[:MAX_EPISODES]
     if hard_vids:
         list_path = os.path.join(WORK_DIR, "hardsub_concat.txt")
         with open(list_path, "w", encoding="utf-8") as f:

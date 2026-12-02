@@ -1,4 +1,3 @@
-"""Smoke test notebook cells (config -> OCR defs -> translate -> render) di folder temp."""
 import base64
 import contextlib
 import importlib.util
@@ -22,7 +21,7 @@ SRC = os.path.join(BASE, "notebook", "src")
 SHARED = os.path.join(SRC, "shared")
 if os.path.join(BASE, "notebook") not in sys.path:
     sys.path.insert(0, os.path.join(BASE, "notebook"))
-from build_colab_nb import expand_includes as _expand_includes  # noqa: E402
+from build_colab_nb import expand_includes as _expand_includes
 
 
 def _read_cell(name):
@@ -46,9 +45,9 @@ def _new_env(tmp_path, cells=("cell_01_config.py", "cell_01b_validate.py")):
     os.makedirs(out, exist_ok=True)
 
     cfg = _read_cell("cell_01_config.py")
-    cfg = cfg.replace('EPISODES_DIR = "/content/drive/MyDrive/duanju/episodes"',
+    cfg = cfg.replace('EPISODES_DIR = "/content/drive/MyDrive/duanju/input"',
                       f'EPISODES_DIR = r"{eps}"')
-    cfg = cfg.replace('BASE_OUT_DIR = "/content/drive/MyDrive/duanju/suba_hardsub"',
+    cfg = cfg.replace('BASE_OUT_DIR = "/content/drive/MyDrive/duanju/output"',
                       f'BASE_OUT_DIR = r"{out}"')
     with open(os.path.join(BASE, "profiles.yaml"), encoding="utf-8") as f:
         _raw = yaml.safe_load(f)
@@ -107,13 +106,18 @@ def test_extract_cell_and_skip(tmp_path):
 
     per_ep = g["PER_EP_DIR"]
     os.makedirs(per_ep, exist_ok=True)
-    ocr_fp = {
+    ocr_fp = g["ocr_fingerprint"]() if "ocr_fingerprint" in g else {
         "profile": g["PROFILE"], "ocr": g["OCR_ENGINE"], "fps": g["FPS"],
         "roi": list(g["ROI"]), "min_conf": g["MIN_CONF"], "upscale": g["UPSCALE"],
         "max_width": g["MAX_WIDTH"], "gate": g["TEXT_GATE"],
         "gate_min": g["TEXT_GATE_MIN_BRIGHT"],
         "dedupe": float(g["FRAME_DEDUPE_THRESHOLD"]),
         "batch": g["BATCH_SIZE"],
+        "multi_subtitle": bool(g["MULTI_SUBTITLE"]),
+        "namecard_mode": str(g["NAMECARD_MODE"]),
+        "dialog_band": g["DIALOG_BAND"],
+        "overlay_roi": list(g["OVERLAY_ROI"]),
+        "dialog_band_strict": 1,
     }
     skip_json = os.path.join(per_ep, stem + "_ocr.json")
     fp_ext = g["_whisper_fingerprint"]()
@@ -125,7 +129,7 @@ def test_extract_cell_and_skip(tmp_path):
         "drop_failed_asr": 1, "chunk_seconds": g["CHUNK_SECONDS"],
         "rescan_step": g["RESCAN_STEP"], "rescan_pad": g["RESCAN_PAD"],
         "rescan_upscale": g["RESCAN_UPSCALE"], "rescan_min_dur": g["RESCAN_MIN_DUR"],
-        "credit_filter": 1,
+        "credit_filter": 1, "prompt_leak_filter": 1, "track_aware": 1,
     }, fp_ext
     assert g["_extract_skip"](stem) is False
     with open(skip_json, "w", encoding="utf-8") as f:
@@ -283,7 +287,6 @@ def test_whisper_fuse_rescan_fingerprint_and_wav(tmp_path):
 
 
 def test_cell_whisper_vad_and_fallback(tmp_path):
-    """Whisper cublas fallback, filter no_speech, dan per-chunk VAD (butuh faster_whisper)."""
     fw_vad = pytest.importorskip("faster_whisper.vad")
     g, _, _ = _new_env(tmp_path, ("cell_01_config.py", "cell_01b_validate.py", "cell_04_ocr.py", "cell_05_whisper.py"))
     orig_gst = fw_vad.get_speech_timestamps
@@ -434,7 +437,6 @@ def test_translate_cell_chain_and_overrides(tmp_path, monkeypatch):
     assert [s.get("text_id") for s in data["segments"]] == ["Halo", "Sampai jumpa"], data["segments"]
     assert os.path.exists(os.path.join(out, "per_episode", stem + "_id.srt"))
 
-    # Passthrough non-Mandarin >= 5 chars
     stem2 = "第000002集"
     vid2 = os.path.join(eps, stem2 + ".mp4")
     open(vid2, "wb").write(open(vid, "rb").read())
@@ -457,7 +459,6 @@ def test_translate_cell_chain_and_overrides(tmp_path, monkeypatch):
     g["_cache"].update({"你好": "Halo", "ALSURR 120.": "ALSURR 120."})
     g["_cache_prov"].update({g["_cache_key"]("ALSURR 120."): "passthrough"})
 
-    # Re-run idempotent normalize
     exec(compile(_read_cell("cell_06_translate.py"), "translate4", "exec"), g)
     assert g["validate_segments"](json.load(open(ep_json, encoding="utf-8"))["segments"]) == []
 
@@ -492,7 +493,6 @@ def test_translate_cell_chain_and_overrides(tmp_path, monkeypatch):
     monkeypatch.setenv("TIPROUTER_API_KEY", "test-tip")
     g["CF_API_URL"] = "https://api.cloudflare.com/client/v4/accounts/test-acc/ai/v1/chat/completions"
 
-    # llama ok
     g["_cache"] = {}
     g["_cache_prov"] = {}
     g["llama_translate"] = _fake_llama_ok
@@ -509,7 +509,6 @@ def test_translate_cell_chain_and_overrides(tmp_path, monkeypatch):
     assert g["_cache_prov"].get(g["_cache_key"]("你好")) == "llama"
     assert calls_chain["llama"] == [["你好", "再见"]] and calls_chain["gemini"] == []
 
-    # llama fails -> Gemini
     g["_cache"] = {}
     g["_cache_prov"] = {}
     calls_chain = {"llama": [], "gemini": [], "step": []}
@@ -518,7 +517,6 @@ def test_translate_cell_chain_and_overrides(tmp_path, monkeypatch):
     assert failed_c2 == [] and segs_c2[0]["text_id"] == "Halo"
     assert g["_cache_prov"].get(g["_cache_key"]("你好")) == "gemini-3.5-flash-lite"
 
-    # llama + Gemini fail -> step
     g["_cache"] = {}
     g["_cache_prov"] = {}
     calls_chain = {"llama": [], "gemini": [], "step": []}
@@ -528,7 +526,6 @@ def test_translate_cell_chain_and_overrides(tmp_path, monkeypatch):
     assert g["_cache_prov"].get(g["_cache_key"]("你好")) == "step"
     assert [m for m, _ in calls_chain["gemini"]] == list(g["GEMINI_MODELS"])
 
-    # all fail
     g["_cache"] = {}
     g["_cache_prov"] = {}
     g["llama_translate"] = lambda lines: None
@@ -537,7 +534,6 @@ def test_translate_cell_chain_and_overrides(tmp_path, monkeypatch):
     segs_c4, failed_c4 = g["translate_segments"]([{"start": 0.5, "end": 1.5, "text_zh": "你好"}])
     assert len(failed_c4) == 1 and segs_c4[0]["text_id"] == ""
 
-    # count mismatch -> next provider
     g["_cache"] = {}
     g["_cache_prov"] = {}
     calls_chain = {"llama": [], "gemini": [], "step": []}
@@ -550,7 +546,6 @@ def test_translate_cell_chain_and_overrides(tmp_path, monkeypatch):
     ])
     assert failed_c5 == [] and [s["text_id"] for s in segs_c5] == ["Halo", "Sampai jumpa"]
 
-    # Chunk 300 cap
     g["_cache"] = {}
     g["_cache_prov"] = {}
     calls_chain = {"llama": [], "gemini": [], "step": []}
@@ -558,10 +553,9 @@ def test_translate_cell_chain_and_overrides(tmp_path, monkeypatch):
     segs_big, failed_big = g["translate_segments"]([
         {"start": float(i), "end": float(i) + 0.5, "text_zh": f"你好{i}"} for i in range(305)
     ])
-    assert failed_big == [] and [len(c) for c in calls_chain["llama"]] == [300, 5]
+    assert failed_big == [] and [len(c) for c in calls_chain["llama"]] == [40, 40, 40, 40, 40, 40, 40, 25]
     assert len(segs_big) == 305 and all(s["text_id"] == "OK" for s in segs_big)
 
-    # Override + HTTP transports (TipRouter, Llama, 429, 503, clean_id)
     seen_req = {}
 
     class _FakeResp:
@@ -687,7 +681,6 @@ def test_render_cell_and_blur(tmp_path):
     assert gnone["BLUR_MODE"] == "none"
     assert g["BLUR_MODE"] == "none"
 
-    # apply_notebook_profile
     old_blur = g["PROFILES"]["pc"]["blur_mode"]
     g["PROFILES"]["pc"]["blur_mode"] = "static"
     g["apply_notebook_profile"]("pc")
@@ -706,18 +699,16 @@ def test_notebook_profiles_and_build(tmp_path):
         )
         assert r.returncode == 0, r.stderr + r.stdout
         nb = json.load(open(os.path.join(BASE, "notebook", out_name), encoding="utf-8"))
-        assert len(nb["cells"]) == (30 if prof == "colab" else 29), len(nb["cells"])
+        assert len(nb["cells"]) == 13, len(nb["cells"])
         headers = [c for c in nb["cells"] if "".join(c.get("source", [])).startswith("## ")]
         assert headers and all(c["cell_type"] == "markdown" for c in headers)
 
         srcs = ["".join(c.get("source", [])) for c in nb["cells"]]
-        prof_src = next(s for s in srcs if "PROFILES = {" in s)
-        cfg_src = next(s for s in srcs if "PROFILES" in s and "EPISODES_DIR" in s)
-        assert "PROFILES = {" not in cfg_src
-        assert "globals().get(\"PROFILES\", {})" in cfg_src
+        cfg_src = next(s for s in srcs if "PROFILES = {" in s)
+        assert cfg_src.lstrip().startswith('DRAMA_NAME = ""')
+        assert cfg_src.index('DRAMA_NAME = ""') < cfg_src.index("PROFILES = {")
 
         g2 = {"__name__": "__main__"}
-        exec(compile(prof_src, "profiles-" + prof, "exec"), g2)
         orig_makedirs = os.makedirs
         try:
             os.makedirs = lambda *a, **kw: None
@@ -742,29 +733,35 @@ def test_notebook_profiles_and_build(tmp_path):
         assert "rapidocr" in install_src and "rapidocr-onnxruntime" not in install_src
         assert "onnxruntime-gpu" in install_src
         assert "transformers" not in install_src and "sentencepiece" not in install_src
+        assert "gradio" not in install_src
+        assert not any("build_gradio_app" in s for s in srcs)
         assert "step-3.7-flash" in cfg_src
-        pip_lines = [l for l in install_src.split("\n") if l.startswith("!pip install")]
-        assert "gradio==6.32.0" in install_src and not any("ipywidgets" in l for l in pip_lines)
         assert any('"-preset", "p5"' in s for s in srcs) and not any('"p6"' in s for s in srcs)
         assert any('"hevc_nvenc"' in s for s in srcs) and any('"h264_nvenc"' in s for s in srcs)
         assert any("BITRATE_FACTOR" in s for s in srcs)
 
-        dbg_i = next(i for i, s in enumerate(srcs) if "log-colab.txt" in s)
-        val_i = next(i for i, s in enumerate(srcs) if "def validate_segments" in s)
-        ext_i = next(i for i, s in enumerate(srcs) if "def extract_episode" in s)
-        assert val_i < dbg_i < ext_i
-        assert sum(1 for s in srcs if "from tqdm.auto import tqdm" in s) == 5
+        auto_src = next(s for s in srcs if "def validate_segments" in s)
+        for kw in ("log-colab.txt", "def preflight(", "preflight(min_free_gb=5)",
+                   "def extract_episode", "def ocr_episode", "def whisper_episode", "def translate_episode"):
+            assert kw in auto_src
+        assert (auto_src.index("def validate_segments")
+                < auto_src.index("log-colab.txt")
+                < auto_src.index("preflight(min_free_gb=5)")
+                < auto_src.index("def extract_episode")
+                < auto_src.index("def ocr_episode")
+                < auto_src.index("def whisper_episode")
+                < auto_src.index("def translate_episode"))
         assert "tqdm" in install_src
         assert any("_strip_ansi" in s for s in srcs)
         assert any("def _extract_skip" in s for s in srcs)
         assert any("_silence_rapidocr" in s for s in srcs)
-
-        stage_srcs = [s for s in srcs if "from tqdm.auto import tqdm" in s]
-        assert len(stage_srcs) == 5
-        for ss in stage_srcs:
-            assert len(re.findall(r"(?<![A-Za-z0-9_])print\(", ss)) == 1
-            assert "selesai" in ss and "dlog(" in ss and 'dlog(f"  [' in ss
-            assert "set_postfix_str" in ss and "tqdm.write" not in ss
+        assert auto_src.count("from tqdm.auto import tqdm") == 4
+        assert "dlog(" in auto_src and "set_postfix_str" in auto_src and "tqdm.write" not in auto_src
+        render_src = next(s for s in srcs if "def render_hardsub" in s)
+        assert "from tqdm.auto import tqdm" in render_src
+        assert len(re.findall(r"(?<![A-Za-z0-9_])print\(", render_src)) == 1
+        assert "selesai" in render_src and "dlog(" in render_src
+        assert "set_postfix_str" in render_src and "tqdm.write" not in render_src
         if prof == "colab":
             assert "nvidia-cudnn-cu13" in install_src and "nvidia-cublas-cu12" in install_src
             pip_colab = [l for l in install_src.split("\n") if l.startswith("!pip install")]
@@ -795,7 +792,7 @@ def test_gradio_cell(tmp_path):
         "BLUR_MODE": "none",
     }
     calls_gradio = []
-    gg["apply_notebook_profile"] = lambda name: calls_gradio.append(("profile", name))
+    gg["apply_notebook_profile"] = lambda name, **_kw: calls_gradio.append(("profile", name))
     for fn in ("extract_episode", "ocr_episode", "whisper_episode",
                "translate_episode", "render_episode"):
         def _mk(fn_name):

@@ -5,7 +5,6 @@ import subprocess
 
 
 def probe(path):
-    """Baca (durasi_detik, lebar, tinggi) stream video pertama via ffprobe."""
     r = subprocess.run(
         ["ffprobe", "-v", "error", "-select_streams", "v:0",
          "-show_entries", "stream=width,height:format=duration", "-of", "json", path],
@@ -20,7 +19,6 @@ def probe(path):
 
 
 def has_nvenc():
-    """True jika GPU NVIDIA tersedia dan ffmpeg mendukung h264_nvenc."""
     if not shutil.which("nvidia-smi"):
         return False
     try:
@@ -38,7 +36,6 @@ _SHAPE_CACHE = {}
 
 
 def _frame_shape(vid_path):
-    """Lebar, tinggi frame asli yang dikeluarkan ffmpeg rawvideo (cached)."""
     if vid_path in _SHAPE_CACHE:
         return _SHAPE_CACHE[vid_path]
     _, w, h = probe(vid_path)
@@ -57,7 +54,6 @@ def _frame_shape(vid_path):
 
 
 def resolve_video_path(vid_path):
-    """Pakai salinan lokal di LOCAL_DIR/episodes kalau ada (hindari FUSE Drive)."""
     fn = globals().get("local_episode_path")
     if callable(fn):
         try:
@@ -70,7 +66,6 @@ def resolve_video_path(vid_path):
 
 
 def scratch_dir(*parts):
-    """Direktori scratch cepat di disk lokal (LOCAL_DIR, fallback WORK_DIR)."""
     local_base = globals().get("LOCAL_DIR")
     work_base = globals().get("WORK_DIR") or "."
     for base in (local_base, work_base):
@@ -83,4 +78,3 @@ def scratch_dir(*parts):
         except OSError:
             continue
     return work_base
-

@@ -98,14 +98,13 @@ _OPENCC_CHECKED = False
 
 
 def to_simplified(text):
-    """Konversi aksara Mandarin Tradisional ke Sederhana untuk pencocokan fusi."""
     if not text:
         return ""
     global _OPENCC_CONV, _OPENCC_CHECKED
     if not _OPENCC_CHECKED:
         _OPENCC_CHECKED = True
         try:
-            from opencc import OpenCC  # type: ignore
+            from opencc import OpenCC
             _OPENCC_CONV = OpenCC("t2s")
         except Exception:
             _OPENCC_CONV = None
@@ -115,7 +114,7 @@ def to_simplified(text):
         except Exception:
             pass
     try:
-        import zhconv  # type: ignore
+        import zhconv
         return zhconv.convert(text, "zh-cn")
     except Exception:
         pass
@@ -123,13 +122,11 @@ def to_simplified(text):
 
 
 def clean_zh_for_match(text):
-    """Normalisasi teks Mandarin untuk pembandingan OCR vs ASR (tanpa tanda baca/spasi)."""
     s = to_simplified(text or "")
     return _NON_ALNUM_CJK_RE.sub("", s).replace("_", "").lower()
 
 
 def zh_match_score(ocr_text, asr_text):
-    """Skor kecocokan OCR vs ASR tahan Tradisional->Sederhana & kalimat panjang ASR."""
     a = clean_zh_for_match(ocr_text)
     b = clean_zh_for_match(asr_text)
     if not a or not b:

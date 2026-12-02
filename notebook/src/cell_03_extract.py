@@ -1,9 +1,3 @@
-"""Cell 4 — Extract Info & Copy ke Disk Lokal (tanpa tulis frame JPG).
-
-Cell OCR sekarang membaca frame langsung via pipe rawvideo ffmpeg (E4), jadi
-tahap Extract hanya memeriksa info video (durasi, resolusi) dan menyalin
-episode ke LOCAL_DIR/episodes/ (FUSE Drive lambat untuk decode berulang).
-"""
 import glob, json, os, re, shutil, subprocess, time
 
 from tqdm.auto import tqdm
@@ -24,12 +18,10 @@ _whisper_fingerprint = whisper_fingerprint
 
 
 def local_episode_path(vid_path):
-    """Path salinan lokal episode di LOCAL_DIR/episodes/."""
     return os.path.join(LOCAL_EPISODES_DIR, os.path.basename(vid_path))
 
 
 def copy_episode_to_local(vid_path):
-    """Copy episode ke disk lokal (sekali; skip kalau sudah ada ukuran sama)."""
     os.makedirs(LOCAL_EPISODES_DIR, exist_ok=True)
     dst = local_episode_path(vid_path)
     try:
@@ -57,7 +49,6 @@ def _extract_skip(stem):
 
 
 def extract_episode(vid_path, i=None, total=None, bar=None):
-    """Baca info video (durasi, resolusi) + copy ke disk lokal bila perlu."""
     stem = os.path.splitext(os.path.basename(vid_path))[0]
     tag = f"{i}/{total} " if i is not None else ""
     dur, vw, vh = probe(vid_path)
@@ -73,10 +64,27 @@ def extract_episode(vid_path, i=None, total=None, bar=None):
     return local_vid, dur, vw, vh
 
 
-# ========================= tahap 1: Extract (probe + copy lokal) =========================
-exts = (".mp4", ".mkv", ".webm", ".mov", ".avi")
-videos = sorted([p for p in glob.glob(os.path.join(EPISODES_DIR, "*")) if p.lower().endswith(exts)],
-                key=natural_key)[:MAX_EPISODES]
+EPISODES_DIR = resolve_existing_path(EPISODES_DIR)
+videos = list_episode_videos(EPISODES_DIR, MAX_EPISODES)
+_ext_note = ""
+if MAX_EPISODES > 0 and not videos:
+    if not os.path.isdir(EPISODES_DIR):
+        _in_root = resolve_existing_path(os.path.join(str(globals().get("DUANJU_ROOT") or ""), "input"))
+        _sug = []
+        if _in_root and os.path.isdir(_in_root):
+            try:
+                _sug = sorted(d for d in os.listdir(_in_root) if not d.startswith("."))[:8]
+            except OSError:
+                pass
+        _diag = "folder tidak ada" + (f"; tersedia di input/: {_sug}" if _sug else "")
+    else:
+        try:
+            _isi = sorted(n for n in os.listdir(EPISODES_DIR) if not n.startswith("."))[:8]
+        except OSError:
+            _isi = []
+        _diag = f"isi folder: {_isi}" if _isi else "folder kosong"
+    dlog(f"  [extract] PERINGATAN: 0 video di {EPISODES_DIR} ({_diag})")
+    _ext_note = f" | PERINGATAN: 0 video di {EPISODES_DIR} ({_diag})"
 if MAX_EPISODES > 0 and globals().get("AUTO_DRAMA_CONTEXT", True) and callable(globals().get("refresh_drama_context")):
     refresh_drama_context(auto_extract=True)
 if MAX_EPISODES > 0 and "preflight" in globals():
@@ -93,4 +101,4 @@ for i, vid_path in enumerate(_ext_bar, 1):
 _dt_ext = time.time() - _t_ext0
 if "STAGE_TIMES" in globals():
     STAGE_TIMES["extract"] = _dt_ext
-print(f"[extract] selesai: {len(videos)} episode, {_dt_ext:.1f} dtk", flush=True)
+print(f"[extract] selesai: {len(videos)} episode, {_dt_ext:.1f} dtk{_ext_note}", flush=True)

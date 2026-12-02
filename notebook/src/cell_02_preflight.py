@@ -1,4 +1,3 @@
-"""Cell Preflight — cek dependensi, API key, GPU CUDA, dan ruang disk sebelum extract."""
 import os
 import shutil
 
@@ -19,19 +18,12 @@ def _secret_present(name):
 
 def preflight(min_free_gb=10, need_one_provider=True, total_durasi_video_detik=0.0,
               interactive=False):
-    """Validasi lingkungan sebelum pipeline berjalan (D1/D2).
-
-    Gagal cepat jika ffmpeg/ffprobe hilang, tidak ada satupun API key
-    terjemahan, atau ruang disk bebas di bawah min_free_gb.
-    """
     masalah, info = [], []
 
-    # 1. ffmpeg & ffprobe
     for exe in ("ffmpeg", "ffprobe"):
         if not shutil.which(exe):
             masalah.append(f"{exe} tidak ditemukan")
 
-    # 2. provider terjemahan
     provider = []
     cf_url = globals().get("CF_API_URL", "")
     cf_acc = globals().get("CF_ACCOUNT_ID", "")
@@ -45,7 +37,6 @@ def preflight(min_free_gb=10, need_one_provider=True, total_durasi_video_detik=0
         masalah.append("Tidak ada key terjemahan (Cloudflare/Gemini/TipRouter)")
     info.append(f"provider aktif: {provider}")
 
-    # 3. GPU CUDA
     try:
         import ctranslate2
         gpu = ctranslate2.get_cuda_device_count() > 0
@@ -53,7 +44,6 @@ def preflight(min_free_gb=10, need_one_provider=True, total_durasi_video_detik=0
         gpu = False
     info.append(f"GPU CUDA: {'ada' if gpu else 'TIDAK ADA (CPU, jauh lebih lambat)'}")
 
-    # 4. disk
     check_dir = globals().get("LOCAL_DIR") or "."
     if not os.path.exists(check_dir):
         check_dir = "."
@@ -65,7 +55,6 @@ def preflight(min_free_gb=10, need_one_provider=True, total_durasi_video_detik=0
     for line in info:
         dlog(f"[preflight] {line}")
 
-    # D2: peringatan keras saat jatuh ke CPU di profil non-cpu
     prof = str(globals().get("PROFILE", "colab")).lower()
     if not gpu and prof != "cpu":
         est_menit = float(total_durasi_video_detik) * 4.0 / 60.0

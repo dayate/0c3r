@@ -1,4 +1,3 @@
-"""Smoke test local_pipeline: render, blur, translate, fusi, rescan, profil, dan Gradio."""
 import contextlib
 import importlib.util
 import io
@@ -20,7 +19,7 @@ import pytest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
-import local_pipeline as lp  # noqa: E402
+import local_pipeline as lp
 
 
 def _make_vid(path, size="640x360", dur="4"):
@@ -198,7 +197,6 @@ def test_local_translate_chain_and_overrides(tmp_path, monkeypatch):
             ("step", ["你好"]),
         ]
 
-        # Real transports + overrides + 429 + 503
         lp.llama_translate, lp.gemini_translate, lp.tiprouter_translate = old_providers
         seen2 = {}
 
@@ -447,7 +445,6 @@ def test_local_fuse_and_rescan(tmp_path):
 
 
 def test_local_whisper_vad_filters(tmp_path):
-    """Filter no_speech & per-chunk VAD lokal (butuh faster_whisper)."""
     fw_vad = pytest.importorskip("faster_whisper.vad")
     orig_gst = fw_vad.get_speech_timestamps
     try:

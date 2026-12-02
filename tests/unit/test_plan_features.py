@@ -1,4 +1,3 @@
-"""Unit test untuk fitur perbaikan Suba (Fase B, C, D, E, F)."""
 import json
 import os
 import subprocess
@@ -20,12 +19,12 @@ if str(NB_DIR) not in sys.path:
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from build_colab_nb import expand_includes  # noqa: E402
-from shared.job_state import JobState  # noqa: E402
-from shared.namecard import is_name_card  # noqa: E402
-from shared.validate import collect_non_mandarin  # noqa: E402
-from qa_density import density_report  # noqa: E402
-import local_pipeline as lp  # noqa: E402
+from build_colab_nb import expand_includes
+from shared.job_state import JobState
+from shared.namecard import is_name_card
+from shared.validate import collect_non_mandarin
+from qa_density import density_report
+import local_pipeline as lp
 
 
 def _exec_cell(name, ns):
@@ -71,8 +70,8 @@ def test_c4_glossary_no_hardcoded_drama_names():
 def test_c5_skip_gemini_without_key_and_fail_without_any_key(monkeypatch, tmp_path):
     ns = {"__name__": "__main__"}
     cfg_txt = expand_includes((SRC / "cell_01_config.py").read_text(encoding="utf-8"), SHARED)
-    cfg_txt = cfg_txt.replace('EPISODES_DIR = "/content/drive/MyDrive/duanju/episodes"', f'EPISODES_DIR = r"{tmp_path}"')
-    cfg_txt = cfg_txt.replace('BASE_OUT_DIR = "/content/drive/MyDrive/duanju/suba_hardsub"', f'BASE_OUT_DIR = r"{tmp_path}"')
+    cfg_txt = cfg_txt.replace('EPISODES_DIR = "/content/drive/MyDrive/duanju/input"', f'EPISODES_DIR = r"{tmp_path}"')
+    cfg_txt = cfg_txt.replace('BASE_OUT_DIR = "/content/drive/MyDrive/duanju/output"', f'BASE_OUT_DIR = r"{tmp_path}"')
     exec(compile(cfg_txt, "cfg", "exec"), ns)
     _exec_cell("cell_01b_validate.py", ns)
     ns["MAX_EPISODES"] = 0
@@ -88,7 +87,6 @@ def test_c5_skip_gemini_without_key_and_fail_without_any_key(monkeypatch, tmp_pa
     with pytest.raises(RuntimeError, match="Tidak ada provider terjemahan"):
         ns["translate_segments"]([{"start": 0.5, "end": 1.5, "text_zh": "你好"}])
 
-    # Set only TIPROUTER_API_KEY, verify Gemini skipped in one line
     monkeypatch.setenv("TIPROUTER_API_KEY", "dummy")
     ns["tiprouter_translate"] = lambda lines, m: ["Halo" for _ in lines]
     ns["llama_translate"] = lambda lines: None
@@ -102,8 +100,8 @@ def test_c5_skip_gemini_without_key_and_fail_without_any_key(monkeypatch, tmp_pa
 def test_c6_cooldown_429(tmp_path):
     ns = {"__name__": "__main__"}
     cfg_txt = expand_includes((SRC / "cell_01_config.py").read_text(encoding="utf-8"), SHARED)
-    cfg_txt = cfg_txt.replace('EPISODES_DIR = "/content/drive/MyDrive/duanju/episodes"', f'EPISODES_DIR = r"{tmp_path}"')
-    cfg_txt = cfg_txt.replace('BASE_OUT_DIR = "/content/drive/MyDrive/duanju/suba_hardsub"', f'BASE_OUT_DIR = r"{tmp_path}"')
+    cfg_txt = cfg_txt.replace('EPISODES_DIR = "/content/drive/MyDrive/duanju/input"', f'EPISODES_DIR = r"{tmp_path}"')
+    cfg_txt = cfg_txt.replace('BASE_OUT_DIR = "/content/drive/MyDrive/duanju/output"', f'BASE_OUT_DIR = r"{tmp_path}"')
     exec(compile(cfg_txt, "cfg", "exec"), ns)
     _exec_cell("cell_01b_validate.py", ns)
     ns["MAX_EPISODES"] = 0
@@ -172,11 +170,10 @@ def test_d1_d2_preflight(monkeypatch):
 
 
 def test_e2_e3_e7_and_f2_f9(tmp_path):
-    # E3 roi_sama
     ns = {"__name__": "__main__"}
     cfg_txt = expand_includes((SRC / "cell_01_config.py").read_text(encoding="utf-8"), SHARED)
-    cfg_txt = cfg_txt.replace('EPISODES_DIR = "/content/drive/MyDrive/duanju/episodes"', f'EPISODES_DIR = r"{tmp_path}"')
-    cfg_txt = cfg_txt.replace('BASE_OUT_DIR = "/content/drive/MyDrive/duanju/suba_hardsub"', f'BASE_OUT_DIR = r"{tmp_path}"')
+    cfg_txt = cfg_txt.replace('EPISODES_DIR = "/content/drive/MyDrive/duanju/input"', f'EPISODES_DIR = r"{tmp_path}"')
+    cfg_txt = cfg_txt.replace('BASE_OUT_DIR = "/content/drive/MyDrive/duanju/output"', f'BASE_OUT_DIR = r"{tmp_path}"')
     exec(compile(cfg_txt, "cfg", "exec"), ns)
     _exec_cell("cell_01b_validate.py", ns)
     ns["MAX_EPISODES"] = 0
@@ -186,7 +183,6 @@ def test_e2_e3_e7_and_f2_f9(tmp_path):
     b = np.full((16, 64), 255, dtype=np.uint8)
     assert ns["roi_sama"](a, b) is False
 
-    # E7 > BLUR_MAX_SEGMENTS fallback to static
     logs = []
     ns["dlog"] = logs.append
     _exec_cell("cell_07_render.py", ns)
@@ -196,23 +192,19 @@ def test_e2_e3_e7_and_f2_f9(tmp_path):
     fc, label = ns["build_blur"](segs300, band, 640, 360, "dynamic")
     assert label == "[bg]" and any("dialihkan ke static" in ln for ln in logs)
 
-    # F2 no duplicate defs outside shared/
     for p in SRC.glob("*.py"):
         txt = p.read_text(encoding="utf-8")
         assert "def natural_key(" not in txt, p
         assert "def normalize_segments(" not in txt, p
         assert "def is_name_card(" not in txt, p
 
-    # F4 no nb_new_* in notebook/src
     assert not list(SRC.glob("nb_new_*"))
 
-    # F7 JobState
     js = JobState()
     js.update(running=True, stage="ocr")
     snap = js.snapshot()
     assert snap["running"] is True and snap["stage"] == "ocr"
 
-    # F9 cache key changes with GLOSSARY_HASH
     _exec_cell("cell_06_translate.py", ns)
     ns["GLOSSARY_HASH"] = "hash_a"
     k1 = ns["_cache_key"]("你好")
@@ -220,16 +212,14 @@ def test_e2_e3_e7_and_f2_f9(tmp_path):
     k2 = ns["_cache_key"]("你好")
     assert k1 != k2
 
-    # F2 unified namecard check
     assert is_name_card("总裁", [0.05, 0.50, 0.12, 0.65], role_words=("总裁",))
 
 
 def test_render_constant_quality_default_no_bitrate_cap(monkeypatch, tmp_path):
-    """Default BITRATE_FACTOR=0 harus pakai CQ/CRF murni tanpa -b:v pembatas."""
     ns = {"__name__": "__main__"}
     cfg_txt = expand_includes((SRC / "cell_01_config.py").read_text(encoding="utf-8"), SHARED)
-    cfg_txt = cfg_txt.replace('EPISODES_DIR = "/content/drive/MyDrive/duanju/episodes"', f'EPISODES_DIR = r"{tmp_path}"')
-    cfg_txt = cfg_txt.replace('BASE_OUT_DIR = "/content/drive/MyDrive/duanju/suba_hardsub"', f'BASE_OUT_DIR = r"{tmp_path}"')
+    cfg_txt = cfg_txt.replace('EPISODES_DIR = "/content/drive/MyDrive/duanju/input"', f'EPISODES_DIR = r"{tmp_path}"')
+    cfg_txt = cfg_txt.replace('BASE_OUT_DIR = "/content/drive/MyDrive/duanju/output"', f'BASE_OUT_DIR = r"{tmp_path}"')
     exec(compile(cfg_txt, "cfg", "exec"), ns)
     _exec_cell("cell_01b_validate.py", ns)
     _exec_cell("cell_07_render.py", ns)
@@ -259,7 +249,6 @@ def test_render_constant_quality_default_no_bitrate_cap(monkeypatch, tmp_path):
 
 
 def test_c8_whisper_episode_updates_global_dropped_and_lines(tmp_path):
-    """Regresi Colab: DROPPED & LINES dari config tidak boleh memicu UnboundLocalError."""
     per_ep = tmp_path / "per_episode"
     work = tmp_path / "work"
     per_ep.mkdir()
@@ -274,8 +263,8 @@ def test_c8_whisper_episode_updates_global_dropped_and_lines(tmp_path):
 
     ns = {"__name__": "__main__"}
     cfg_txt = expand_includes((SRC / "cell_01_config.py").read_text(encoding="utf-8"), SHARED)
-    cfg_txt = cfg_txt.replace('EPISODES_DIR = "/content/drive/MyDrive/duanju/episodes"', f'EPISODES_DIR = r"{tmp_path}"')
-    cfg_txt = cfg_txt.replace('BASE_OUT_DIR = "/content/drive/MyDrive/duanju/suba_hardsub"', f'BASE_OUT_DIR = r"{tmp_path}"')
+    cfg_txt = cfg_txt.replace('EPISODES_DIR = "/content/drive/MyDrive/duanju/input"', f'EPISODES_DIR = r"{tmp_path}"')
+    cfg_txt = cfg_txt.replace('BASE_OUT_DIR = "/content/drive/MyDrive/duanju/output"', f'BASE_OUT_DIR = r"{tmp_path}"')
     exec(compile(cfg_txt, "cfg", "exec"), ns)
     ns["PER_EP_DIR"] = str(per_ep)
     ns["WORK_DIR"] = str(work)
@@ -291,11 +280,10 @@ def test_c8_whisper_episode_updates_global_dropped_and_lines(tmp_path):
 
 
 def test_gemini_dilewati_sekali_tanpa_key(monkeypatch, tmp_path):
-    """C5: tanpa GEMINI_API_KEY, ketiga varian Gemini dilewati dengan satu pesan log."""
     ns = {"__name__": "__main__"}
     cfg_txt = expand_includes((SRC / "cell_01_config.py").read_text(encoding="utf-8"), SHARED)
-    cfg_txt = cfg_txt.replace('EPISODES_DIR = "/content/drive/MyDrive/duanju/episodes"', f'EPISODES_DIR = r"{tmp_path}"')
-    cfg_txt = cfg_txt.replace('BASE_OUT_DIR = "/content/drive/MyDrive/duanju/suba_hardsub"', f'BASE_OUT_DIR = r"{tmp_path}"')
+    cfg_txt = cfg_txt.replace('EPISODES_DIR = "/content/drive/MyDrive/duanju/input"', f'EPISODES_DIR = r"{tmp_path}"')
+    cfg_txt = cfg_txt.replace('BASE_OUT_DIR = "/content/drive/MyDrive/duanju/output"', f'BASE_OUT_DIR = r"{tmp_path}"')
     exec(compile(cfg_txt, "cfg", "exec"), ns)
     ns["MAX_EPISODES"] = 0
     _exec_cell("cell_01b_validate.py", ns)
@@ -320,11 +308,10 @@ def test_gemini_dilewati_sekali_tanpa_key(monkeypatch, tmp_path):
 
 
 def test_s4_02_filter_noise_non_mandarin(tmp_path):
-    """S4-02: baris non-Mandarin < PASSTHROUGH_MIN_LEN ditandai drop dan tidak diteruskan."""
     ns = {"__name__": "__main__"}
     cfg_txt = expand_includes((SRC / "cell_01_config.py").read_text(encoding="utf-8"), SHARED)
-    cfg_txt = cfg_txt.replace('EPISODES_DIR = "/content/drive/MyDrive/duanju/episodes"', f'EPISODES_DIR = r"{tmp_path}"')
-    cfg_txt = cfg_txt.replace('BASE_OUT_DIR = "/content/drive/MyDrive/duanju/suba_hardsub"', f'BASE_OUT_DIR = r"{tmp_path}"')
+    cfg_txt = cfg_txt.replace('EPISODES_DIR = "/content/drive/MyDrive/duanju/input"', f'EPISODES_DIR = r"{tmp_path}"')
+    cfg_txt = cfg_txt.replace('BASE_OUT_DIR = "/content/drive/MyDrive/duanju/output"', f'BASE_OUT_DIR = r"{tmp_path}"')
     exec(compile(cfg_txt, "cfg", "exec"), ns)
     ns["MAX_EPISODES"] = 0
     _exec_cell("cell_01b_validate.py", ns)
@@ -345,4 +332,3 @@ def test_s4_02_filter_noise_non_mandarin(tmp_path):
     cleaned, nstats = ns["normalize_segments"](out_segs)
     assert nstats["dropped"] == 3
     assert [s["text_id"] for s in cleaned] == ["Hello world"]
-

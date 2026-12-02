@@ -16,6 +16,23 @@ _DEFAULT_GEMINI_MODELS = (
     "gemini-flash-lite-latest",
 )
 _CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+_GENERIC_ROLE_MARKERS = (
+    "家庭医生", "医生", "保姆", "助理", "司机", "秘书", "护士",
+    "保安", "警察", "律师", "路人", "记者", "服务员", "管家",
+    "员工", "群众",
+)
+
+
+def _is_generic_role_name(zh):
+    s = str(zh or "").strip()
+    if not s:
+        return False
+    if s.startswith("某"):
+        return True
+    if len(s) >= 3 and any(m in s for m in _GENERIC_ROLE_MARKERS):
+        return True
+    return False
+
 
 _EXTRACTION_PROMPT = (
     "Analisa screenshot halaman detail drama pendek Mandarin ini dan ekstrak konteks "
@@ -23,11 +40,16 @@ _EXTRACTION_PROMPT = (
     "ATURAN KETAT:\n"
     "1. Ekstrak HANYA informasi yang benar-benar terlihat di gambar. Jangan mengarang nama "
     "atau sinopsis jika gambar hanya poster kosong tanpa teks detail.\n"
-    "2. Masukkan HANYA nama karakter/tokoh (kolom 角色) ke 'names' dan 'characters'. "
-    "ABAIKAN nama aktor/pemeran, jumlah penayangan (热度), jumlah episode, atau figuran anonim.\n"
-    "3. Jika seorang tokoh punya alias/dua nama (mis. 角色: A（B）), masukkan kedua nama "
+    "2. Masukkan HANYA nama diri karakter/tokoh (kolom 角色) ke 'names' dan 'characters'. "
+    "ABAIKAN nama aktor/pemeran, jumlah penayangan (热度), jumlah episode, atau figuran/profesi "
+    "anonim yang diawali '某' maupun jabatan tanpa nama (seperti 某家庭医生, 医生, 保姆, 路人).\n"
+    "3. Romanisasi nama tokoh WAJIB memakai Hanyu Pinyin standar tanpa tanda nada "
+    "(mis. 婳=Hua, 淮=Huai). Verifikasi pelafalan karakter langka secara cermat; JANGAN menebak "
+    "dari radikal yang terlihat mirip.\n"
+    "4. Field 'title_id' WAJIB 100% bahasa Indonesia tanpa sisa satu karakter Mandarin/Hanzi pun.\n"
+    "5. Jika seorang tokoh punya alias/dua nama (mis. 角色: A（B）), masukkan kedua nama "
     "Mandarin ke 'names' dan jelaskan relasi aliasnya di 'characters'.\n"
-    "4. Format JSON wajib persis dengan key:\n"
+    "6. Format JSON wajib persis dengan key:\n"
     '{\n'
     '  "title_zh": "judul Mandarin atau string kosong",\n'
     '  "title_id": "terjemahan judul Indonesia yang natural",\n'
@@ -43,23 +65,77 @@ _EXTRACTION_PROMPT = (
 )
 
 
-def find_context_images(directory):
-    """Daftar path gambar info drama di directory (lewati file tersembunyi)."""
+def _resolve_ci_dir(path):
+    fn = globals().get("resolve_existing_path")
+    if callable(fn):
+        return fn(path)
+    if not path:
+        return path
+    if os.name == "nt" and path.startswith("/") and not path.startswith("//"):
+        return path
+    tail = []
+    cur = path
+    while True:
+        if os.path.isdir(cur):
+            break
+        parent, name = os.path.split(cur)
+        if not name or parent == cur:
+            if not os.path.isabs(path) and tail:
+                cur = ""
+                break
+            return path
+        tail.append(name)
+        cur = parent
+    res = cur
+    matched_any = bool(cur and cur not in ("/", "\\"))
+    for part in reversed(tail):
+        try:
+            entries = os.listdir(res or ".")
+        except OSError:
+            if not matched_any:
+                return path
+            res = os.path.join(res, part)
+            continue
+        if part in entries:
+            matched_any = True
+            res = os.path.join(res, part)
+        else:
+            hit = next((e for e in entries if e.lower() == part.lower()), None)
+            if hit:
+                matched_any = True
+                res = os.path.join(res, hit)
+            elif not matched_any:
+                return path
+            else:
+                res = os.path.join(res, part)
+    return res
+
+
+def find_context_images(directory, recursive_depth=1):
+    directory = _resolve_ci_dir(directory)
     if not directory or not os.path.isdir(directory):
         return []
-    paths = []
-    for p in glob.glob(os.path.join(directory, "*")):
-        base = os.path.basename(p)
+    try:
+        entries = os.listdir(directory)
+    except OSError:
+        return []
+    paths, subdirs = [], []
+    for base in entries:
         if base.startswith("."):
             continue
-        if p.lower().endswith(IMAGE_EXTS) and os.path.isfile(p):
+        p = os.path.join(directory, base)
+        if base.lower().endswith(IMAGE_EXTS) and os.path.isfile(p):
             paths.append(p)
+        elif os.path.isdir(p):
+            subdirs.append(p)
+    if not paths and recursive_depth > 0:
+        for sub in sorted(subdirs, key=lambda s: os.path.basename(s).lower()):
+            paths.extend(find_context_images(sub, recursive_depth - 1))
     paths.sort(key=lambda p: os.path.basename(p).lower())
     return paths
 
 
 def hash_files(paths):
-    """Hash SHA-256[:16] gabungan nama dan isi daftar file."""
     h = hashlib.sha256()
     for p in sorted(paths, key=lambda x: os.path.basename(x).lower()):
         h.update(os.path.basename(p).encode("utf-8"))
@@ -75,7 +151,6 @@ def hash_files(paths):
 
 
 def encode_image_data_url(path, max_side=1600):
-    """Resize proporsional bila terlalu besar lalu kembalikan data URL JPEG base64."""
     from PIL import Image
     with Image.open(path) as img:
         rgb = img.convert("RGB")
@@ -110,6 +185,27 @@ def _parse_json_object(text):
         return None
 
 
+def _sanitize_title_id(title_id, names):
+    s = str(title_id or "").strip()
+    if not s or not _CJK_CHAR_RE.search(s):
+        return s
+    surname_map = {}
+    for zh, lat in sorted(names.items(), key=lambda kv: -len(kv[0])):
+        if zh and lat:
+            if zh in s:
+                s = re.sub(rf"(?<=[A-Za-z0-9]){re.escape(zh)}", f" {lat}", s)
+                s = s.replace(zh, lat)
+            if 2 <= len(zh) <= 4:
+                parts = str(lat).split()
+                if len(parts) >= 2:
+                    surname_map.setdefault(zh[0], parts[0])
+    for sur, lat in surname_map.items():
+        if sur in s:
+            s = re.sub(rf"(?<=[A-Za-z0-9]){re.escape(sur)}", f" {lat}", s)
+            s = s.replace(sur, lat)
+    return " ".join(s.split())
+
+
 def _normalize_context_dict(raw):
     raw = raw if isinstance(raw, dict) else {}
 
@@ -118,6 +214,9 @@ def _normalize_context_dict(raw):
             return {}
         return {str(k).strip(): str(v).strip()
                 for k, v in val.items() if str(k).strip() and str(v).strip()}
+
+    raw_names = _str_map(raw.get("names"))
+    names = {k: v for k, v in raw_names.items() if not _is_generic_role_name(k)}
 
     chars = []
     for c in (raw.get("characters") or []):
@@ -131,6 +230,9 @@ def _normalize_context_dict(raw):
             "gender": str(c.get("gender") or "unknown").strip().lower(),
             "note": str(c.get("note") or "").strip(),
         }
+        if item["zh"] and _is_generic_role_name(item["zh"]):
+            if item["zh"].startswith("某") or not item["name"] or _is_generic_role_name(item["name"]):
+                continue
         if item["name"] or item["zh"]:
             chars.append(item)
 
@@ -140,9 +242,9 @@ def _normalize_context_dict(raw):
 
     return {
         "title_zh": str(raw.get("title_zh") or "").strip(),
-        "title_id": str(raw.get("title_id") or "").strip(),
+        "title_id": _sanitize_title_id(raw.get("title_id"), names),
         "synopsis": str(raw.get("synopsis") or "").strip(),
-        "names": _str_map(raw.get("names")),
+        "names": names,
         "overrides": _str_map(raw.get("overrides")),
         "characters": chars,
         "terms": _str_map(raw.get("terms")),
@@ -154,7 +256,6 @@ def _normalize_context_dict(raw):
 def extract_context_from_images(image_paths, gemini_key="", gemini_url=_DEFAULT_GEMINI_URL,
                                 gemini_models=_DEFAULT_GEMINI_MODELS, timeout=90,
                                 ocr_fn=None, text_llm_fn=None):
-    """Ekstrak konteks drama dari screenshot via Gemini Multimodal, atau fallback OCR+LLM."""
     if not image_paths:
         return None
 
@@ -209,7 +310,6 @@ def extract_context_from_images(image_paths, gemini_key="", gemini_url=_DEFAULT_
 
 
 def context_hash(ctx):
-    """Hash SHA-256[:16] atas field semantik konteks drama untuk fingerprint/cache."""
     norm = _normalize_context_dict(ctx)
     raw = json.dumps(norm, ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
@@ -247,7 +347,6 @@ def load_or_build_drama_context(episodes_dir, base_out_dir, glossary_file="",
                                 gemini_models=_DEFAULT_GEMINI_MODELS,
                                 ocr_fn=None, text_llm_fn=None,
                                 auto_extract=True, log_fn=None):
-    """Muat drama_context.yaml atau bangun otomatis dari screenshot di episodes_dir."""
     _log = log_fn or globals().get("dlog") or (lambda _m: None)
     ctx_path = os.path.join(base_out_dir, "drama_context.yaml") if base_out_dir else ""
     imgs = find_context_images(episodes_dir) if auto_extract else []
@@ -303,41 +402,64 @@ def load_or_build_drama_context(episodes_dir, base_out_dir, glossary_file="",
 
 
 def build_whisper_initial_prompt(ctx):
-    """Bangun initial_prompt Mandarin Sederhana berisi nama tokoh dari konteks/glosarium."""
     ctx = ctx if isinstance(ctx, dict) else {}
     candidates = []
-    for zh in (ctx.get("names") or {}):
-        candidates.append(str(zh).strip())
     for ch in (ctx.get("characters") or []):
         if isinstance(ch, dict):
             if ch.get("zh"):
                 candidates.append(str(ch["zh"]).strip())
             for al in (ch.get("aliases") or []):
                 candidates.append(str(al).strip())
+    for zh in (ctx.get("names") or {}):
+        candidates.append(str(zh).strip())
 
     seen = set()
-    zh_names = []
-    for c in candidates:
-        if c and c not in seen and _CJK_CHAR_RE.search(c):
-            seen.add(c)
-            zh_names.append(c)
-
-    prefix = "以下是简体中文对话，人物："
-    if not zh_names:
-        return "以下是简体中文对话。"
     picked = []
-    total = len(prefix) + 1
-    for name in zh_names:
-        add_len = len(name) + (1 if picked else 0)
-        if total + add_len > 220:
+    total = 0
+    for c in candidates:
+        if not c or c in seen or not _CJK_CHAR_RE.search(c):
+            continue
+        if not (2 <= len(c) <= 4) or _is_generic_role_name(c):
+            continue
+        sep_len = 1 if picked else 0
+        if len(picked) >= 6 or (total + sep_len + len(c) + 1) > 60:
             break
-        picked.append(name)
-        total += add_len
-    return (prefix + "、".join(picked) + "。") if picked else "以下是简体中文对话。"
+        seen.add(c)
+        picked.append(c)
+        total += sep_len + len(c)
+    return ("，".join(picked) + "。") if picked else ""
+
+
+def is_whisper_prompt_leak(text, ctx=None):
+    s = str(text or "").strip()
+    if not s:
+        return False
+    if "以下是简体中文" in s or "简体中文对话" in s or "简体中文" in s:
+        return True
+    ctx = ctx if isinstance(ctx, dict) else {}
+    cand_names = []
+    for zh in (ctx.get("names") or {}):
+        cand_names.append(str(zh).strip())
+    for ch in (ctx.get("characters") or []):
+        if isinstance(ch, dict):
+            if ch.get("zh"):
+                cand_names.append(str(ch["zh"]).strip())
+            for al in (ch.get("aliases") or []):
+                cand_names.append(str(al).strip())
+    uniq = sorted({n for n in cand_names if n and _CJK_CHAR_RE.search(n) and len(n) >= 2},
+                  key=lambda x: -len(x))
+    matched = [n for n in uniq if n in s]
+    if len(matched) >= 3:
+        rem = s
+        for n in matched:
+            rem = rem.replace(n, "")
+        rem = re.sub(r"[、，,\s。！？!?·：:]+", "", rem)
+        if len(_CJK_CHAR_RE.findall(rem)) < 4:
+            return True
+    return False
 
 
 def build_translate_system_prompt(ctx, names_override=None):
-    """Bangun system prompt terjemahan dari konteks drama + glosarium."""
     ctx = ctx if isinstance(ctx, dict) else {}
     parts = [
         "Kamu penerjemah subtitle drama Mandarin ke bahasa Indonesia. "
@@ -383,6 +505,17 @@ def build_translate_system_prompt(ctx, names_override=None):
     if style:
         parts.append(f"Gaya terjemahan: {style}")
 
+    parts.append(
+        "Terjemahkan idiom, slang, dan istilah budaya/kuliner Mandarin secara maknawi ke "
+        "bahasa Indonesia percakapan natural, bukan harfiah "
+        "(mis. 戴帽子/戴绿帽子 = diselingkuhi, 螺蛳粉 = mi siput/luosifen, "
+        "不是我说你 = bukannya aku mau menegurmu)."
+    )
+    parts.append(
+        "Terjemahkan SEMUA baris termasuk berita TV, narasi dalam kurung (...), judul tempat/waktu, "
+        "dan kartu nama/jabatan singkat (mis. Nama — Jabatan). Hanya balas [DROP] jika baris input "
+        "benar-benar karakter rusak acak tanpa arti sama sekali (mis. 22 能C正 129); JANGAN PERNAH "
+        "balas [DROP] untuk berita, narasi ber-kurung, atau kalimat Mandarin yang utuh."
+    )
     parts.append("Jawab HANYA dengan daftar bernomor, satu terjemahan per baris, tanpa penjelasan.")
     return " ".join(parts)
-

@@ -18,7 +18,7 @@ def fmt_hms(t):
     return f"{h:02d}:{m:02d}:{s:02d}"
 
 
-json_files = sorted(glob.glob(os.path.join(PER_EP_DIR, "*_ocr.json")), key=natural_key)[:MAX_EPISODES]
+json_files = list_files_by_suffix(PER_EP_DIR, ("_ocr.json",))[:MAX_EPISODES]
 merged_segs, chapters, ep_density, offset = [], [], [], 0.0
 
 for jf in json_files:
@@ -63,7 +63,6 @@ print("SRT ZH gabungan:", merged_zh_srt)
 
 
 def print_summary(stage_times, wall_total):
-    """Cetak ringkasan waktu per tahap dan QA di akhir sesi."""
     dlog("=== ringkasan tahap ===")
     for k, v in stage_times.items():
         dlog(f"  {k:<10} {v:7.1f}s")

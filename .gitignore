@@ -7,6 +7,8 @@ __pycache__/
 # Output artifacts (generated subtitle/hardsub files)
 output/
 work/
+suba_hardsub/
+White-Moonlight/
 
 # Test files and notebooks (kept for reference except generated release notebooks)
 test/

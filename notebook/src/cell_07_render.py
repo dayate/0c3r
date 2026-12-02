@@ -3,8 +3,6 @@ import re as _re
 
 from tqdm.auto import tqdm
 
-# dlog didefinisikan cell debug log (3c, jalan sebelum cell ini); fallback
-# no-op kalau cell itu belum jalan, supaya cell ini tetap bisa jalan sendiri.
 if "dlog" not in globals():
     def dlog(msg):
         return None
@@ -13,15 +11,12 @@ if "dlog" not in globals():
 # @include srt_utils.py
 # @include namecard.py
 # @include media.py
+# @include multisub.py
 require("normalize_segments", "Validator SRT")
 require("assert_valid_segments", "Validator SRT")
 
 
-# ========================= ffmpeg progress =========================
 def run_ffmpeg(cmd, dur, tag, bar=None, stem=""):
-    """Jalankan ffmpeg (cmd sudah termasuk output), log progress tiap PROGRESS_PCT%.
-    Detail progress hanya ke file log (dlog); bar diperbarui live lewat
-    postfix (episode, persen, detik)."""
     full = cmd[:-1] + ["-progress", "pipe:1", "-nostats", cmd[-1]]
     t0 = time.time()
     p = subprocess.Popen(full, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -47,7 +42,6 @@ def run_ffmpeg(cmd, dur, tag, bar=None, stem=""):
     return p.returncode, err, time.time() - t0
 
 
-# ========================= band & blur =========================
 def _pct(vals, q):
     v = sorted(vals)
     if len(v) == 1:
@@ -58,10 +52,9 @@ def _pct(vals, q):
 
 
 def compute_band(segs, vh):
-    """Band blur dari bbox teks, tahan outlier OCR.
-    Outlier (box sempit/tinggi karena deteksi rusak) dibuang, lalu y dipotong
-    p10-p90 supaya tidak melebar ke konten atas/bawah. x tetap full extent."""
-    boxes = [s["bbox"] for s in segs if s.get("bbox")]
+    dialog_boxes = [s["bbox"] for s in segs
+                    if s.get("bbox") and (s.get("track") or "dialog") == "dialog"]
+    boxes = dialog_boxes or [s["bbox"] for s in segs if s.get("bbox")]
     if not boxes:
         return None
     mh = _pct([b[3] - b[1] for b in boxes], 50)
@@ -91,10 +84,6 @@ def _rect(b, vw, vh):
 
 
 def build_blur(segs, band, vw, vh, mode):
-    """Return (filter_complex_prefix, label_output).
-    none: tanpa blur sama sekali (V0, default) — subtitle ID dibakar apa adanya.
-    static: satu rect fixed; ALWAYS_BLUR=True -> overlay selalu nyala (OCR miss aman),
-    False -> hanya pada window tiap segmen. dynamic: rect per segmen (paling presisi)."""
     if mode == "none":
         return None, None
 
@@ -119,7 +108,6 @@ def build_blur(segs, band, vw, vh, mode):
             b = s.get("bbox")
             if b:
                 x, y, w, h = _rect(b, vw, vh)
-                # Perlebar sedikit supaya tepi glyph tidak bocor
                 _px = max(4, int(BLUR_PAD_X * vw))
                 x = max(0, x - _px)
                 w = min(vw - x, w + 2 * _px)
@@ -127,13 +115,9 @@ def build_blur(segs, band, vw, vh, mode):
                     y, h = fy, fh
                     w = max(16, min(x + w, vw) - x)
             elif band:
-                # Segmen tanpa bbox (mis. Whisper-only): pakai band supaya
-                # teks Mandarin tidak bocor saat timing-nya tampil.
                 x, y, w, h = _rect(band, vw, vh)
             else:
                 continue
-            # Jendela blur diperlebar ±BLUR_TIME_PAD: timing OCR bisa meleset
-            # ~0.5 detik (sampling 1 fps), tanpa padding teks sempat bocor.
             t0 = max(0.0, float(s["start"]) - BLUR_TIME_PAD)
             t1 = float(s["end"]) + BLUR_TIME_PAD
             chain.append(
@@ -155,7 +139,6 @@ def build_blur(segs, band, vw, vh, mode):
             f"[main][b]overlay={x}:{y}:enable='{win}'[bg]", "[bg]")
 
 
-# ========================= ASS subtitle =========================
 def _sub_path(p):
     return (p.replace("\\", "/")
             .replace(":", "\\:")
@@ -171,39 +154,17 @@ def _ass_time(t):
     return f"{int(t // 3600)}:{int(t % 3600 // 60):02d}:{t % 60:05.2f}"
 
 
-def write_ass(segs, path, vw, vh, font_size, margin_v):
-    """ASS dengan PlayRes = ukuran video, supaya FontSize/MarginV presisi pixel.
-    libass men-scale force_style terhadap script 384x288 kalau pakai SRT langsung."""
-    header = (
-        "[Script Info]\nScriptType: v4.00+\n"
-        f"PlayResX: {vw}\nPlayResY: {vh}\nWrapStyle: 0\nScaledBorderAndShadow: yes\n\n"
-        "[V4+ Styles]\n"
-        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, "
-        "BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, "
-        "BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
-        f"Style: Default,{FONT_NAME},{font_size},&H00FFFFFF,&H00FFFFFF,&H00000000,&H64000000,"
-        f"-1,0,0,0,100,100,0,0,1,2,1,2,30,30,{margin_v},1\n\n"
-        "[Events]\n"
-        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+def write_ass(segs, path, vw, vh, font_size, margin_v, blur_mode="none", band=None):
+    content = build_ass_content(
+        segs, vw, vh, FONT_NAME, font_size, margin_v,
+        blur_mode=blur_mode, band=band,
+        sub_pos_mode=globals().get("SUB_POS_MODE", "below_zh"),
     )
-    lines = [header]
-    for s in segs:
-        txt = (s.get("text_id") or "").strip().replace("\r", "").replace("\n", "\\N")
-        if not txt:
-            continue
-        txt = txt.replace("{", "｛").replace("}", "｝")
-        lines.append(f"Dialogue: 0,{_ass_time(s['start'])},{_ass_time(s['end'])},Default,,0,0,0,,{txt}\n")
     with open(path, "w", encoding="utf-8") as f:
-        f.write("".join(lines))
+        f.write(content)
 
 
-# ========================= tahap 3: Blur + Burn =========================
 def output_size(vw, vh):
-    """Ukuran output render: 720p (sisi panjang 1280, proporsional, genap)
-    kalau OUTPUT_720P dan input lebih besar; kalau tidak, None (= ukuran input).
-    Default sekarang False (1080p native, keputusan 2026-11-29) — 720p
-    hanya kalau flag diset True secara eksplisit.
-    Subtitle dibakar di resolusi input dulu, baru di-scale — proporsi teks tetap."""
     if not OUTPUT_720P:
         return None
     m = max(vw, vh)
@@ -215,11 +176,6 @@ def output_size(vw, vh):
 
 
 def subtitle_margin_v(mode, band, vw, vh, font_size):
-    """MarginV ASS: mode blur (static/dynamic) menaruh sub Indo di tengah
-    band Mandarin (blur menutupi teks aslinya, sub menggantikannya di
-    tempat yang sama); mode=none (V0, tanpa blur) menaruh sub di bawah
-    video (area subtitle umum) supaya tidak menimpa teks Mandarin yang
-    tetap terlihat (2026-11-28: margin_v=602 menimpa band 0.63-0.718)."""
     if mode == "none" or not band:
         return int(vh * 0.06)
     center_y = (band[1] + band[3]) / 2
@@ -227,7 +183,6 @@ def subtitle_margin_v(mode, band, vw, vh, font_size):
 
 
 def source_bitrate(path):
-    """Baca bitrate video source (bps) via ffprobe; fallback 800 kbps."""
     try:
         out = subprocess.check_output([
             "ffprobe", "-v", "error", "-select_streams", "v:0",
@@ -256,7 +211,10 @@ def render_hardsub(vid_path, out_mp4, segs, vw, vh, mode=None, bar=None, stem=""
     margin_v = subtitle_margin_v(mode, band, vw, vh, font_size)
 
     ass_path = os.path.join(scratch_dir("ass"), os.path.splitext(os.path.basename(out_mp4))[0] + ".ass")
-    write_ass(segs, ass_path, vw, vh, font_size, margin_v)
+    write_ass(segs, ass_path, vw, vh, font_size, margin_v, blur_mode=mode, band=band)
+    _pe_dir = globals().get("PER_EP_DIR")
+    if _pe_dir and os.path.isdir(_pe_dir):
+        shutil.copy2(ass_path, os.path.join(_pe_dir, f"{stem}_id.ass"))
     nsub = sum(1 for s in segs if (s.get("text_id") or "").strip())
     dlog(f"  [sub] {nsub} baris font={font_size} margin_v={margin_v}")
     sub = f"ass=filename='{_sub_path(ass_path)}'"
@@ -302,8 +260,6 @@ def render_hardsub(vid_path, out_mp4, segs, vw, vh, mode=None, bar=None, stem=""
             variants.append(["-c:v", nv_enc, "-preset", "p5", "-rc", "vbr", "-cq", str(cq)] + br_flags)
         variants.append(["-c:v", "libx264", "-preset", "veryfast", "-crf", str(CRF)] + br_flags)
     else:
-        # Mode kualitas konstan CQ/CRF tanpa batas bitrate atas (-maxrate).
-        # Di NVENC, -rc vbr -b:v 0 diperlukan agar -cq konsisten di semua build ffmpeg.
         if use_nvenc:
             nv_enc = "hevc_nvenc" if codec == "hevc" else "h264_nvenc"
             variants.append(["-c:v", nv_enc, "-preset", "p5", "-rc", "vbr", "-cq", str(cq), "-b:v", "0"])
@@ -339,9 +295,6 @@ def render_hardsub(vid_path, out_mp4, segs, vw, vh, mode=None, bar=None, stem=""
 
 
 def render_episode(vid_path, i=None, total=None, bar=None):
-    """Render hardsub satu episode (dipakai cell ini + cell GUI Gradio).
-    Return (encoder, detik) kalau dirender, None kalau dilewati
-    (belum OCR / hardsub sudah ada)."""
     stem = os.path.splitext(os.path.basename(vid_path))[0]
     ep_json = os.path.join(PER_EP_DIR, f"{stem}_ocr.json")
     out_hard_mp4 = os.path.join(HARDSUB_EP_DIR, f"{stem}_id_hardsub.mp4")
@@ -359,10 +312,8 @@ def render_episode(vid_path, i=None, total=None, bar=None):
     with open(ep_json, encoding="utf-8") as f:
         payload = json.load(f)
     segs = payload.get("segments", [])
-    # Kartu nama/peran bukan dialog: buang supaya tidak dibakar jadi subtitle.
-    segs, _n_cards = drop_name_cards(segs)
-    # Normalisasi dulu (rapikan overlap / baris panjang), baru validasi.
-    # Jangan bakar video dari SRT yang tidak valid / belum diterjemah penuh.
+    if globals().get("NAMECARD_MODE", "overlay") == "drop":
+        segs, _n_cards = drop_name_cards(segs)
     segs, _nstats = normalize_segments(segs)
     assert_valid_segments(segs, where=f"render {stem}")
     dur, vw, vh = probe(vid_path)
@@ -376,9 +327,7 @@ def render_episode(vid_path, i=None, total=None, bar=None):
     return enc, t_render
 
 
-exts = (".mp4", ".mkv", ".webm", ".mov", ".avi")
-videos = sorted([p for p in glob.glob(os.path.join(EPISODES_DIR, "*")) if p.lower().endswith(exts)],
-                key=natural_key)[:MAX_EPISODES]
+videos = list_episode_videos(EPISODES_DIR, MAX_EPISODES)
 dlog(f"[render] {len(videos)} episode (maks {MAX_EPISODES})")
 
 t_all = time.time()

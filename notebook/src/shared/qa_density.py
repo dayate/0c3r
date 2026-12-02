@@ -2,11 +2,6 @@ import statistics
 
 
 def density_report(episodes, log_fn=None):
-    """episodes: list of (nama, jumlah_baris, durasi_detik).
-
-    Mencetak median kepadatan (baris/menit) dan PERINGATAN untuk episode
-    yang kepadatannya di bawah 70% median.
-    """
     _log = log_fn or globals().get("dlog") or print
     rows = [(n, b / (d / 60.0)) for n, b, d in episodes if d > 0]
     if not rows:
@@ -22,4 +17,3 @@ def density_report(episodes, log_fn=None):
             _log(msg)
             warnings.append(n)
     return warnings
-

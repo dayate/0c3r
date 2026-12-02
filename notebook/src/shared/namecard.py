@@ -1,16 +1,6 @@
 def is_name_card(seg_or_text, bbox=None, mode="final", cw=0, ch=0,
                  aspect_max=0.6, min_h_norm=0.10, max_short_len=4,
                  upscale=None, roi=None, role_words=None):
-    """True kalau segmen/deteksi ini kartu nama/peran vertikal, bukan dialog.
-
-    Dua mode (disatukan di F2, ambang eksplisit lewat parameter):
-    - mode="final": bbox sudah ternormalisasi [x0, y0, x1, y1] terhadap frame.
-    - mode="detect": bbox adalah quad mentah piksel dari RapidOCR sebelum
-      normalisasi ROI (dipakai per deteksi di ocr_batch karena aspek ROI 0,9x0,38
-      membuat box tegak terlihat hampir persegi jika dinormalisasi dulu);
-      tinggi minimal tetap dikonversi ke koordinat ternormalisasi lewat
-      (qh / upscale / ch) * (roi[3] - roi[1]).
-    """
     if isinstance(seg_or_text, dict):
         text = seg_or_text.get("text_zh") or seg_or_text.get("text") or ""
         box = seg_or_text.get("bbox") if bbox is None else bbox
@@ -48,12 +38,10 @@ def is_name_card(seg_or_text, bbox=None, mode="final", cw=0, ch=0,
 
 
 def _is_name_card_det(text, quad, cw, ch):
-    """Wrapper per-deteksi RapidOCR ke is_name_card(mode='detect')."""
     return is_name_card(text, quad, mode="detect", cw=cw, ch=ch)
 
 
 def drop_name_cards(segs):
-    """Buang segmen kartu nama/peran dari daftar. Return (segs_baru, jumlah)."""
     kept, dropped = [], 0
     for s in segs:
         if is_name_card(s, mode="final"):
@@ -61,4 +49,3 @@ def drop_name_cards(segs):
             continue
         kept.append(s)
     return kept, dropped
-

@@ -1,12 +1,10 @@
-import glob
 import os
 import threading
 
-VIDEO_EXTS = (".mp4", ".mkv", ".webm", ".mov", ".avi")
+VIDEO_EXTS = (".mp4", ".mkv", ".webm", ".mov", ".avi", ".ts", ".m4v", ".flv")
 
 
 def sanitize_no_proxy():
-    """Buang entri IPv6 di NO_PROXY agar httpx/gradio tidak gagal parsing URL."""
     for key in ("NO_PROXY", "no_proxy"):
         val = os.environ.get(key)
         if not val:
@@ -26,18 +24,39 @@ def sanitize_no_proxy():
 
 
 def list_video_files(directory):
-    """Daftar nama file video terurut di directory."""
+    fn = globals().get("resolve_existing_path")
+    if callable(fn):
+        directory = fn(directory)
     try:
-        paths = [p for p in glob.glob(os.path.join(directory, "*"))
-                 if p.lower().endswith(VIDEO_EXTS)]
+        entries = os.listdir(directory)
     except Exception:
         return []
-    paths.sort(key=lambda p: os.path.basename(p).lower())
-    return [os.path.basename(p) for p in paths]
+    names = [
+        name for name in entries
+        if not name.startswith(".")
+        and name.lower().endswith(VIDEO_EXTS)
+        and os.path.isfile(os.path.join(directory, name))
+    ]
+    if not names:
+        for sub in sorted(entries, key=lambda n: n.lower()):
+            if sub.startswith("."):
+                continue
+            sub_dir = os.path.join(directory, sub)
+            if not os.path.isdir(sub_dir):
+                continue
+            try:
+                for sub_name in os.listdir(sub_dir):
+                    if (not sub_name.startswith(".")
+                            and sub_name.lower().endswith(VIDEO_EXTS)
+                            and os.path.isfile(os.path.join(sub_dir, sub_name))):
+                        names.append(os.path.join(sub, sub_name))
+            except Exception:
+                continue
+    names.sort(key=lambda n: n.lower())
+    return names
 
 
 class JobState:
-    """State machine thread-safe untuk memantau status job GUI Gradio (F7)."""
 
     def __init__(self, initial_message="Belum ada job. Pilih episode lalu tekan Run."):
         self._lock = threading.Lock()
@@ -55,7 +74,6 @@ class JobState:
         }
 
     def try_start(self, **kw):
-        """Klaim job secara atomik; return False kalau sudah berjalan (cegah double-click race)."""
         with self._lock:
             if self._data.get("running"):
                 return False
@@ -72,4 +90,3 @@ class JobState:
             snap = dict(self._data)
             snap["finished"] = list(self._data.get("finished") or [])
             return snap
-

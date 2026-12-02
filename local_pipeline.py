@@ -1,42 +1,3 @@
-#!/usr/bin/env python3
-"""Suba local — hardsub OCR pipeline (Mandarin -> Indonesia), tanpa Colab.
-
-HANYA UNTUK TESTING. Jalur utama adalah notebook Colab (notebook/src/).
-File ini adalah cermin untuk testing lokal, bukan sumber kebenaran.
-
-Alur per episode: probe -> decode frame langsung dari ffmpeg (rawvideo, tanpa PNG)
--> OCR (ROI, gated, frame identik dilewati) + Whisper timing (model kecil,
-paralel dengan OCR) -> fusi OCR+Whisper -> dedupe jadi segmen -> translate
-(sama dengan Colab: rantai free-first llama -> Gemini -> step, satu request
-per episode cap 300 baris) -> SRT zh/id
--> render hardsub (burn sub ID; blur opsional).
-
-Metode cepat (2026-11-28): frame dibaca sebagai rawvideo dari pipe, jadi tidak
-ada PNG sementara di disk; frame yang ROI-nya identik dengan frame sebelumnya
-tidak di-OCR ulang. Translate = sama persis dengan Colab (2026-11-29): rantai
-free-first llama (Cloudflare) -> Gemini 3.5 -> 3.1 -> latest (Google) ->
-step-3.7-flash (TipRouter) -> review — baris yang gagal membuat episode
-berhenti + review.json (SRT ID tetap tidak boleh berisi baris Mandarin).
-
-Whisper HANYA untuk timing, jadi model kecil ("small", beam 1/greedy) cukup —
-~4-6x lebih cepat dari large-v3-turbo di CPU. OCR 1.0 fps (timing kasar
-diperbaiki fusi Whisper). OCR + Whisper jalan paralel (thread).
-
-Input  : ./input/*.mp4
-Output : ./output/per_episode/  ./output/hardsub/  ./output/merged/
-Kerja  : ./work/frames|chunks|cache   Log: ./log.txt
-
-Env:
-  CF_API_TOKEN     (llama, Cloudflare — gratis; tanpa ini rung llama dilewati)
-  GEMINI_API_KEY   (Gemini, Google — gratis; tanpa ini rung Gemini dilewati)
-  TIPROUTER_API_KEY  (step, TipRouter — berbayar; tanpa ini semua baris masuk review.json)
-
-Contoh:  .venv\\Scripts\\python.exe local_pipeline.py --limit 1
-         .venv\\Scripts\\python.exe local_pipeline.py --profile vm --limit 1
-Profil per device: profiles.yaml (pc, vm, instabox, colab, kaggle).
-Notebook pakai profil colab/kaggle (dipilih di cell konfigurasi).
-"""
-
 import argparse
 import difflib
 import glob
@@ -57,12 +18,6 @@ from tqdm.auto import tqdm
 
 sys.stdout.reconfigure(encoding="utf-8")
 
-# Unduh model HF berkinerja tinggi via Xet (pengganti hf_transfer yang
-# SUDAH deprecated di huggingface_hub 2.x — terverifikasi di venv
-# 2026-11-29: huggingface_hub 2.5.0 hanya memunculkan FutureWarning untuk
-# HF_HUB_ENABLE_HF_TRANSFER, tanpa mempercepat unduhan); harus dipasang
-# SEBELUM import faster-whisper pertama kali (lazy di _get_model);
-# env lokal butuh `pip install hf-xet` (lihat requirements-local.txt).
 os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -70,15 +25,26 @@ _SHARED_PARENT = os.path.join(BASE_DIR, "notebook", "src")
 if _SHARED_PARENT not in sys.path:
     sys.path.insert(0, _SHARED_PARENT)
 
-from shared.srt_utils import natural_key, fmt_srt_time, write_srt, write_json_atomic  # noqa: E402
-from shared.validate import (  # noqa: E402
+from shared.srt_utils import (
+    natural_key, fmt_srt_time, write_srt, write_json_atomic,
+    list_files_by_suffix, list_episode_videos, resolve_existing_path,
+)
+from shared.validate import (
     has_mandarin, _wrap_text, _is_credit_line, _wrap_field, _split_segment,
     normalize_segments, validate_segments, assert_valid_segments, collect_non_mandarin,
 )
-from shared.namecard import is_name_card as _shared_is_name_card  # noqa: E402
-from shared.zh_norm import to_simplified, clean_zh_for_match, zh_match_score  # noqa: E402
-from shared.drama_context import (  # noqa: E402
-    load_or_build_drama_context, build_whisper_initial_prompt, build_translate_system_prompt,
+from shared.namecard import is_name_card as _shared_is_name_card
+from shared.zh_norm import to_simplified, clean_zh_for_match, zh_match_score
+from shared.drama_context import (
+    load_or_build_drama_context, build_whisper_initial_prompt,
+    build_translate_system_prompt, is_whisper_prompt_leak,
+)
+from shared.multisub import (
+    cluster_frame_detections, track_chunk_clusters, classify_episode_tracks,
+    detect_dialog_band, clean_dialog_ocr_text, is_drop_translation,
+    is_llm_meta_comment, is_unverified_single_char_noise,
+    merge_consecutive_duplicate_id, build_ass_content,
+    can_drop_source_zh, is_latin_ocr_noise,
 )
 INPUT_DIR = os.path.join(BASE_DIR, "input")
 OUTPUT_DIR = os.path.join(BASE_DIR, "output")
@@ -93,7 +59,22 @@ TR_CACHE_PATH = os.path.join(OUTPUT_DIR, "translation_cache.json")
 LOG_FILE = os.path.join(BASE_DIR, "log.txt")
 
 
-# ───────────────────────── config ─────────────────────────
+def _set_io_dirs(input_dir, output_dir, work_dir=None):
+    global INPUT_DIR, OUTPUT_DIR, PER_EP_DIR, HARDSUB_DIR, MERGED_DIR, WORK_DIR, \
+        FRAME_DIR, CHUNK_DIR, CACHE_DIR, TR_CACHE_PATH
+    INPUT_DIR = resolve_existing_path(input_dir)
+    OUTPUT_DIR = output_dir
+    PER_EP_DIR = os.path.join(OUTPUT_DIR, "per_episode")
+    HARDSUB_DIR = os.path.join(OUTPUT_DIR, "hardsub")
+    MERGED_DIR = os.path.join(OUTPUT_DIR, "merged")
+    TR_CACHE_PATH = os.path.join(OUTPUT_DIR, "translation_cache.json")
+    if work_dir is not None:
+        WORK_DIR = work_dir
+        FRAME_DIR = os.path.join(WORK_DIR, "frames")
+        CHUNK_DIR = os.path.join(WORK_DIR, "chunks")
+        CACHE_DIR = os.path.join(WORK_DIR, "cache")
+
+
 def _load_config():
     p = os.path.join(BASE_DIR, "suba_config.json")
     try:
@@ -105,13 +86,8 @@ def _load_config():
 
 CFG = _load_config()
 CHUNK_SECONDS = int(CFG.get("MAX_CHUNK_DURATION") or CFG.get("CHUNK_SECONDS") or 600)
-MAX_EPISODES = int(CFG.get("MAX_EPISODES") or 0)  # 0 = semua
+MAX_EPISODES = int(CFG.get("MAX_EPISODES") or 0)
 
-# ── Profil per device (profiles.yaml, 2026-11-27) ──
-# Satu kode, setting per device. Urutan menang: default bawaan <- profil
-# <- suba_config.json. Tanpa PyYAML / tanpa file, pipeline tetap jalan
-# dengan default bawaan (profil pc). Ganti profil = fingerprint berubah =
-# cache/checkpoint lama tidak dipakai (benar: setting beda).
 def load_profiles():
     import yaml
     with open(os.path.join(BASE_DIR, "profiles.yaml"), encoding="utf-8") as f:
@@ -136,18 +112,11 @@ def apply_profile(name):
             f"(ada: {', '.join(sorted(profiles))})")
     p = profiles[name]
     PROFILE = name
-    # Mesin OCR: lokal HANYA rapidocr1-cpu (1.2.3). rapidocr3-gpu butuh GPU +
-    # onnxruntime-gpu — di lokal tidak ada, dan 3.x di CPU malah lebih lambat
-    # (5,25 vs 2,9 dtk/frame). main() menolak profil GPU dengan jelas.
     OCR_ENGINE = p.get("ocr_engine") or "rapidocr1-cpu"
-    # Whisper HANYA untuk timing + cadangan; teks tetap dari OCR.
-    FPS = float(CFG.get("FPS") or p.get("fps") or 0.5)  # 0.5 lebih cepat,
-                        # timing kasar diperbaiki fusi Whisper (1 fps hanya
-                        # kalau butuh presisi OCR mentah tanpa Whisper)
+    FPS = float(CFG.get("FPS") or p.get("fps") or 0.5)
     ROI = tuple(p.get("roi") or (0.05, 0.62, 0.95, 0.93))
     MIN_CONF = float(CFG.get("MIN_CONF") or p.get("min_conf") or 0.65)
     UPSCALE = int(CFG.get("UPSCALE") or p.get("upscale") or 2)
-                        # diukur: 1080p+up2 akurat sama dgn 960+up3, 1.6x lebih cepat
     MAX_WIDTH = int(CFG.get("MAX_WIDTH") or p.get("max_width") or 1080)
     BATCH_SIZE = int(CFG.get("BATCH_SIZE") or p.get("batch_size") or 8)
     MIN_DUR = float(CFG.get("MIN_DUR") or p.get("min_dur") or 0.35)
@@ -155,18 +124,11 @@ def apply_profile(name):
     WHISPER_BEAM = int(CFG.get("WHISPER_BEAM") or p.get("whisper_beam") or 1)
     BLUR_MODE = CFG.get("BLUR_MODE") or p.get("blur_mode") or "none"
     BLUR_RADIUS = int(CFG.get("BLUR_RADIUS") or p.get("blur_radius") or 20)
-                        # 12 terlalu lemah: glyph putih di latar gelap masih
-                        # kelihatan sebagai bercak; 20 + power 3 menghilangkannya
     BLUR_TIME_PAD = float(CFG.get("BLUR_TIME_PAD") or p.get("blur_time_pad") or 0.4)
-                        # dynamic: jendela blur diperlebar ±0.4 detik supaya
-                        # tidak miss kalau timing OCR meleset sedikit
     ALWAYS_BLUR = bool(CFG.get("ALWAYS_BLUR", p.get("always_blur", True)))
     CRF = int(CFG.get("CRF") or p.get("crf") or 23)
-                        # 23 = kualitas lama (23 MB/episode); 26 = 16,6 MB,
-                        # 28 = 13,4 MB (diukur 2026-11-28, episode 158 dtk)
 
 
-# Default bawaan (profil pc) — dipakai kalau profiles.yaml / PyYAML tidak ada.
 PROFILE = CFG.get("profile") or "pc"
 OCR_ENGINE = "rapidocr1-cpu"
 FPS = float(CFG.get("FPS") or 0.5)
@@ -177,62 +139,49 @@ MAX_WIDTH = 1080
 BATCH_SIZE = 8
 MIN_DUR = 0.35
 WHISPER_MODEL = CFG.get("WHISPER_MODEL") or "small"
-WHISPER_BEAM = int(CFG.get("WHISPER_BEAM") or 1)  # 1 = greedy, tercepat
+WHISPER_BEAM = int(CFG.get("WHISPER_BEAM") or 1)
 BLUR_MODE = "none"
 BLUR_RADIUS = 20
 BLUR_TIME_PAD = 0.4
 CRF = int(CFG.get("CRF") or 23)
 ALWAYS_BLUR = True
-OUTPUT_720P = False       # output ukuran asli (1080p), keputusan 2026-11-29
-DYNAMIC_MAX_BOX = 8     # di atas ini dynamic terlalu lambat (1 overlay per baris)
+OUTPUT_720P = False
+DYNAMIC_MAX_BOX = 8
 try:
     apply_profile(PROFILE)
 except Exception:
-    PROFILE = "pc"  # profil tidak kebaca -> jalan dengan default bawaan
+    PROFILE = "pc"
 
 WHISPER_LANG = "zh"
-WHISPER_MAX_SHIFT = 1.5  # detik, batas geser timing OCR ke timing Whisper
+WHISPER_MAX_SHIFT = 1.5
 
-# Re-scan (baris hilang): segmen Whisper-only di-OCR ulang dengan sampling
-# rapat + upscale lebih besar. Kasus nyata: 睡了 (~5,5 dtk) dan 干杯 (55 dtk).
-RESCAN_STEP = 0.25      # langkah sampling re-scan (detik)
-RESCAN_PAD = 0.2        # perluasan interval re-scan di kedua ujung
-RESCAN_UPSCALE = 4      # upscale re-scan (lebih besar dari UPSCALE=3)
-RESCAN_MIN_DUR = 0.2    # segmen Whisper-only lebih pendek dari ini tidak di-rescan
-WHISPER_TEMPERATURES = [0.0, 0.2, 0.4]  # fallback temperature decode
-NO_SPEECH_MAX = 0.5  # buang segmen ASR dengan no_speech_prob di atas ini
-# Decoder faster-whisper sendiri sudah membuang segmen dengan
-# no_speech_prob > 0.6 (default no_speech_threshold), TAPI segmen itu
-# diselamatkan lagi kalau avg_logprob > log_prob_threshold (-1.0, sering
-# terpenuhi) — jadi 0.5 di sini lebih ketat dan bukan no-op: menangkap
-# segmen borderline 0.5-0.6 yang lolos, biasanya halusinasi/sunyi.
-DROP_REPEAT_ASR = 3  # buang rangkaian teks ASR sama >=3x berturut-turut
+RESCAN_STEP = 0.25
+RESCAN_PAD = 0.2
+RESCAN_UPSCALE = 4
+RESCAN_MIN_DUR = 0.2
+WHISPER_TEMPERATURES = [0.0, 0.2, 0.4]
+NO_SPEECH_MAX = 0.5
+DROP_REPEAT_ASR = 3
 
-# Gate murah: subtitle drama putih terang. ROI tanpa pixel putih = tidak ada teks.
-# shortcut: subtitle berwarna/gelap bisa lolos gate ini (false negative) -> set False.
 TEXT_GATE = True
-TEXT_GATE_MIN_BRIGHT = 0.05  # persen pixel sangat terang di ROI
+TEXT_GATE_MIN_BRIGHT = 0.05
 FRAME_DEDUPE_THRESHOLD = 2.0
 PASSTHROUGH_MIN_LEN = 5
 TRANSLATE_BISECT_MIN = 25
 DRAMA_CONTEXT = {}
+MULTI_SUBTITLE = False
+NAMECARD_MODE = "drop"
+SUB_POS_MODE = "below_zh"
+LLAMA_CHUNK = 40
+DIALOG_BAND = None
+OVERLAY_ROI = (0.05, 0.15, 0.95, 0.55)
+OVERLAY_MAX_EPS = 3
 
 BLUR_PAD_X = 0.02
 BLUR_PAD_Y = 0.012
-# static  = satu band vertikal fixed + time-gate (hanya nyala saat ada teks) -> cepat, CPU
-# dynamic = box per segmen, presisi maksimal -> N crop+blur+overlay, butuh GPU/Colab
-# True: band blur selalu nyala -> subtitle Mandarin yang tidak terdeteksi OCR tidak bocor
-PROGRESS_PCT = 10       # print progress ffmpeg tiap N persen
+PROGRESS_PCT = 10
 FONT_NAME = "Arial"
 
-# Translate = sama persis dengan Colab (cell_01_config.py + cell_06_translate.py):
-# Rantai free-first (verdict 2026-11-29): llama (Cloudflare, gratis) ->
-# Gemini 3.5-flash-lite -> 3.1-flash-lite -> flash-lite-latest (Google,
-# gratis) -> step-3.7-flash (TipRouter, berbayar) -> daftar review.
-# Satu request per episode, cap 300 baris (teruji 300/300 di ketiga model).
-# Retry sekali setelah 8 dtk (503/500/timeout); 429 = provider down sisa sesi.
-# Key dari env: CF_API_TOKEN, GEMINI_API_KEY, TIPROUTER_API_KEY.
-# URL Llama dibangun dari env CF_ACCOUNT_ID — account ID tidak ditulis di repo.
 CF_ACCOUNT_ID = (os.environ.get("CF_ACCOUNT_ID") or "").strip()
 CF_API_URL = (
     f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/v1/chat/completions"
@@ -242,18 +191,16 @@ LLAMA_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
 LLAMA_MAX_TOKENS = 4096
 GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
 GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-flash-lite-latest"]
-# Domain API resmi memang "ciprouter" walau nama produk TipRouter. Jangan "dikoreksi".
 TIPROUTER_URL = "https://api.ciprouter.com/v1/chat/completions"
 STEP_MODEL = "step-3.7-flash"
-TRANSLATE_CHUNK = 300    # baris per request (satu request per episode kalau <= 300)
-TRANSLATE_TIMEOUT = 120  # detik per request
-TRANSLATE_RETRY_DELAY = 8  # detik sebelum retry sekali (503/500/timeout)
+TRANSLATE_CHUNK = 300
+TRANSLATE_TIMEOUT = 120
+TRANSLATE_RETRY_DELAY = 8
 GLOSSARY_FILE = os.path.join(BASE_DIR, "glossary", "default.yaml")
 _DEFAULT_ROLE_WORDS = ("总裁", "董事长", "总经理", "副总裁", "集团", "董事", "总裁夫人")
 
 
 def load_glossary(path=None):
-    """Muat glosarium YAML. Return (names, overrides, role_words)."""
     p = path or GLOSSARY_FILE
     if p and not os.path.isabs(p):
         p = os.path.join(BASE_DIR, p)
@@ -275,7 +222,7 @@ try:
 except Exception:
     GLOSSARY_HASH = "default"
 
-MAX_OUTPUT_MB = 0       # 0 = nonaktif; >0 = peringatan keras di log kalau output lebih besar
+MAX_OUTPUT_MB = 0
 
 log = logging.getLogger("suba")
 
@@ -284,7 +231,6 @@ _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
 
 def strip_ansi(text):
-    """Buang kode warna ANSI sebelum menulis ke file log."""
     return _ANSI_RE.sub("", text)
 
 
@@ -308,24 +254,18 @@ def setup_logging():
     fh.setFormatter(fmt)
     sh = logging.StreamHandler(sys.stdout)
     sh.setFormatter(fmt)
-    # Terminal hanya menampilkan peringatan/error + bar tqdm + ringkasan
-    # (yang di-print eksplisit di process_episode/main): detail per-item
-    # (log.info) hanya masuk file log, supaya terminal tidak dibanjiri.
     sh.setLevel(logging.WARNING)
     log.addHandler(fh)
     log.addHandler(sh)
     logging.getLogger("RapidOCR").setLevel(logging.ERROR)
 
 
-# ───────────────────────── util (diimpor dari notebook/src/shared/) ─────────────────────────
 def is_name_card(text, bbox=None, **kw):
-    """Wrapper ke shared.namecard.is_name_card dengan ROLE_WORDS lokal."""
     kw.setdefault("role_words", globals().get("ROLE_WORDS", ()))
     return _shared_is_name_card(text, bbox, **kw)
 
 
 def drop_name_cards(segs):
-    """Buang segmen kartu nama/peran dari daftar. Return (segs_baru, jumlah)."""
     kept, dropped = [], 0
     for s in segs:
         if is_name_card(s):
@@ -364,19 +304,10 @@ def has_nvenc():
         return False
 
 
-# ───────────────────────── OCR ─────────────────────────
 _engine = None
 
 
 def _silence_rapidocr():
-    """Bungkam logger RapidOCR ke ERROR (2026-11-30, log bersih).
-    Logger rapidocr bernama "RapidOCR" (utils/log.py, 1.2.3 dan 3.x sama),
-    dibuat saat rapidocr di-import dengan level INFO + handler colorlog.
-    WAJIB dipanggil SETELAH konstruksi engine: RapidOCR 3.x __init__
-    (main.py:46) memanggil logger.setLevel() dari config.yaml (log_level
-    "info") sehingga silence sebelum konstruksi ditimpa. 1.2.3 lokal tidak
-    memakai logger ini (pakai print_verbose, default off), jadi panggilan
-    di sini no-op yang aman. ERROR asli tetap tampil."""
     _lg = logging.getLogger("RapidOCR")
     _lg.setLevel(logging.ERROR)
     for _h in _lg.handlers:
@@ -391,31 +322,27 @@ def get_engine():
     if _engine is None:
         from rapidocr_onnxruntime import RapidOCR
         _engine = RapidOCR()
-        _silence_rapidocr()  # setelah konstruksi (konstruktor 3.x me-reset level)
+        _silence_rapidocr()
     return _engine
 
 
 def fingerprint():
-    # roi harus list (bukan tuple) supaya sama setelah JSON round-trip;
-    # kalau tuple, resume chunk/episode tidak pernah cocok dan OCR selalu ulang.
-    # ocr ikut: RapidOCR 3.x GPU hasilnya beda dari 1.2.3 CPU — checkpoint
-    # lama tidak boleh dipakai ulang setelah ganti engine.
     return {"profile": PROFILE, "ocr": OCR_ENGINE,
             "fps": FPS, "roi": list(ROI), "min_conf": MIN_CONF, "upscale": UPSCALE,
             "max_width": MAX_WIDTH, "gate": TEXT_GATE, "gate_min": TEXT_GATE_MIN_BRIGHT,
             "dedupe": float(globals().get("FRAME_DEDUPE_THRESHOLD", 2.0)),
-            "batch": BATCH_SIZE}
+            "batch": BATCH_SIZE,
+            "multi_subtitle": bool(globals().get("MULTI_SUBTITLE", False)),
+            "namecard_mode": str(globals().get("NAMECARD_MODE", "drop")),
+            "dialog_band": list(globals().get("DIALOG_BAND")) if globals().get("DIALOG_BAND") else None,
+            "overlay_roi": list(globals().get("OVERLAY_ROI")) if globals().get("OVERLAY_ROI") else None,
+            "dialog_band_strict": 2}
 
 
 _SHAPE_CACHE = {}
 
 
 def _frame_shape(vid_path):
-    """(w, h) frame yang benar-benar keluar dari ffmpeg (sudah autorotate).
-
-    ffprobe width/height bisa tertukar untuk video ber-rotasi, jadi ukuran
-    dipastikan dari 1 frame rawvideo. Hasil di-cache per file.
-    """
     cached = _SHAPE_CACHE.get(vid_path)
     if cached:
         return cached
@@ -436,7 +363,6 @@ def _frame_shape(vid_path):
 
 
 def grab_frame(vid_path, t):
-    """Satu frame RGB (ndarray) di detik t, atau None kalau gagal."""
     import numpy as np
 
     w, h = _frame_shape(vid_path)
@@ -449,7 +375,6 @@ def grab_frame(vid_path, t):
 
 
 def load_crop(frame, do_upscale=True):
-    """Frame RGB (ndarray) -> (array ROI siap OCR, w, h, crop_w, crop_h, ada_teks)."""
     import numpy as np
     from PIL import Image
 
@@ -488,9 +413,6 @@ def _bbox(quads, up, cw, ch):
 
 
 def ocr_batch(engine, frames):
-    """frames: [(arr, cw, ch)] -> [(text, bbox|None)].
-    Det tetap per frame (API 1.2.3 tidak menerima list); rec dijalankan sekali
-    untuk semua crop batch -> utilises rec_batch_num internal."""
     results = [("", None)] * len(frames)
     metas, crops = [], []
     for i, (arr, cw, ch) in enumerate(frames):
@@ -518,13 +440,39 @@ def ocr_batch(engine, frames):
     return results
 
 
+def ocr_batch_clusters(engine, frames):
+    results = [[] for _ in frames]
+    metas, crops = [], []
+    for i, (arr, cw, ch) in enumerate(frames):
+        boxes, _ = engine.text_detector(arr)
+        if boxes is None or len(boxes) < 1:
+            continue
+        boxes = engine.sorted_boxes(boxes)
+        cl = engine.get_crop_img_list(arr, boxes)
+        metas.append((i, len(crops), len(cl), boxes))
+        crops.extend(cl)
+
+    if not crops:
+        return results
+
+    rec, _ = engine.text_recognizer(crops)
+    nc_mode = globals().get("NAMECARD_MODE", "overlay")
+    rwords = globals().get("ROLE_WORDS", ())
+    for i, base, n, boxes in metas:
+        txts = [str(rec[base + k][0]).strip() for k in range(n)]
+        scores = [float(rec[base + k][1]) for k in range(n)]
+        results[i] = cluster_frame_detections(
+            txts, scores, boxes, UPSCALE, frames[i][1], frames[i][2], ROI,
+            min_conf=MIN_CONF, namecard_mode=nc_mode, role_words=rwords,
+        )
+    return results
+
+
 def _frame_sig(arr):
-    """Tanda pengenal murah: ROI diperkecil 16x. Isi sama -> sig sama."""
     return arr[::16, ::16].tobytes()
 
 
 def ocr_chunk(vid_path, start, dur, out_json):
-    """Decode + OCR satu chunk, simpan checkpoint. Return list segmen."""
     import numpy as np
 
     w, h = _frame_shape(vid_path)
@@ -535,9 +483,10 @@ def ocr_chunk(vid_path, start, dur, out_json):
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
     engine = get_engine()
+    multi = bool(globals().get("MULTI_SUBTITLE", True))
     parsed = []
-    buf = []                       # (arr, cw, ch, w, h, gate) menunggu ocr_batch
-    prev_sig, prev_out = None, ("", None)
+    buf = []
+    prev_sig, prev_out = None, []
     nframes = 0
     t_read = 0.0
     t_loop = time.time()
@@ -546,11 +495,11 @@ def ocr_chunk(vid_path, start, dur, out_json):
         nonlocal prev_out
         if not buf:
             return
-        outs = (ocr_batch(engine, [(b[0], b[1], b[2]) for b in buf])
-                if any(b[5] for b in buf) else [("", None)] * len(buf))
-        for (arr, cw, ch, fw, fh, gate), (txt, box) in zip(buf, outs):
-            out = (txt if gate else "", box)
-            parsed.append((out[0], out[1], fw, fh))
+        outs = (ocr_batch_clusters(engine, [(b[0], b[1], b[2]) for b in buf])
+                if any(b[5] for b in buf) else [[] for _ in buf])
+        for (_arr, _cw, _ch, fw, fh, gate), clusters in zip(buf, outs):
+            out = list(clusters) if gate else []
+            parsed.append(out)
             prev_out = out
         buf.clear()
 
@@ -566,9 +515,8 @@ def ocr_chunk(vid_path, start, dur, out_json):
                 np.frombuffer(raw, np.uint8).reshape(h, w, 3), do_upscale=False)
             sig = _frame_sig(arr)
             if prev_sig is not None and sig == prev_sig:
-                # ROI identik dengan frame sebelumnya -> hasil OCR pasti sama.
                 flush()
-                parsed.append((prev_out[0] if gate else "", prev_out[1], fw, fh))
+                parsed.append(list(prev_out) if gate else [])
                 continue
             prev_sig = sig
             if gate and UPSCALE > 1:
@@ -587,35 +535,13 @@ def ocr_chunk(vid_path, start, dur, out_json):
     t_extract = t_read
     t_ocr = time.time() - t_loop - t_read
 
-    # gabung frame berurutan dengan teks sama -> segmen
-    segs, cur_text, cur_start, cur_boxes = [], None, None, []
-    for idx, (txt, box, w, h) in enumerate(parsed):
-        t = start + idx / FPS
-        if not txt:
-            if cur_text is not None:
-                segs.append({"start": round(cur_start, 3), "end": round(t, 3),
-                             "text_zh": cur_text, "bbox": _merge_boxes(cur_boxes)})
-                cur_text, cur_start, cur_boxes = None, None, []
-            continue
-        if txt == cur_text:
-            if box:
-                cur_boxes.append(box)
-            continue
-        if cur_text is not None:
-            segs.append({"start": round(cur_start, 3), "end": round(t, 3),
-                         "text_zh": cur_text, "bbox": _merge_boxes(cur_boxes)})
-        cur_text, cur_start, cur_boxes = txt, t, ([box] if box else [])
-    if cur_text is not None:
-        end_t = start + dur
-        segs.append({"start": round(cur_start, 3), "end": round(max(end_t, cur_start + 1.0 / FPS), 3),
-                     "text_zh": cur_text, "bbox": _merge_boxes(cur_boxes)})
+    segs = track_chunk_clusters(parsed, start, dur, FPS, MIN_DUR)
 
-    segs = [s for s in segs if s["end"] - s["start"] >= MIN_DUR]
     write_json_atomic(out_json, {"start": start, "end": start + dur, "frames": nframes,
                                  "fingerprint": fingerprint(), "segments": segs})
     log.info("[ocr] chunk %s..%ss frames=%d berteks=%d segmen=%d decode=%.1fs ocr=%.1fs",
              f"{start:.0f}", f"{start + dur:.0f}", nframes,
-             sum(1 for p in parsed if p[0]), len(segs), t_extract, t_ocr)
+             sum(1 for p_ in parsed if p_), len(segs), t_extract, t_ocr)
     return segs, t_extract, t_ocr
 
 
@@ -632,7 +558,6 @@ def _merge_boxes(boxes):
 
 
 def extract_segments(vid_path, dur):
-    """OCR per chunk dengan checkpoint; chunk selesai dilewati saat resume."""
     stem = os.path.splitext(os.path.basename(vid_path))[0]
     cdir = os.path.join(CHUNK_DIR, stem)
     os.makedirs(cdir, exist_ok=True)
@@ -668,18 +593,19 @@ def extract_segments(vid_path, dur):
             segs.extend(data.get("segments", []))
 
     segs.sort(key=lambda x: x["start"])
-    segs, n_cards = drop_name_cards(segs)
-    if n_cards:
-        log.info("[ocr] kartu nama dibuang: %d", n_cards)
+    segs, trk_info = classify_episode_tracks(
+        segs,
+        dialog_band_override=DIALOG_BAND,
+        multi_subtitle=bool(globals().get("MULTI_SUBTITLE", False)),
+        namecard_mode=globals().get("NAMECARD_MODE", "drop"),
+        ctx_names=GLOSSARY_NAMES,
+        role_words=ROLE_WORDS,
+    )
+    log.info("[ocr] track_counts=%s bg_drop=%d", trk_info["counts"], trk_info["dropped_bg"])
     return segs, totals
 
 
-# ───────────────────────── Whisper timing + fusi ─────────────────────────
-# Cermin notebook/src/cell_05_whisper.py. Whisper HANYA untuk timing:
-# teks pakai OCR, timing pakai Whisper. Model kecil ("small", beam 1)
-# sudah cukup untuk timestamp kata — large-v3-turbo hanya kalau butuh
-# akurasi penuh (atur WHISPER_MODEL di suba_config.json).
-_cpu_model = None  # diisi saat fallback CPU karena libcublas hilang
+_cpu_model = None
 
 
 def _whisper_fingerprint():
@@ -701,6 +627,8 @@ def _whisper_fingerprint():
         "rescan_upscale": RESCAN_UPSCALE,
         "rescan_min_dur": RESCAN_MIN_DUR,
         "credit_filter": 1,
+        "prompt_leak_filter": 1,
+        "track_aware": 1,
     }
 
 
@@ -716,12 +644,6 @@ def _extract_audio(vid_path, wav_path):
 
 
 def _load_wav_array(path):
-    """Baca WAV ke float32 ndarray (mono, -1.0..1.0).
-
-    Jangan serahkan path WAV ke faster-whisper: versi 1.2.1 + PyAV 19
-    crash di decode_audio -> av.open(..., metadata_errors="ignore").
-    Membaca WAV langsung dengan stdlib wave + numpy melewati jalur itu.
-    """
     import numpy as np
 
     with wave.open(path, "rb") as wf:
@@ -743,7 +665,6 @@ def _load_wav_array(path):
 
 
 def _preload_cublas():
-    """Preload libcublas.so.12 dari paket nvidia-cublas-cu12 (kalau ada)."""
     try:
         import ctypes
         import glob as _glob
@@ -764,8 +685,6 @@ def _preload_cublas():
 
 
 def _get_model(force_cpu=False):
-    # HF_XET_HIGH_PERFORMANCE sudah dipasang di awal modul; setdefault
-    # di sini pengaman kalau _get_model dipakai dari konteks lain.
     os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
     _preload_cublas()
     from faster_whisper import WhisperModel
@@ -784,26 +703,6 @@ def _get_model(force_cpu=False):
 
 
 def _transcribe_intervals(model, audio, start):
-    """Transkrip audio per interval VAD (tanpa concat), timestamp di-offset.
-
-    faster-whisper 1.2.1 saat vad_filter=True memanggil
-    get_speech_timestamps lalu collect_chunks yang MENGGABUNG semua
-    chunk speech tanpa jeda sebelum decode — model tidak bisa dengar
-    batas antar-chunk dan menggabung kata di seberang celah VAD jadi
-    segmen monster (ep 1 run 4: 24 dtk, celah 23 dtk di tengah segmen;
-    tuning VAD tidak bisa memperbaikinya, teruji 2026-11-29).
-    Di sini interval speech dihitung sendiri dengan setting yang sama
-    persis dengan default internal faster-whisper, lalu tiap interval
-    diiris dan di-transcribe terpisah (vad_filter=False) dan timestamp
-    segmen + kata di-offset ke waktu video. Teruji di VM 2026-11-29
-    (model small, CPU int8): 38 interval -> 37 segmen, maks 2,1 dtk,
-    0 segmen >10 dtk, 0 tumpang tindih, 1 segmen 1 kata.
-
-    JANGAN oper clip_timestamps dict ke model.transcribe — method itu
-    mengharapkan str/List[float] dan dict akan crash (terbukti di
-    eksperimen); iris array + offset seperti di sini yang jalan.
-    Return (segmen, n_nospeech_dibuang).
-    """
     from faster_whisper.vad import VadOptions, get_speech_timestamps
     opts = VadOptions(threshold=0.5, min_speech_duration_ms=0,
                       max_speech_duration_s=30, min_silence_duration_ms=160,
@@ -811,9 +710,8 @@ def _transcribe_intervals(model, audio, start):
     speech = get_speech_timestamps(audio, vad_options=opts, sampling_rate=16000)
     out = []
     n_nospeech = 0
-    init_prompt = build_whisper_initial_prompt(
-        globals().get("DRAMA_CONTEXT") or {"names": globals().get("GLOSSARY_NAMES") or {}}
-    )
+    _ctx = globals().get("DRAMA_CONTEXT") or {"names": globals().get("GLOSSARY_NAMES") or {}}
+    init_prompt = build_whisper_initial_prompt(_ctx)
     for iv in speech:
         s0 = iv["start"] / 16000.0
         chunk = audio[iv["start"]:iv["end"]]
@@ -821,11 +719,14 @@ def _transcribe_intervals(model, audio, start):
             chunk, language=WHISPER_LANG, vad_filter=False,
             condition_on_previous_text=False, temperature=WHISPER_TEMPERATURES,
             beam_size=WHISPER_BEAM, word_timestamps=True,
-            initial_prompt=init_prompt)
+            initial_prompt=(init_prompt or None))
         for seg in segments:
             nsp = float(getattr(seg, "no_speech_prob", 0.0) or 0.0)
             if nsp > NO_SPEECH_MAX:
                 n_nospeech += 1
+                continue
+            seg_text = str(seg.text).strip()
+            if is_whisper_prompt_leak(seg_text, _ctx):
                 continue
             words = []
             for w in (seg.words or []):
@@ -835,7 +736,7 @@ def _transcribe_intervals(model, audio, start):
             out.append({
                 "start": round(start + s0 + float(seg.start), 3),
                 "end": round(start + s0 + float(seg.end), 3),
-                "text": str(seg.text).strip(),
+                "text": seg_text,
                 "words": words,
                 "avg_logprob": float(getattr(seg, "avg_logprob", 0.0) or 0.0),
                 "no_speech_prob": nsp,
@@ -844,11 +745,6 @@ def _transcribe_intervals(model, audio, start):
 
 
 def _transcribe_chunk(model, wav_path, start, dur):
-    """Transkrip satu chunk audio, timestamp di-offset ke waktu video.
-
-    Kalau encode GPU gagal karena libcublas.so.12 tidak ditemukan,
-    otomatis ganti ke model CPU int8 dan coba sekali lagi.
-    """
     global _cpu_model
     if _cpu_model is not None:
         model = _cpu_model
@@ -888,29 +784,24 @@ def _similarity(a, b):
 
 
 def fuse_segments(ocr_segs, whisper_segs):
-    """Gabung OCR + Whisper. Return (fused, stats).
-
-    OCR sumber terpercaya; saat konflik, timing OCR dipertahankan.
-    Konflik dihitung DULU dari similarity teks, baru geseran timing
-    diterapkan — segmen konflik tidak digeser sama sekali, segmen yang
-    tidak konflik digeser ke timing kata Whisper seperti sebelumnya.
-    Teks pakai OCR, timing pakai Whisper (dibatasi WHISPER_MAX_SHIFT).
-    Baris yang hanya ada di Whisper ditambahkan (source="asr").
-    Baris yang hanya ada di OCR dipertahankan (source="ocr").
-    """
     fused = []
     used_whisper = set()
     stats = {"timing_fixed": 0, "whisper_only": 0, "conflict": 0, "ocr_only": 0}
 
-    for o in ocr_segs:
+    dialog_ocr = [o for o in ocr_segs if (o.get("track") or "dialog") == "dialog"]
+    overlay_ocr = [o for o in ocr_segs if (o.get("track") or "dialog") != "dialog"]
+
+    for o in dialog_ocr:
         o_start, o_end = float(o["start"]), float(o["end"])
         overlapping = []
         for wi, w in enumerate(whisper_segs):
             if _overlap(o_start, o_end, float(w["start"]), float(w["end"])) > 0:
                 overlapping.append((wi, w))
         if not overlapping:
-            fused.append({**o, "source": "ocr", "conflict": False,
-                          "timing_unverified": True})
+            if is_unverified_single_char_noise(o.get("text_zh", "")):
+                continue
+            fused.append({**o, "track": o.get("track") or "dialog", "source": "ocr",
+                          "conflict": False, "timing_unverified": True})
             stats["ocr_only"] += 1
             continue
         for wi, _w in overlapping:
@@ -939,9 +830,22 @@ def fuse_segments(ocr_segs, whisper_segs):
                 new_end = new_start + 0.35
             if abs(new_start - o_start) > 0.05 or abs(new_end - o_end) > 0.05:
                 stats["timing_fixed"] += 1
-        fused.append({**o, "start": round(new_start, 3), "end": round(new_end, 3),
+        fused.append({**o, "track": o.get("track") or "dialog",
+                      "start": round(new_start, 3), "end": round(new_end, 3),
                       "source": "ocr", "conflict": conflict,
                       "timing_unverified": False})
+
+    for ov in overlay_ocr:
+        if (ov.get("track") or "") == "secondary":
+            ov_start, ov_end = float(ov["start"]), float(ov["end"])
+            ov_txt = ov.get("text_zh", "")
+            for wi, w in enumerate(whisper_segs):
+                if _overlap(ov_start, ov_end, float(w["start"]), float(w["end"])) > 0:
+                    w_txt = (w.get("text") or "").strip()
+                    if w_txt and zh_match_score(ov_txt, w_txt) >= 0.55:
+                        used_whisper.add(wi)
+        fused.append({**ov, "source": ov.get("source") or "ocr",
+                      "conflict": False, "timing_unverified": True})
 
     for wi, w in enumerate(whisper_segs):
         if wi in used_whisper:
@@ -952,7 +856,7 @@ def fuse_segments(ocr_segs, whisper_segs):
             continue
         fused.append({"start": float(w["start"]), "end": float(w["end"]),
                       "text_zh": w["text"].strip(), "bbox": None,
-                      "source": "asr", "conflict": False,
+                      "track": "dialog", "source": "asr", "conflict": False,
                       "timing_unverified": False})
         stats["whisper_only"] += 1
 
@@ -961,18 +865,6 @@ def fuse_segments(ocr_segs, whisper_segs):
 
 
 def rescan_misses(vid_path, fused):
-    """Re-scan target: segmen Whisper-only (suara ada, OCR tidak menemukan
-    teks) di-OCR ulang dengan sampling rapat di sekitar intervalnya.
-    Return (fused_baru, stats, dropped). Segmen yang pulih jadi
-    source="ocr-rescan" (teks dari OCR, timing tetap dari Whisper);
-    yang tidak pulih DIBUANG dari fused dan dikumpulkan ke `dropped`
-    (termasuk yang terlalu pendek untuk di-rescan, dur < RESCAN_MIN_DUR)
-    — pemanggil menulisnya ke file review `<stem>_review_asr.json`
-    supaya tidak ada baris yang hilang diam-diam.
-    Kasus nyata (ep 1): 睡了 (2 karakter kecil, ~5,5 dtk) dan 干杯
-    (transisi 55 dtk) lolos dari sampling 0,5 fps; upscale 3 di frame
-    5,5 dtk tidak menemukan apa-apa, jadi re-scan pakai sampling rapat
-    0,25 dtk + upscale lebih besar (RESCAN_UPSCALE)."""
     import numpy as np
     stats = {"rescanned": 0, "recovered": 0, "still_missing": 0, "dropped": 0}
     dropped = []
@@ -980,6 +872,16 @@ def rescan_misses(vid_path, fused):
     w, h = _frame_shape(vid_path)
     nbytes = w * h * 3
     rfps = 1.0 / max(0.05, float(RESCAN_STEP))
+    dialog_with_bbox = [
+        x for x in fused
+        if (x.get("track") or "dialog") == "dialog" and x.get("bbox")
+    ]
+    db_lo = db_hi = None
+    if dialog_with_bbox:
+        db_lo, db_hi, _ = detect_dialog_band(dialog_with_bbox, globals().get("DIALOG_BAND", None))
+    elif isinstance(globals().get("DIALOG_BAND"), (tuple, list)) and len(globals().get("DIALOG_BAND")) >= 2:
+        db_lo, db_hi = float(DIALOG_BAND[0]), float(DIALOG_BAND[1])
+    sec_segs = [x for x in fused if (x.get("track") or "dialog") == "secondary"]
     out = []
     for s in fused:
         if s.get("source") != "asr":
@@ -998,7 +900,7 @@ def rescan_misses(vid_path, fused):
         t0 = max(0.0, float(s["start"]) - RESCAN_PAD)
         t1 = float(s["end"]) + RESCAN_PAD
         span = max(float(RESCAN_STEP), t1 - t0)
-        found = {}  # teks -> [bbox...]
+        found = {}
         global UPSCALE
         _old_up = UPSCALE
         cmd = ["ffmpeg", "-v", "error", "-ss", f"{t0:.3f}", "-t", f"{span:.3f}",
@@ -1017,6 +919,16 @@ def rescan_misses(vid_path, fused):
                     continue
                 txt, box = ocr_batch(engine, [(arr, cw, ch)])[0]
                 if txt and box:
+                    bh = float(box[3]) - float(box[1])
+                    if bh > 0.14:
+                        continue
+                    if db_lo is not None and db_hi is not None:
+                        yc = (float(box[1]) + float(box[3])) / 2.0
+                        if not (db_lo <= yc <= db_hi):
+                            continue
+                    txt = clean_dialog_ocr_text(txt)
+                    if not txt:
+                        continue
                     found.setdefault(txt, []).append(box)
         finally:
             UPSCALE = _old_up
@@ -1031,6 +943,13 @@ def rescan_misses(vid_path, fused):
             stats["dropped"] += 1
             continue
         best = max(found.items(), key=lambda kv: len(kv[1]))[0]
+        if any(
+            _overlap(float(s["start"]), float(s["end"]), float(sec["start"]), float(sec["end"])) > 0
+            and zh_match_score(best, sec.get("text_zh", "")) >= 0.7
+            for sec in sec_segs
+        ):
+            stats["dropped"] += 1
+            continue
         out.append({**s, "text_zh": best, "bbox": _merge_boxes(found[best]),
                     "source": "ocr-rescan", "conflict": False})
         stats["recovered"] += 1
@@ -1039,14 +958,6 @@ def rescan_misses(vid_path, fused):
 
 
 def drop_repeat_asr(segs):
-    """Buang rangkaian teks ASR yang SAMA >= DROP_REPEAT_ASR kali
-    berturut-turut, simpan yang pertama saja.
-
-    Whisper kadang mengulang satu frasa yang sama (halusinasi) di segmen
-    berurutan. Hanya yang berurutan dan >=3x; 2x berturut-turut tetap
-    dipertahankan (bisa jadi pengulangan asli). Teks dibandingkan
-    setelah strip + normalisasi whitespace. Return (segs_baru, n_dibuang).
-    """
     out = []
     dropped = 0
     i = 0
@@ -1062,7 +973,6 @@ def drop_repeat_asr(segs):
                 break
         run = j - i
         if t and run >= DROP_REPEAT_ASR:
-            # Rangkaian >=3x: simpan yang PERTAMA saja, buang sisanya.
             out.append(segs[i])
             dropped += run - 1
         else:
@@ -1072,7 +982,6 @@ def drop_repeat_asr(segs):
 
 
 def whisper_episode(vid_path, dur):
-    """Transkrip satu episode per chunk (checkpoint) -> (whisper_segs, detik)."""
     stem = os.path.splitext(os.path.basename(vid_path))[0]
     wav_path = os.path.join(WORK_DIR, "audio", stem + ".wav")
     _extract_audio(vid_path, wav_path)
@@ -1118,13 +1027,6 @@ def whisper_episode(vid_path, dur):
 
 
 def parallel_ocr_whisper(vid_path, dur, run_ocr=True, run_whisper=True):
-    """Jalankan OCR dan Whisper berbarengan (2 thread).
-
-    Keduanya CPU-bound, tapi saling mengisi waktu tunggu satu sama lain
-    (extract frame, load model, I/O) sehingga wall time lebih pendek dari
-    jumlah keduanya. Return (ocr_segs, ocr_totals, whisper_segs, t_whisper);
-    bagian yang tidak dijalankan berisi None.
-    """
     results = {}
 
     def _ocr():
@@ -1146,9 +1048,8 @@ def parallel_ocr_whisper(vid_path, dur, run_ocr=True, run_whisper=True):
     return ocr[0], ocr[1], wh[0], wh[1]
 
 
-# ───────────────────────── translate ─────────────────────────
 _cache = {}
-_cache_prov = {}  # provider per baris cache (lihat cell_01_config.py)
+_cache_prov = {}
 
 
 def load_cache():
@@ -1179,13 +1080,6 @@ def save_cache():
 
 
 def _translate_via_api(url, key, model, lines, timeout, max_tokens=None, down_key=None):
-    """POST ke endpoint chat-completions OpenAI-compatible.
-    Return list 1:1 (urutan sama) atau None kalau gagal. Gagal di sini
-    TIDAK menggagalkan episode — pemanggil mencoba provider berikut,
-    lalu menulis barisnya ke review.
-    Retry sekali setelah TRANSLATE_RETRY_DELAY detik untuk 503/500/
-    timeout; 429 memanggil mark_429(down_key): jeda 60 dtk, tiga kali
-    berturut = sisa sesi."""
     if down_key and is_down(down_key):
         return None
     if not key:
@@ -1233,48 +1127,61 @@ def _translate_via_api(url, key, model, lines, timeout, max_tokens=None, down_ke
             return None
     if content is None:
         return None
-    # Parse daftar bernomor jadi list 1:1 (posisional). Nomor di depan
-    # dibuang; baris tanpa nomor tetap dihitung (model kadang
-    # menghilangkan nomor). Baris pengantar membuat jumlah tidak cocok
-    # -> return None -> provider berikut. Spasi aneh (mis. U+202F)
-    # dinormalisasi ke spasi biasa sebelum dipakai.
-    out = []
+    indexed = {}
+    dup_idx = False
+    plain = []
     for ln in content.strip().splitlines():
         ln = ln.strip().replace("\u202f", " ").replace("\u00a0", " ")
         if not ln:
             continue
-        m = re.match(r"^\d+[.)]\s*(.*)$", ln)
-        out.append((m.group(1) if m else ln).strip())
-    if len(out) != len(lines):
+        plain.append(ln)
+        m = re.match(r"^(\d+)[.)]\s*(.*)$", ln)
+        if m:
+            idx = int(m.group(1))
+            if idx in indexed:
+                dup_idx = True
+            else:
+                indexed[idx] = m.group(2).strip()
+    if indexed:
+        if dup_idx or len(indexed) != len(lines) or not all(i in indexed for i in range(1, len(lines) + 1)):
+            log.warning("[tr] %s: indeks baris tidak cocok (%d vs %d)",
+                        model, len(indexed), len(lines))
+            return None
+        return [indexed[i] for i in range(1, len(lines) + 1)]
+    if len(plain) != len(lines) or any(is_llm_meta_comment(x) for x in plain):
         log.warning("[tr] %s: jumlah baris tidak cocok (%d vs %d)",
-                    model, len(out), len(lines))
+                    model, len(plain), len(lines))
         return None
-    return out
+    return plain
+
+
+_NO_KEY_PROVIDERS = set()
 
 
 def llama_translate(lines):
-    """Cloudflare Workers AI, llama-3.3-70b-instruct-fp8-fast (gratis).
-    Rung 1 rantai free-first. Key dari env CF_API_TOKEN — kalau tidak
-    ada, provider dilewati dengan pesan jelas."""
     global _CF_KEY_WARNED
     key = (os.environ.get("CF_API_TOKEN") or "").strip()
-    if not key or not CF_API_URL:
+    cf_acc = (os.environ.get("CF_ACCOUNT_ID") or "").strip()
+    cf_url = CF_API_URL or (
+        f"https://api.cloudflare.com/client/v4/accounts/{cf_acc}/ai/v1/chat/completions"
+        if cf_acc else ""
+    )
+    if not key or not cf_url:
+        _NO_KEY_PROVIDERS.add("llama")
         if not _CF_KEY_WARNED:
             log.warning("[tr] Llama dilewati: CF_ACCOUNT_ID atau CF_API_TOKEN tidak ada")
             _CF_KEY_WARNED = True
         return None
-    return _translate_via_api(CF_API_URL, key, LLAMA_MODEL, lines,
+    return _translate_via_api(cf_url, key, LLAMA_MODEL, lines,
                               TRANSLATE_TIMEOUT, max_tokens=LLAMA_MAX_TOKENS,
                               down_key="llama")
 
 
 def gemini_translate(lines, model):
-    """Google Gemini, model flash-lite (gratis). Rung 2 rantai free-first.
-    Key dari env GEMINI_API_KEY — kalau tidak ada, provider dilewati
-    dengan pesan jelas."""
     global _GEMINI_KEY_WARNED
     key = (os.environ.get("GEMINI_API_KEY") or "").strip()
     if not key:
+        _NO_KEY_PROVIDERS.add(model)
         if not _GEMINI_KEY_WARNED:
             log.warning("[tr] Gemini: GEMINI_API_KEY tidak ada di env")
             _GEMINI_KEY_WARNED = True
@@ -1284,11 +1191,10 @@ def gemini_translate(lines, model):
 
 
 def tiprouter_translate(lines, model):
-    """TipRouter API (berbayar). Rung terakhir rantai free-first.
-    Key dari env TIPROUTER_API_KEY."""
     global _TIPROUTER_KEY_WARNED
     key = (os.environ.get("TIPROUTER_API_KEY") or "").strip()
     if not key:
+        _NO_KEY_PROVIDERS.add("step")
         if not _TIPROUTER_KEY_WARNED:
             log.warning("[tr] TipRouter: TIPROUTER_API_KEY tidak ada")
             _TIPROUTER_KEY_WARNED = True
@@ -1298,9 +1204,6 @@ def tiprouter_translate(lines, model):
 
 
 def apply_name_overrides(text):
-    """Ganti nama/istilah di teks ZH sebelum dikirim ke LLM.
-    Teks ZH yang disimpan (cache key + SRT ZH) TIDAK diubah — hanya salinan
-    yang dikirim ke API."""
     for k, v in NAME_OVERRIDES.items():
         if k in text:
             text = text.replace(k, v)
@@ -1315,7 +1218,7 @@ def _build_translate_system():
 
 
 TIPROUTER_SYSTEM = _build_translate_system()
-_TIPROUTER_KEY_WARNED = False  # True sesudah peringatan key hilang dicetak sekali
+_TIPROUTER_KEY_WARNED = False
 _CF_KEY_WARNED = False
 _GEMINI_KEY_WARNED = False
 _DOWN_UNTIL = {}
@@ -1323,7 +1226,6 @@ _COUNT_429 = {}
 
 
 def mark_429(provider):
-    """Tandai provider kena 429 dengan cooldown 60 dtk (3x berturut -> sisa sesi)."""
     n = _COUNT_429.get(provider, 0) + 1
     _COUNT_429[provider] = n
     cooldown = 60 if n < 3 else 10**9
@@ -1337,8 +1239,6 @@ def is_down(provider):
 
 
 def _clean_id(text):
-    """Bersihkan hasil terjemah: buang tanda kutip yang membungkus seluruh
-    baris dan spasi ganda. Makna tidak diubah."""
     text = (text or "").strip().replace("\u202f", " ").replace("\u00a0", " ")
     if len(text) >= 2 and text[0] in "\"“”'" and text[-1] in "\"“”'":
         text = text[1:-1].strip()
@@ -1346,7 +1246,6 @@ def _clean_id(text):
 
 
 def is_name_card(text, bbox):
-    """True kalau segmen ini kartu nama/peran, bukan dialog (lihat OCR)."""
     if not text or not bbox:
         return False
     x0, y0, x1, y1 = bbox
@@ -1362,7 +1261,6 @@ def is_name_card(text, bbox):
 
 
 def drop_name_cards(segs):
-    """Buang segmen kartu nama/peran dari daftar. Return (segs_baru, jumlah)."""
     kept, dropped = [], 0
     for s in segs:
         if is_name_card(s.get("text_zh") or "", s.get("bbox")):
@@ -1373,7 +1271,6 @@ def drop_name_cards(segs):
 
 
 def _cache_key(zh):
-    """Kunci cache berisi hash glosarium + teks Mandarin (F9)."""
     gh = globals().get("GLOSSARY_HASH", "default")
     return f"{gh}:{zh}"
 
@@ -1386,25 +1283,29 @@ def _cache_get(zh):
 
 
 def translate_segments(segs):
-    """llama dulu (chunk 300), gagal -> Gemini 3.5-flash-lite ->
-    3.1-flash-lite -> flash-lite-latest, gagal -> step (chunk 300),
-    gagal -> daftar review. Sama persis dengan Colab.
-    Return (segs, failed_list).
-    """
+    _NO_KEY_PROVIDERS.clear()
     todo = []
     n_passthrough = 0
     n_noise = 0
     min_pt = int(globals().get("PASSTHROUGH_MIN_LEN", 5))
+    zh_tracks = {}
     for s in segs:
         zh = (s.get("text_zh") or "").strip()
+        tr = s.get("track") or "dialog"
+        if zh:
+            zh_tracks.setdefault(zh, set()).add(tr)
         cached = _cache_get(zh) if zh else None
         if not zh:
             s["text_id"] = ""
-        elif cached is not None:
+        elif cached == "__DROP__" and can_drop_source_zh(zh, tr):
+            s["text_id"] = ""
+            s["drop"] = True
+            n_noise += 1
+        elif cached is not None and cached != "__DROP__":
             s["text_id"] = cached
         elif not has_mandarin(zh):
             inti = re.sub(r"[^0-9A-Za-z]", "", zh)
-            if len(inti) < min_pt:
+            if len(inti) < min_pt or is_latin_ocr_noise(zh):
                 s["text_id"] = ""
                 s["drop"] = True
                 n_noise += 1
@@ -1419,20 +1320,31 @@ def translate_segments(segs):
     if n_passthrough:
         log.info("[tr] %d baris non-Mandarin diteruskan apa adanya", n_passthrough)
     if n_noise:
-        log.info("[tr] %d baris noise non-Mandarin pendek dibuang", n_noise)
+        log.info("[tr] %d baris noise non-Mandarin dibuang", n_noise)
 
     uniq = list(dict.fromkeys(todo))
     stats = {"llama": 0, "gemini-3.5-flash-lite": 0, "gemini-3.1-flash-lite": 0,
              "gemini-flash-lite-latest": 0, "step": 0}
 
+    def _can_drop_zh(zh):
+        return all(can_drop_source_zh(zh, tr) for tr in zh_tracks.get(zh, ("dialog",)))
+
     def _batch_ok(chunk, out):
         return isinstance(out, list) and len(out) == len(chunk)
 
     def _simpan(chunk, out, prov):
-        """Simpan baris yang valid dari satu batch. Return jumlah disimpan."""
         n = 0
         for zh, id_ in zip(chunk, out):
-            if id_ and id_ != zh and not has_mandarin(id_):
+            if is_llm_meta_comment(id_):
+                continue
+            if is_drop_translation(id_):
+                if _can_drop_zh(zh):
+                    ck = _cache_key(zh)
+                    _cache[ck] = "__DROP__"
+                    stats[prov] += 1
+                    _cache_prov[ck] = prov
+                    n += 1
+            elif id_ and id_ != zh and not has_mandarin(id_):
                 ck = _cache_key(zh)
                 _cache[ck] = id_
                 stats[prov] += 1
@@ -1441,26 +1353,30 @@ def translate_segments(segs):
         return n
 
     def _belum():
-        return [zh for zh in uniq
-                if _cache_get(zh) is None or has_mandarin(_cache_get(zh) or zh)]
+        out_u = []
+        for zh in uniq:
+            c = _cache_get(zh)
+            if c is None or (c == "__DROP__" and not _can_drop_zh(zh)) or (c != "__DROP__" and has_mandarin(c or zh)):
+                out_u.append(zh)
+        return out_u
 
-    def _run_rung(fn, label, down_key=None):
-        """Satu rung rantai untuk baris yang belum masuk cache."""
+    def _run_rung(fn, label, down_key=None, chunk_size=None):
         still = _belum()
         if not still:
             return
         log.info("[tr] %d baris -> %s", len(still), label)
         bisect_min = max(1, int(globals().get("TRANSLATE_BISECT_MIN", 25)))
+        cs = max(1, int(chunk_size or TRANSLATE_CHUNK))
 
         def _call_with_bisect(chunk):
-            if down_key and is_down(down_key):
+            if down_key and (is_down(down_key) or down_key in _NO_KEY_PROVIDERS):
                 return 0
             out = fn(chunk)
             if _batch_ok(chunk, out):
                 n_saved = _simpan(chunk, out, label)
                 save_cache()
                 return n_saved
-            if down_key and is_down(down_key):
+            if down_key and (is_down(down_key) or down_key in _NO_KEY_PROVIDERS):
                 return 0
             if len(chunk) > bisect_min:
                 mid = len(chunk) // 2
@@ -1469,19 +1385,17 @@ def translate_segments(segs):
             return 0
 
         n_total = 0
-        for i in range(0, len(still), TRANSLATE_CHUNK):
-            chunk = still[i:i + TRANSLATE_CHUNK]
+        for i in range(0, len(still), cs):
+            chunk = still[i:i + cs]
             n_saved = _call_with_bisect(chunk)
             n_total += n_saved
             log.info("[tr] %s tersimpan %d/%d (sisa %d)", label, n_saved, len(chunk), len(_belum()))
         log.info("[tr] %s total tersimpan %d/%d (sisa %d)", label, n_total, len(still), len(_belum()))
 
-    # Rung 1: llama (Cloudflare, gratis).
-    _run_rung(llama_translate, "llama", down_key="llama")
-    # Rung 2: Gemini, model per model (kuota per model terpisah).
+    _run_rung(llama_translate, "llama", down_key="llama",
+              chunk_size=int(globals().get("LLAMA_CHUNK", 40)))
     for _m in GEMINI_MODELS:
         _run_rung(lambda chunk, _m=_m: gemini_translate(chunk, _m), _m, down_key=_m)
-    # Rung 3: step (TipRouter, berbayar) — benteng terakhir.
     _run_rung(lambda chunk: tiprouter_translate(chunk, STEP_MODEL), "step", down_key="step")
 
     for s in segs:
@@ -1490,7 +1404,13 @@ def translate_segments(segs):
         zh = (s.get("text_zh") or "").strip()
         if zh:
             cand = _cache_get(zh)
-            # Jangan pernah menulis Mandarin ke text_id
+            tr = s.get("track") or "dialog"
+            if (cand == "__DROP__" or (cand and is_drop_translation(cand))) and can_drop_source_zh(zh, tr):
+                s["drop"] = True
+                s["text_id"] = ""
+                continue
+            if cand == "__DROP__" or is_drop_translation(cand):
+                cand = ""
             s["text_id"] = _clean_id(cand) if (cand and not has_mandarin(cand)) else ""
 
     done = sum(1 for s in segs if not s.get("drop") and s.get("text_id"))
@@ -1505,7 +1425,6 @@ def translate_segments(segs):
     return segs, failed_final
 
 
-# ───────────────────────── render ─────────────────────────
 def _sub_path(p):
     return (p.replace("\\", "/")
             .replace(":", "\\:")
@@ -1521,31 +1440,14 @@ def _ass_time(t):
     return f"{int(t // 3600)}:{int(t % 3600 // 60):02d}:{t % 60:05.2f}"
 
 
-def write_ass(segs, path, vw, vh, font_size, margin_v):
-    """ASS dengan PlayRes = ukuran video, supaya FontSize/MarginV presisi pixel.
-    libass men-scale force_style terhadap script 384x288 kalau pakai SRT langsung."""
-    header = (
-        "[Script Info]\nScriptType: v4.00+\n"
-        f"PlayResX: {vw}\nPlayResY: {vh}\nWrapStyle: 0\nScaledBorderAndShadow: yes\n\n"
-        "[V4+ Styles]\n"
-        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, "
-        "BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, "
-        "BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
-        f"Style: Default,{FONT_NAME},{font_size},&H00FFFFFF,&H00FFFFFF,&H00000000,&H64000000,"
-        f"-1,0,0,0,100,100,0,0,1,2,1,2,30,30,{margin_v},1\n\n"
-        "[Events]\n"
-        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+def write_ass(segs, path, vw, vh, font_size, margin_v, blur_mode="none", band=None):
+    content = build_ass_content(
+        segs, vw, vh, FONT_NAME, font_size, margin_v,
+        blur_mode=blur_mode, band=band,
+        sub_pos_mode=globals().get("SUB_POS_MODE", "below_zh"),
     )
-    lines = [header]
-    for s in segs:
-        txt = (s.get("text_id") or "").strip().replace("\r", "").replace("\n", "\\N")
-        if not txt:
-            continue
-        txt = txt.replace("{", "｛").replace("}", "｝")
-        lines.append(f"Dialogue: 0,{_ass_time(s['start'])},{_ass_time(s['end'])},Default,,0,0,0,,{txt}\n")
     with open(path, "w", encoding="utf-8") as f:
-        f.write("".join(lines))
-
+        f.write(content)
 
 
 def _pct(vals, q):
@@ -1558,11 +1460,9 @@ def _pct(vals, q):
 
 
 def compute_band(segs, vh):
-    """Band blur statis dari bbox teks, tahan outlier OCR.
-    Outlier (box sempit/tinggi karena deteksi rusak) dibuang, lalu y dipotong
-    p10-p90 supaya tidak melebar ke konten atas/bawah. x tetap full extent
-    (kalau dipotong, huruf Mandarin di baris terpanjang bisa lolos tanpa blur)."""
-    boxes = [s["bbox"] for s in segs if s.get("bbox")]
+    dialog_boxes = [s["bbox"] for s in segs
+                    if s.get("bbox") and (s.get("track") or "dialog") == "dialog"]
+    boxes = dialog_boxes or [s["bbox"] for s in segs if s.get("bbox")]
     if not boxes:
         return None
     mh = _pct([b[3] - b[1] for b in boxes], 50)
@@ -1592,23 +1492,15 @@ def _rect(b, vw, vh):
 
 
 def build_blur(segs, band, vw, vh, mode):
-    """Return (filter_complex_prefix, label_output) atau (None, None).
-    none: tanpa blur sama sekali (V0, default) — subtitle ID dibakar apa adanya.
-    static: satu rect fixed; ALWAYS_BLUR=True -> overlay selalu nyala (OCR miss aman),
-    False -> hanya pada window tiap segmen. dynamic: rect per segmen (paling presisi)."""
     if mode == "none":
         return None, None
 
     def blur(h):
-        # gblur: gumpalan halus, bukan kotak-kotak boxblur power 3 yang terlihat
-        # seperti awan abu-abu. Sigma = radius/2 -> 10 untuk band 118px: teks
-        # 45px sudah tidak terbaca, background masih kelihatan.
         s = max(2, min(BLUR_RADIUS, h // 2 - 1)) / 2
         return f"gblur=sigma={s:.1f}:steps=1"
 
     if mode == "dynamic":
         chain, cur = [], "[0:v]"
-        # tinggi fixed dari band (kalau ada) supaya tiap box tidak melebar vertikal
         fy = fh = None
         if band:
             _, fy, _, fh = _rect(band, vw, vh)
@@ -1648,9 +1540,6 @@ def build_blur(segs, band, vw, vh, mode):
 
 
 def run_ffmpeg(cmd, dur, tag, bar=None, stem=""):
-    """Jalankan ffmpeg (cmd sudah termasuk output), log progress tiap PROGRESS_PCT%.
-    Progress detail hanya ke file log; bar terminal diperbarui live lewat
-    postfix (episode, persen, detik)."""
     full = cmd[:-1] + ["-progress", "pipe:1", "-nostats", cmd[-1]]
     p = subprocess.Popen(full, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                          text=True, bufsize=1)
@@ -1675,9 +1564,6 @@ def run_ffmpeg(cmd, dur, tag, bar=None, stem=""):
 
 
 def _blur_mode_for(segs, mode):
-    """dynamic = 1 overlay ffmpeg per baris subtitle, jadi biayanya linear
-    dengan jumlah baris. Di atas DYNAMIC_MAX_BOX itu tidak realistis di CPU
-    (37 baris > 1 jam), jadi dipaksa static (1 overlay band)."""
     if mode == "dynamic" and len(segs) > DYNAMIC_MAX_BOX:
         log.warning("[blur] %d segmen > %d -> dynamic dipaksa static "
                     "(overlay per baris terlalu lambat)", len(segs), DYNAMIC_MAX_BOX)
@@ -1686,9 +1572,6 @@ def _blur_mode_for(segs, mode):
 
 
 def output_size(vw, vh):
-    """Ukuran output render: 720p (sisi panjang 1280, proporsional, genap)
-    kalau OUTPUT_720P dan input lebih besar; kalau tidak, None (= ukuran input).
-    Subtitle dibakar di resolusi input dulu, baru di-scale — proporsi teks tetap."""
     if not OUTPUT_720P:
         return None
     m = max(vw, vh)
@@ -1700,11 +1583,6 @@ def output_size(vw, vh):
 
 
 def subtitle_margin_v(mode, band, vw, vh, font_size):
-    """MarginV ASS: mode blur (static/dynamic) menaruh sub Indo di tengah
-    band Mandarin (blur menutupi teks aslinya, sub menggantikannya di
-    tempat yang sama); mode=none (V0, tanpa blur) menaruh sub di bawah
-    video (area subtitle umum) supaya tidak menimpa teks Mandarin yang
-    tetap terlihat (2026-11-28: margin_v=602 menimpa band 0.63-0.718)."""
     if mode == "none" or not band:
         return int(vh * 0.06)
     center_y = (band[1] + band[3]) / 2
@@ -1713,7 +1591,6 @@ def subtitle_margin_v(mode, band, vw, vh, font_size):
 
 def render_hardsub(vid_path, srt_path, out_mp4, segs, vw, vh, blur_mode=None,
                    bar=None, stem=""):
-    # None = baca global saat dipanggil (default arg statis tidak ikut --blur)
     blur_mode = _blur_mode_for(segs, blur_mode or BLUR_MODE)
     out_size = output_size(vw, vh)
     log.info("[render] ukuran output %s",
@@ -1728,7 +1605,7 @@ def render_hardsub(vid_path, srt_path, out_mp4, segs, vw, vh, blur_mode=None,
     margin_v = subtitle_margin_v(blur_mode, band, vw, vh, font_size)
 
     ass_path = os.path.join(WORK_DIR, os.path.splitext(os.path.basename(out_mp4))[0] + ".ass")
-    write_ass(segs, ass_path, vw, vh, font_size, margin_v)
+    write_ass(segs, ass_path, vw, vh, font_size, margin_v, blur_mode=blur_mode, band=band)
     log.info("[sub] %d baris font=%d margin_v=%d",
              sum(1 for s in segs if (s.get("text_id") or "").strip()), font_size, margin_v)
     sub = f"ass=filename='{_sub_path(ass_path)}'"
@@ -1739,7 +1616,6 @@ def render_hardsub(vid_path, srt_path, out_mp4, segs, vw, vh, blur_mode=None,
     else:
         blur_prefix, bg_label = build_blur(segs, band, vw, vh, blur_mode) if band else (None, None)
     if blur_prefix and bg_label:
-        # blur_prefix berakhir dengan bg_label (output overlay); chain ass di atasnya
         if out_size:
             fc = f"{blur_prefix};{bg_label}{sub}[v];[v]scale={out_size[0]}:{out_size[1]}[vout]"
             vmap = "[vout]"
@@ -1787,11 +1663,7 @@ def render_hardsub(vid_path, srt_path, out_mp4, segs, vw, vh, blur_mode=None,
     raise RuntimeError("semua encoder gagal")
 
 
-# ───────────────────────── pipeline ─────────────────────────
 def _hardsub_ok(path):
-    """MP4 dianggap jadi hanya kalau terbaca dan ada durasinya. Render yang
-    dibatalkan meninggalkan file beberapa puluh byte yang dulu dianggap
-    selesai (2026-11-28), sehingga render tidak pernah diulang."""
     return os.path.exists(path) and probe(path)[0] > 0
 
 
@@ -1815,28 +1687,21 @@ def process_episode(vid_path, render, bar=None):
                 payload = json.load(f)
         except Exception:
             payload = None
-        # Resume per episode: cek fingerprint konfigurasi. Kalau berubah,
-        # hasil lama tidak dipakai — episode diulang.
         if payload is not None and payload.get("fingerprint") != fingerprint():
             log.info("config berubah, ulang OCR: %s", stem)
             payload = None
         elif payload is not None:
             segs = payload.get("segments", [])
-            segs, _n_cards = drop_name_cards(segs)
-            if _n_cards:
-                log.info("kartu nama dibuang: %d", _n_cards)
+            if NAMECARD_MODE == "drop":
+                segs, _n_cards = drop_name_cards(segs)
+                if _n_cards:
+                    log.info("kartu nama dibuang: %d", _n_cards)
             log.info("pakai hasil OCR sebelumnya: %d segmen", len(segs))
 
-    # OCR + Whisper jalan paralel (thread). Yang sudah ada di cache dilewati.
     need_ocr = segs is None
     need_whisper = not (payload and payload.get("whisper_applied")
                         and payload.get("whisper_fingerprint") == _whisper_fingerprint())
     if not need_ocr and not need_whisper:
-        # Skip extract metode A (2026-11-30): OCR json + fusi Whisper sudah
-        # ada dengan fingerprint cocok -> tidak ada stage yang butuh frame,
-        # jadi decode ffmpeg (extract) dilewati. Perilaku ini sudah ada
-        # (parallel_ocr_whisper tidak dipanggil di bawah); baris ini
-        # membuatnya eksplisit di log, sejajar dengan skip extract notebook.
         log.info("[extract] %s: skip (ocr+whisper ada, config sama)", stem)
     dirty = False
     if need_ocr or need_whisper:
@@ -1871,8 +1736,6 @@ def process_episode(vid_path, render, bar=None):
             payload["whisper_fingerprint"] = _whisper_fingerprint()
             dirty = True
 
-    # Translate kalau ada segmen yang belum punya text_id (episode baru,
-    # atau segmen Whisper-only hasil fusi).
     if any(not (s.get("text_id") or "").strip() for s in segs):
         if bar is not None:
             bar.set_postfix_str(f"{stem} translate")
@@ -1888,6 +1751,7 @@ def process_episode(vid_path, render, bar=None):
         dirty = True
 
     if dirty:
+        segs = merge_consecutive_duplicate_id(segs)
         segs, _nstats = normalize_segments(segs)
         log.info("normalisasi: dipotong=%d dibuang=%d dibungkus=%d dipecah=%d",
                  _nstats["trimmed"], _nstats["dropped"], _nstats["wrapped"], _nstats["split"])
@@ -1926,7 +1790,7 @@ def process_episode(vid_path, render, bar=None):
 
 
 def merge_outputs(limit=0):
-    jsons = sorted(glob.glob(os.path.join(PER_EP_DIR, "*_ocr.json")), key=natural_key)
+    jsons = list_files_by_suffix(PER_EP_DIR, ("_ocr.json",))
     if limit:
         jsons = jsons[:limit]
     merged, chapters, offset = [], [], 0.0
@@ -1948,7 +1812,7 @@ def merge_outputs(limit=0):
 
 
 def merge_videos(limit=0):
-    vids = sorted(glob.glob(os.path.join(HARDSUB_DIR, "*_id_hardsub.mp4")), key=natural_key)
+    vids = list_files_by_suffix(HARDSUB_DIR, ("_id_hardsub.mp4",))
     if limit:
         vids = vids[:limit]
     if not vids:
@@ -1967,9 +1831,48 @@ def merge_videos(limit=0):
         log.warning("merge video gagal: %s", (r.stderr or "").strip()[-300:])
 
 
+def _load_local_env():
+    env_p = os.path.join(BASE_DIR, ".env")
+    if os.path.isfile(env_p):
+        try:
+            with open(env_p, encoding="utf-8") as f:
+                for raw_ln in f:
+                    ln = raw_ln.strip()
+                    if not ln or ln.startswith("#") or "=" not in ln:
+                        continue
+                    k, v = ln.split("=", 1)
+                    k = k.strip()
+                    v = v.strip().strip('"').strip("'")
+                    if k and v:
+                        os.environ.setdefault(k, v)
+        except OSError:
+            pass
+    if os.name == "nt":
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as reg:
+                for k in ("GEMINI_API_KEY", "CF_API_TOKEN", "CF_ACCOUNT_ID", "TIPROUTER_API_KEY", "HF_TOKEN"):
+                    if not os.environ.get(k):
+                        try:
+                            val, _ = winreg.QueryValueEx(reg, k)
+                            if val:
+                                os.environ[k] = str(val).strip()
+                        except OSError:
+                            continue
+        except Exception:
+            pass
+
+
 def main():
-    global BLUR_MODE
+    global BLUR_MODE, DRAMA_CONTEXT, GLOSSARY_NAMES, NAME_OVERRIDES, ROLE_WORDS, GLOSSARY_HASH, CF_ACCOUNT_ID, CF_API_URL
+    _load_local_env()
+    if not CF_API_URL:
+        CF_ACCOUNT_ID = (os.environ.get("CF_ACCOUNT_ID") or "").strip()
+        if CF_ACCOUNT_ID:
+            CF_API_URL = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/v1/chat/completions"
     ap = argparse.ArgumentParser(description="Suba local hardsub pipeline")
+    ap.add_argument("--drama", default=str(CFG.get("DRAMA_NAME") or "").strip(),
+                    help="nama subfolder drama di input/<drama> -> output/<drama>")
     ap.add_argument("--limit", type=int, default=0, help="proses maksimal N episode")
     ap.add_argument("--no-render", action="store_true", help="hanya OCR+translate+SRT")
     ap.add_argument("--no-merge", action="store_true", help="lewati merge akhir")
@@ -1995,16 +1898,48 @@ def main():
 
     BLUR_MODE = args.blur
 
+    _drama = (args.drama or "").strip()
+    if _drama:
+        _out_drama = os.path.join(BASE_DIR, "output", _drama)
+        _set_io_dirs(
+            os.path.join(BASE_DIR, "input", _drama),
+            _out_drama,
+            work_dir=os.path.join(_out_drama, "work"),
+        )
+    else:
+        _set_io_dirs(INPUT_DIR, OUTPUT_DIR)
+
     setup_logging()
     log.info("Suba local start | profil=%s | log=%s | input=%s", PROFILE, LOG_FILE, INPUT_DIR)
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         log.error("ffmpeg/ffprobe tidak ada di PATH"); return 1
+    _has_key = bool(
+        (os.environ.get("GEMINI_API_KEY") or "").strip()
+        or (os.environ.get("TIPROUTER_API_KEY") or "").strip()
+        or ((os.environ.get("CF_API_TOKEN") or "").strip() and (os.environ.get("CF_ACCOUNT_ID") or "").strip())
+    )
+    if not _has_key:
+        _msg = "Tidak ada API key translate (GEMINI_API_KEY / CF_API_TOKEN+CF_ACCOUNT_ID / TIPROUTER_API_KEY) di env, .env, atau User env Windows."
+        log.error(_msg)
+        print(f"error: {_msg}", flush=True)
+        return 1
 
-    exts = (".mp4", ".mkv", ".webm", ".mov", ".avi")
-    videos = sorted([p for p in glob.glob(os.path.join(INPUT_DIR, "*"))
-                     if p.lower().endswith(exts)], key=natural_key)
-    if MAX_EPISODES:
-        videos = videos[:MAX_EPISODES]
+    _ctx, _chash = load_or_build_drama_context(
+        INPUT_DIR,
+        OUTPUT_DIR,
+        glossary_file=GLOSSARY_FILE,
+        gemini_key=(os.environ.get("GEMINI_API_KEY") or "").strip(),
+        auto_extract=True,
+        log_fn=lambda m: log.info("%s", m),
+    )
+    if any(_ctx.get(k) for k in ("title_zh", "title_id", "synopsis", "names", "characters")):
+        DRAMA_CONTEXT = _ctx
+        GLOSSARY_NAMES = dict(_ctx.get("names") or {})
+        NAME_OVERRIDES = dict(_ctx.get("overrides") or {})
+        ROLE_WORDS = tuple(_ctx.get("role_words") or _DEFAULT_ROLE_WORDS)
+        GLOSSARY_HASH = _chash
+
+    videos = list_episode_videos(INPUT_DIR, max_episodes=MAX_EPISODES or None)
     if args.limit:
         videos = videos[:args.limit]
     if not videos:
@@ -2017,9 +1952,6 @@ def main():
     results = []
     t_all = time.time()
     done_video_sec, done_wall = 0.0, 0.0
-    # Bar episode (tqdm.auto: terminal lokal -> tqdm standar ke stderr,
-    # tidak masuk file log; Colab tidak pakai jalur ini). Postfix menunjukkan
-    # episode yang sedang diproses.
     _ep_bar = tqdm(enumerate(videos, 1), desc="[episode]", total=len(videos))
     for i, vid in _ep_bar:
         _ep_bar.set_postfix(ep=os.path.basename(vid))
