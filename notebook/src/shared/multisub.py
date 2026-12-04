@@ -16,6 +16,10 @@ _KEEP_ACRONYMS = frozenset({
     "CEO", "VIP", "DNA", "APP", "ICU", "KTV", "TV", "OK", "NO", "AI",
     "HR", "PR", "VP", "IT", "IP", "DJ", "MC", "PK", "VS",
 })
+_UNIT_ALLOW = frozenset({
+    "USD", "RMB", "CNY", "EUR", "GBP", "JPY", "IDR", "VIP", "CEO",
+    "KM", "KG", "ML", "AM", "PM", "GB", "MB", "TB",
+})
 _LEAD_NOISE_RE = re.compile(r"^([A-Z]{1,2}|[A-Z]{4,})\s+(?=[\u4e00-\u9fff])")
 _TRAIL_NOISE_RE = re.compile(
     r"(?<=[\u4e00-\u9fff。！？?!…])\s+([0-9]|[A-Z]{1,2}|[A-Z]{4,}(?:\s+[A-Z]{2,})*)$"
@@ -28,6 +32,34 @@ _VALID_1CHAR_ZH = frozenset(
 def is_unverified_single_char_noise(text):
     s = str(text or "").strip()
     return len(s) == 1 and bool(_CJK_RE.match(s)) and s not in _VALID_1CHAR_ZH
+
+
+def is_flash_gibberish(text, dur):
+    s = str(text or "").strip()
+    return float(dur or 0.0) <= 0.45 and len(_CJK_RE.findall(s)) >= 18
+
+
+def _join_horiz_group_text(items):
+    if not items:
+        return ""
+    out = items[0]["text"]
+    prev_box = items[0]["bbox"]
+    for it in items[1:]:
+        cur_txt = it["text"]
+        cur_box = it["bbox"]
+        if not cur_txt:
+            continue
+        if out and _CJK_RE.search(out[-1]) and _CJK_RE.search(cur_txt[0]):
+            if cur_box[0] < prev_box[2] + 0.004:
+                if out[-1] == cur_txt[0]:
+                    cur_txt = cur_txt[1:]
+                out += cur_txt
+            else:
+                out += " " + cur_txt
+        else:
+            out += " " + cur_txt
+        prev_box = cur_box
+    return out.strip()
 
 
 def _clamp01(v):
@@ -89,7 +121,8 @@ def cluster_frame_detections(txts, scores, boxes, up, cw, ch, roi,
     scores_seq = scores if scores is not None else ()
     for t, s, b in zip(txts, scores_seq, boxes):
         txt = str(t or "").strip()
-        if not txt or float(s) < float(min_conf):
+        sc = float(s)
+        if not txt or sc < float(min_conf):
             continue
         is_card = _check_name_card_det(txt, b, up, cw, ch, roi, role_words)
         if is_card and namecard_mode == "drop":
@@ -98,6 +131,7 @@ def cluster_frame_detections(txts, scores, boxes, up, cw, ch, roi,
         item = {
             "text": txt,
             "bbox": bbox,
+            "conf": sc,
             "yc": (bbox[1] + bbox[3]) / 2.0,
             "h": bbox[3] - bbox[1],
         }
@@ -127,9 +161,10 @@ def cluster_frame_detections(txts, scores, boxes, up, cw, ch, roi,
         for g in groups:
             g.sort(key=lambda it: (it["bbox"][0], it["bbox"][1]))
             clusters.append({
-                "text": " ".join(it["text"] for it in g),
+                "text": _join_horiz_group_text(g),
                 "bbox": _merge_norm_boxes([it["bbox"] for it in g]),
                 "kind": "horiz",
+                "conf": round(sum(it["conf"] for it in g) / len(g), 4),
             })
 
     if card_items:
@@ -156,6 +191,7 @@ def cluster_frame_detections(txts, scores, boxes, up, cw, ch, roi,
                 "text": " ".join(it["text"] for it in cg),
                 "bbox": _merge_norm_boxes([it["bbox"] for it in cg]),
                 "kind": "namecard",
+                "conf": round(sum(it["conf"] for it in cg) / len(cg), 4),
             })
 
     clusters.sort(key=lambda cl: ((cl["bbox"][1] if cl["bbox"] else 1.0),
@@ -163,20 +199,44 @@ def cluster_frame_detections(txts, scores, boxes, up, cw, ch, roi,
     return clusters
 
 
-def track_chunk_clusters(parsed_frames, start, dur, fps, min_dur=0.35):
+def _fuzzy_zh_sim(a, b):
+    if a == b:
+        return 1.0
+    fn = globals().get("zh_match_score")
+    if not callable(fn):
+        try:
+            from shared.zh_norm import zh_match_score as fn
+        except Exception:
+            try:
+                from zh_norm import zh_match_score as fn
+            except Exception:
+                import difflib
+                return difflib.SequenceMatcher(None, a, b).ratio()
+    return min(float(fn(a, b)), float(fn(b, a)))
+
+
+def track_chunk_clusters_v3(parsed_frames, start, dur, fps, min_dur=0.35, fuzzy_min=0.85):
     active = []
     finished = []
+    fmin = float(fuzzy_min)
+
+    def _majority_text(variants):
+        return max(variants.items(), key=lambda kv: (kv[1], len(kv[0])))[0]
 
     def _finalize(slot, end_t):
-        if not slot["text"] or (end_t - slot["start"]) < float(min_dur):
+        best_txt = _majority_text(slot["variants"]) if slot.get("variants") else slot["text"]
+        if not best_txt or (end_t - slot["start"]) < float(min_dur):
             return
-        finished.append({
+        seg = {
             "start": round(slot["start"], 3),
             "end": round(end_t, 3),
-            "text_zh": slot["text"],
+            "text_zh": best_txt,
             "bbox": _merge_norm_boxes(slot["boxes"]),
             "kind": slot["kind"],
-        })
+        }
+        if slot.get("confs"):
+            seg["conf"] = round(sum(slot["confs"]) / len(slot["confs"]), 4)
+        finished.append(seg)
 
     for idx, frame_clusters in enumerate(parsed_frames):
         t = float(start) + idx / float(fps)
@@ -187,6 +247,7 @@ def track_chunk_clusters(parsed_frames, start, dur, fps, min_dur=0.35):
             txt = (cl.get("text") or "").strip()
             box = cl.get("bbox")
             kind = cl.get("kind") or "horiz"
+            conf = cl.get("conf")
             if not txt or not box:
                 continue
             cl_yc = (float(box[1]) + float(box[3])) / 2.0
@@ -203,19 +264,38 @@ def track_chunk_clusters(parsed_frames, start, dur, fps, min_dur=0.35):
             if best_si is not None:
                 matched_slots.add(best_si)
                 slot = active[best_si]
-                if slot["text"] == txt:
+                matched_text = (slot["text"] == txt) or (
+                    fmin < 1.0 and _fuzzy_zh_sim(slot["text"], txt) >= fmin
+                )
+                if matched_text:
+                    slot["variants"][txt] += 1
+                    slot["text"] = _majority_text(slot["variants"])
                     slot["boxes"].append(box)
+                    if conf is not None:
+                        slot["confs"].append(float(conf))
                     n = len(slot["boxes"])
                     slot["yc"] = ((slot["yc"] * (n - 1)) + cl_yc) / n
                     next_active.append(slot)
                 else:
                     _finalize(slot, t)
                     next_active.append({
-                        "text": txt, "start": t, "boxes": [box], "kind": kind, "yc": cl_yc,
+                        "text": txt,
+                        "variants": Counter({txt: 1}),
+                        "confs": [float(conf)] if conf is not None else [],
+                        "start": t,
+                        "boxes": [box],
+                        "kind": kind,
+                        "yc": cl_yc,
                     })
             else:
                 next_active.append({
-                    "text": txt, "start": t, "boxes": [box], "kind": kind, "yc": cl_yc,
+                    "text": txt,
+                    "variants": Counter({txt: 1}),
+                    "confs": [float(conf)] if conf is not None else [],
+                    "start": t,
+                    "boxes": [box],
+                    "kind": kind,
+                    "yc": cl_yc,
                 })
 
         for si, slot in enumerate(active):
@@ -229,6 +309,12 @@ def track_chunk_clusters(parsed_frames, start, dur, fps, min_dur=0.35):
 
     finished.sort(key=lambda s: (float(s["start"]), float(s["end"])))
     return finished
+
+
+def track_chunk_clusters(parsed_frames, start, dur, fps, min_dur=0.35, fuzzy_min=1.0):
+    return track_chunk_clusters_v3(
+        parsed_frames, start, dur, fps, min_dur=min_dur, fuzzy_min=fuzzy_min
+    )
 
 
 def detect_dialog_band(segs, dialog_band_override=None):
@@ -320,7 +406,8 @@ def classify_episode_tracks(segs, dialog_band_override=None, multi_subtitle=Fals
                     dropped_bg += 1
                     continue
             cleaned = clean_dialog_ocr_text(txt)
-            if not cleaned:
+            dur = max(0.0, float(item.get("end", 0.0)) - float(item.get("start", 0.0)))
+            if not cleaned or is_unverified_single_char_noise(cleaned) or is_flash_gibberish(cleaned, dur):
                 dropped_bg += 1
                 continue
             item["text_zh"] = cleaned
@@ -375,7 +462,7 @@ def classify_episode_tracks(segs, dialog_band_override=None, multi_subtitle=Fals
 
         if in_dialog:
             cleaned = clean_dialog_ocr_text(txt)
-            if not cleaned:
+            if not cleaned or is_unverified_single_char_noise(cleaned) or is_flash_gibberish(cleaned, dur):
                 dropped_bg += 1
                 continue
             item["text_zh"] = cleaned
@@ -443,15 +530,27 @@ def is_latin_ocr_noise(text):
     s = str(text or "").strip()
     if not s:
         return True
-    if re.search(r"[A-Z]{2,}:[A-Z0-9]{3,}", s):
+    if re.search(r"[A-Z]{2,}[:\-][A-Z0-9]{3,}", s):
+        return True
+    if re.search(r"[A-Z0-9]{2,}&[A-Z0-9]+", s):
         return True
     if re.fullmatch(r"[A-Z]{2,}[0-9]{3,}", s):
         return True
     if re.fullmatch(r"[A-Z][0-9]{3,}", s):
         return True
-    if re.fullmatch(r"[A-Z]{6,}", s) and (
-        re.search(r"[BCDFGHJKLMNPQRSTVWXYZ]{4,}", s)
-        or re.search(r"[BCDFGHJKLMNPQRSTVWXYZ]{2,}$", s)
+    m_num = re.fullmatch(r"\d+\s+([A-Z]{2,5})", s)
+    if m_num:
+        return m_num.group(1) not in _UNIT_ALLOW
+    if re.fullmatch(r"[A-Z]{4,}", s) and s not in _KEEP_ACRONYMS:
+        return True
+    if re.fullmatch(r"[A-Z]\s+[A-Z]{4,}", s):
+        return True
+    if (
+        len(s) >= 6
+        and re.search(r"[A-Z]", s)
+        and not re.search(r"[a-z]", s)
+        and not s.endswith((".", "!", "?"))
+        and len(s.split()) >= 2
     ):
         return True
     single_letters = [t for t in s.split() if len(t) == 1 and t.isalpha()]

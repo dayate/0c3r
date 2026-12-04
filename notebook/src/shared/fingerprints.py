@@ -16,6 +16,12 @@ def ocr_fingerprint():
         "dialog_band": list(globals().get("DIALOG_BAND")) if globals().get("DIALOG_BAND") else None,
         "overlay_roi": list(globals().get("OVERLAY_ROI")) if globals().get("OVERLAY_ROI") else None,
         "dialog_band_strict": 2,
+        "track_fuzzy_min": float(globals().get("TRACK_FUZZY_MIN", 0.85)),
+        "native_crop_v3": 1,
+        "coarse_stride": int(globals().get("OCR_COARSE_STRIDE", 1)),
+        "ocr_model_version": str(globals().get("OCR_MODEL_VERSION", "") or ""),
+        "v31_opt": 1,
+        "det_limit": "max:960",
     }
 
 

@@ -1297,11 +1297,11 @@ def translate_segments(segs):
         cached = _cache_get(zh) if zh else None
         if not zh:
             s["text_id"] = ""
-        elif cached == "__DROP__" and can_drop_source_zh(zh, tr):
+        elif cached == "__DROP_CONFIRMED__" or (cached == "__DROP__" and can_drop_source_zh(zh, tr)):
             s["text_id"] = ""
             s["drop"] = True
             n_noise += 1
-        elif cached is not None and cached != "__DROP__":
+        elif cached is not None and cached not in ("__DROP__", "__DROP_CONFIRMED__"):
             s["text_id"] = cached
         elif not has_mandarin(zh):
             inti = re.sub(r"[^0-9A-Za-z]", "", zh)
@@ -1325,6 +1325,17 @@ def translate_segments(segs):
     uniq = list(dict.fromkeys(todo))
     stats = {"llama": 0, "gemini-3.5-flash-lite": 0, "gemini-3.1-flash-lite": 0,
              "gemini-flash-lite-latest": 0, "step": 0}
+    drop_votes = {}
+    _cand_provs = []
+    _cf_tok = (os.environ.get("CF_API_TOKEN") or "").strip()
+    _cf_acc = (os.environ.get("CF_ACCOUNT_ID") or "").strip()
+    if _cf_tok and (CF_API_URL or _cf_acc):
+        _cand_provs.append("llama")
+    if (os.environ.get("GEMINI_API_KEY") or "").strip():
+        _cand_provs.extend(GEMINI_MODELS)
+    if (os.environ.get("TIPROUTER_API_KEY") or "").strip():
+        _cand_provs.append("step")
+    active_providers = len(_cand_provs) if _cand_provs else 2
 
     def _can_drop_zh(zh):
         return all(can_drop_source_zh(zh, tr) for tr in zh_tracks.get(zh, ("dialog",)))
@@ -1334,6 +1345,7 @@ def translate_segments(segs):
 
     def _simpan(chunk, out, prov):
         n = 0
+        need_votes = 1 if active_providers <= 1 else 2
         for zh, id_ in zip(chunk, out):
             if is_llm_meta_comment(id_):
                 continue
@@ -1344,6 +1356,15 @@ def translate_segments(segs):
                     stats[prov] += 1
                     _cache_prov[ck] = prov
                     n += 1
+                else:
+                    voters = drop_votes.setdefault(zh, set())
+                    voters.add(prov)
+                    if len(voters) >= need_votes:
+                        ck = _cache_key(zh)
+                        _cache[ck] = "__DROP_CONFIRMED__"
+                        stats[prov] += 1
+                        _cache_prov[ck] = prov
+                        n += 1
             elif id_ and id_ != zh and not has_mandarin(id_):
                 ck = _cache_key(zh)
                 _cache[ck] = id_
@@ -1356,7 +1377,7 @@ def translate_segments(segs):
         out_u = []
         for zh in uniq:
             c = _cache_get(zh)
-            if c is None or (c == "__DROP__" and not _can_drop_zh(zh)) or (c != "__DROP__" and has_mandarin(c or zh)):
+            if c is None or (c == "__DROP__" and not _can_drop_zh(zh)) or (c not in ("__DROP__", "__DROP_CONFIRMED__") and has_mandarin(c or zh)):
                 out_u.append(zh)
         return out_u
 
@@ -1405,11 +1426,11 @@ def translate_segments(segs):
         if zh:
             cand = _cache_get(zh)
             tr = s.get("track") or "dialog"
-            if (cand == "__DROP__" or (cand and is_drop_translation(cand))) and can_drop_source_zh(zh, tr):
+            if cand == "__DROP_CONFIRMED__" or ((cand == "__DROP__" or (cand and is_drop_translation(cand))) and can_drop_source_zh(zh, tr)):
                 s["drop"] = True
                 s["text_id"] = ""
                 continue
-            if cand == "__DROP__" or is_drop_translation(cand):
+            if cand in ("__DROP__", "__DROP_CONFIRMED__") or is_drop_translation(cand):
                 cand = ""
             s["text_id"] = _clean_id(cand) if (cand and not has_mandarin(cand)) else ""
 

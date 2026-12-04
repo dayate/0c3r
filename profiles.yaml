@@ -1,104 +1,95 @@
-# Suba — profil per device (2026-11-27).
-# Satu kode, setting per device. Jangan fork pipeline per device: logika
-# dobel itu yang bikin lokal vs notebook kemarin gampang drift.
-#
-# Cara pakai:
-#   - Notebook Colab/Kaggle: pilih PROFILE di cell konfigurasi, atau
-#     generate notebook-nya dengan: python3 notebook/build_colab_nb.py --profile kaggle
-#   - Lokal: python local_pipeline.py --profile pc   (default: pc)
-#   - suba_config.json tetap bisa menimpa nilai profil (tulis key yang sama).
-#
-# Urutan menang: defaults di bawah <- profil <- suba_config.json.
-# Nilai yang tidak ditulis di profil diambil dari defaults.
-# Ganti profil = fingerprint berubah = cache/checkpoint lama tidak dipakai
-# (benar: setting beda, hasil lama tidak boleh dipakai ulang).
-#
-# Termux SENGAJA tidak ada di sini: CPU HP (Helio G88, 2 core A75) terlalu
-# lambat buat pipeline ini (episode 158 dtk ~20-35 menit, video 170 menit
-# puluhan jam) dan rawan OOM di varian RAM 4 GB. Kalau tetap mau coba,
-# pakai profil pc di proot Ubuntu — tapi tidak direkomendasikan.
-
 defaults:
   platform: local
-  mount_drive: false      # true: cell mount Google Drive (hanya colab)
-  install_cublas: false   # true: pip install nvidia-cublas/cudnn (hanya colab)
-  # Mesin OCR per profil (2026-11-27, hasil tes GPU 8,4x):
-  #   rapidocr3-gpu = RapidOCR 3.x + onnxruntime-gpu (PP-OCRv6), colab/kaggle.
-  #   rapidocr1-cpu = rapidocr-onnxruntime 1.2.3 CPU, pc/vm/instabox (tanpa GPU).
-  # 3.x di CPU malah lebih lambat dari 1.2.3 (5,25 vs 2,9 dtk/frame), jadi
-  # 3.x hanya dipakai kalau ada GPU. ocr_engine ikut fingerprint: ganti
-  # engine = checkpoint OCR lama tidak dipakai ulang.
+  mount_drive: false
+  install_cublas: false
   ocr_engine: rapidocr1-cpu
   max_width: 1080
   batch_size: 8
   min_dur: 0.35
-  blur_mode: none         # default V0 sejak 2026-11-28 (keputusan operator)
+  upscale: 1
+  text_gate: false
+  frame_dedupe_threshold: 1.8
+  track_fuzzy_min: 0.85
+  whisper_enabled: false
+  auto_probe_roi: true
+  auto_glossary: true
+  translate_mode: episode
+  translate_on_err: continue
+  enable_funasr_verify: false
+  ocr_workers: 1
+  ocr_coarse_stride: 1
+  ocr_window_frames: 60
+  ocr_hwaccel: false
+  ocr_model_version: ""
+  llama_chunk: 60
+  blur_mode: none
   blur_radius: 20
   blur_time_pad: 0.4
   always_blur: true
-  crf: 26                 # 26 = ~28% lebih kecil dari 23 (diukur lokal); 23 = kualitas lama
+  crf: 26
   video_codec: hevc
   nvenc_cq: null
+  nvenc_maxrate_factor: 1.8
+  nvenc_min_maxrate: 900000
   bitrate_factor: 0
   ocr_resize_filter: lanczos
-  # PARALLEL_OCR_WHISPER: di Colab T4 (2 vCPU) terukur paralel 55,0 vs berurutan 58,0 dtk/mnt
-  # (Whisper GPU hanya 8,6 dtk/mnt, tersembunyi di balik OCR — lihat docs/PERFORMANCE.md).
-  parallel_ocr_whisper: true
+  parallel_ocr_whisper: false
 
 profiles:
   colab:
     platform: colab
-    note: "Gratis, T4 GPU, 2 vCPU, ~13 GB RAM. Jalur utama."
+    note: "Gratis, T4 GPU, 2 vCPU, ~13 GB RAM. Jalur utama V3."
     mount_drive: true
     install_cublas: true
     ocr_engine: rapidocr3-gpu
     episodes_dir: /content/drive/MyDrive/duanju/input
     base_out_dir: /content/drive/MyDrive/duanju/output
-    # Scratch di disk lokal (BUKAN Drive): salinan episode + frame extract.
     local_dir: /content/suba_local
-    # fps 1,0 (akurasi OCR diprioritaskan di atas waktu proses, keputusan
-    # 2026-11-29 — dulu 0,5 fps sejak 2026-11-28, D8 ditutup) + Whisper
-    # large-v3-turbo beam 5 (kembali ke pra-D8; lokal tetap small).
-    fps: 1.0
-    roi: [0.05, 0.55, 0.95, 0.93]
+    fps: 2.5
+    roi: [0.05, 0.50, 0.95, 0.95]
     min_conf: 0.55
-    upscale: 3
+    upscale: 1
+    text_gate: false
+    whisper_enabled: false
+    parallel_ocr_whisper: false
+    ocr_workers: 1
     whisper_model: large-v3-turbo
     whisper_beam: 5
 
   kaggle:
     platform: kaggle
-    note: "Gratis, T4x2 GPU, 4 CPU, ~29 GB RAM. 30 GPU-jam/minggu, output maks ~20 GB."
+    note: "Gratis, T4x2 GPU (paralel), 4 CPU, ~29 GB RAM. 30 GPU-jam/minggu, output maks ~20 GB."
     ocr_engine: rapidocr3-gpu
     episodes_dir: /kaggle/input/duanju-episodes
     base_out_dir: /kaggle/working/suba_hardsub
-    # Scratch di disk lokal (/kaggle/input juga mount): salinan episode + frame.
     local_dir: /kaggle/working/suba_local
-    # fps 1,0 (akurasi OCR diprioritaskan, keputusan 2026-11-29);
-    # Whisper tetap small beam 1 (hanya Colab yang kembali large-turbo).
-    fps: 1.0
-    roi: [0.05, 0.55, 0.95, 0.93]
+    fps: 2.5
+    roi: [0.05, 0.50, 0.95, 0.95]
     min_conf: 0.55
-    upscale: 3
+    upscale: 1
+    text_gate: false
+    whisper_enabled: false
+    parallel_ocr_whisper: false
+    ocr_workers: 2
     whisper_model: small
     whisper_beam: 1
 
   pc:
     platform: local
-    note: "PC lokal (i5-3550, tanpa GPU). OCR 1,0 fps + Whisper small, jalan paralel."
+    note: "PC lokal (i5-3550, tanpa GPU). V3 OCR murni 2.5 fps."
     episodes_dir: input
     base_out_dir: output
-    fps: 1.0
-    roi: [0.05, 0.55, 0.95, 0.93]
+    fps: 2.5
+    roi: [0.05, 0.50, 0.95, 0.95]
     min_conf: 0.55
-    upscale: 3
+    upscale: 1
+    text_gate: false
+    whisper_enabled: false
+    parallel_ocr_whisper: false
+    ocr_workers: 1
     whisper_model: small
     whisper_beam: 1
-    # none = tanpa blur, sub Indo dibakar di bawah video (MarginV 115 = 6% x 1920),
-    # sama persis dengan versi Colab (2026-11-29). static/dynamic masih ada kalau perlu.
-    # Catatan lama: dynamic = 1 overlay ffmpeg per baris, 37 baris > 1 jam di i5-3550.
     blur_mode: none
-    # 26 = ~16,6 MB per episode 158 dtk (CRF 23 = 23 MB, 28 = 13,4 MB).
     crf: 26
 
   vm:

@@ -1,6 +1,4 @@
-!pip install -q rapidocr faster-whisper matplotlib hf-xet tqdm
-import os as _os
-_os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
+!pip install -q rapidocr pyyaml Pillow numpy tqdm
 import glob
 _cuda_dirs = sorted(glob.glob('/usr/local/cuda-*/'))
 _cuda13 = any('cuda-13' in d for d in _cuda_dirs)

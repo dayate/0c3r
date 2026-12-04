@@ -85,8 +85,8 @@ def main():
 
     profiles = load_profiles()
     prof = profiles[args.profile]
-    out_name = ("colab-suba-hardsub-v2.ipynb" if args.profile == "colab"
-                else "kaggle-suba-hardsub-v2.ipynb")
+    out_name = ("colab-suba-hardsub-v3.ipynb" if args.profile == "colab"
+                else "kaggle-suba-hardsub-v3.ipynb")
     out = args.out or os.path.join(HERE, out_name)
 
     profiles_src = (
@@ -114,8 +114,8 @@ def main():
             "  contoh: `/kaggle/input/duanju-episodes`.\n"
             "- Output + checkpoint ada di `/kaggle/working/suba_hardsub` (maks ~20 GB,\n"
             "  unduh sebelum session berakhir — mesin Kaggle itu ephemeral).\n"
-            "- Nyalakan **Internet On** (Settings) supaya model Whisper bisa di-download\n"
-            "  dari HuggingFace dan API translate/LLM bisa dijangkau."
+            "- Nyalakan **Internet On** (Settings) supaya API translate/LLM bisa dijangkau\n"
+            "  dan 2x T4 bisa memproses OCR cepat V3 secara paralel."
         )
         setup_code = code("cell_00b_install_kaggle.py")
 
@@ -139,13 +139,15 @@ def main():
         c(setup_code),
         c("## 2 — Konfigurasi Drama (Edit Baris Atas)", "md"),
         c(config),
-        c("## 3 — Run Pipeline Auto (Log → Preflight → Extract → OCR+Whisper → Translate)", "md"),
+        c("## 3 — Kalibrasi Konteks & ROI (Cek Preview & Pinyin)", "md"),
+        c(code("cell_02c_calibrate.py")),
+        c("## 4 — Run Pipeline Auto (Log → Preflight → Extract → OCR Cepat V3 → Translate per Episode)", "md"),
         c(auto_pipeline_code),
-        c("## 4 — Render Hardsub Video", "md"),
+        c("## 5 — Render Hardsub Video", "md"),
         c(code("cell_07_render.py")),
-        c("## 5 — Merge Seluruh Subtitle (.SRT) Lengkap", "md"),
+        c("## 6 — Merge Seluruh Subtitle (.SRT) Lengkap", "md"),
         c(code("cell_08_merge_srt.py")),
-        c("## 6 — Merge Seluruh Video Hardsub Jadi 1 File Utuh (Opsional)", "md"),
+        c("## 7 — Merge Seluruh Video Hardsub Jadi 1 File Utuh (Opsional)", "md"),
         c(code("cell_09_merge_vid.py")),
     ]
 

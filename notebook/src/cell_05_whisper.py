@@ -35,6 +35,7 @@ DROP_REPEAT_ASR = 3
 # @include zh_norm.py
 # @include drama_context.py
 # @include fingerprints.py
+# @include funasr_verify.py
 
 _whisper_fingerprint = whisper_fingerprint
 
@@ -595,25 +596,59 @@ def whisper_episode(vid_path, i=None, total=None, bar=None):
 
 
 videos = list_episode_videos(EPISODES_DIR, MAX_EPISODES)
-dlog(f"[whisper] {len(videos)} episode (maks {MAX_EPISODES}) | model {WHISPER_MODEL}")
+if globals().get("WHISPER_ENABLED", False):
+    dlog(f"[whisper] {len(videos)} episode (maks {MAX_EPISODES}) | model {WHISPER_MODEL}")
 
-_t_wh0 = time.time()
-_st_ref = globals().get("STAGE_TIMES") if isinstance(globals().get("STAGE_TIMES"), dict) else None
-_fusi0 = float(_st_ref.get("fusi", 0.0)) if _st_ref is not None else 0.0
-_rs0 = float(_st_ref.get("rescan", 0.0)) if _st_ref is not None else 0.0
-_n_wh_proc = 0
-_n_wh_skip = 0
-_wh_bar = tqdm(videos, desc="[whisper]", total=len(videos))
-for i, vid_path in enumerate(_wh_bar, 1):
-    _wh_bar.set_postfix_str(os.path.basename(vid_path))
-    if whisper_episode(vid_path, i, len(videos), bar=_wh_bar):
-        _n_wh_proc += 1
-    else:
-        _n_wh_skip += 1
+    _t_wh0 = time.time()
+    _st_ref = globals().get("STAGE_TIMES") if isinstance(globals().get("STAGE_TIMES"), dict) else None
+    _fusi0 = float(_st_ref.get("fusi", 0.0)) if _st_ref is not None else 0.0
+    _rs0 = float(_st_ref.get("rescan", 0.0)) if _st_ref is not None else 0.0
+    _n_wh_proc = 0
+    _n_wh_skip = 0
+    _wh_bar = tqdm(videos, desc="[whisper]", total=len(videos))
+    for i, vid_path in enumerate(_wh_bar, 1):
+        _wh_bar.set_postfix_str(os.path.basename(vid_path))
+        if whisper_episode(vid_path, i, len(videos), bar=_wh_bar):
+            _n_wh_proc += 1
+        else:
+            _n_wh_skip += 1
 
-_dt_wh = time.time() - _t_wh0
-if _st_ref is not None:
-    _d_fusi = float(_st_ref.get("fusi", 0.0)) - _fusi0
-    _d_rs = float(_st_ref.get("rescan", 0.0)) - _rs0
-    _st_ref["whisper"] = max(0.0, _dt_wh - _d_fusi - _d_rs)
-print(f"[whisper] selesai: {_n_wh_proc} diproses, {_n_wh_skip} dilewati, {_dt_wh:.1f} dtk", flush=True)
+    _dt_wh = time.time() - _t_wh0
+    if _st_ref is not None:
+        _d_fusi = float(_st_ref.get("fusi", 0.0)) - _fusi0
+        _d_rs = float(_st_ref.get("rescan", 0.0)) - _rs0
+        _st_ref["whisper"] = max(0.0, _dt_wh - _d_fusi - _d_rs)
+    print(f"[whisper] selesai: {_n_wh_proc} diproses, {_n_wh_skip} dilewati, {_dt_wh:.1f} dtk", flush=True)
+elif globals().get("ENABLE_FUNASR_VERIFY", False):
+    _n_fa_proc = 0
+    _n_fa_skip = 0
+    _t_fa0 = time.time()
+    _fa_bar = tqdm(videos, desc="[funasr]", total=len(videos))
+    for vid_path in _fa_bar:
+        stem = os.path.splitext(os.path.basename(vid_path))[0]
+        ep_json = os.path.join(PER_EP_DIR, f"{stem}_ocr.json")
+        if not os.path.exists(ep_json):
+            _n_fa_skip += 1
+            continue
+        with open(ep_json, encoding="utf-8") as f:
+            payload = json.load(f)
+        if payload.get("funasr_applied"):
+            _n_fa_skip += 1
+            continue
+        dur = float(payload.get("duration") or probe(vid_path)[0])
+        new_segs, _fastats = verify_episode_funasr(
+            resolve_video_path(vid_path),
+            payload.get("segments", []),
+            dur,
+            drama_context=globals().get("DRAMA_CONTEXT"),
+            log_fn=dlog,
+        )
+        payload["segments"] = new_segs
+        payload["funasr_applied"] = True
+        write_json_atomic(ep_json, payload)
+        write_srt(new_segs, os.path.join(PER_EP_DIR, f"{stem}_zh.srt"), "text_zh")
+        _n_fa_proc += 1
+    print(f"[funasr] selesai: {_n_fa_proc} diverifikasi, {_n_fa_skip} dilewati, {time.time() - _t_fa0:.1f} dtk", flush=True)
+else:
+    dlog("[whisper] dilewati (V3 pure OCR: WHISPER_ENABLED=False, ENABLE_FUNASR_VERIFY=False)")
+    print("[whisper] dilewati (mode V3 OCR murni)", flush=True)

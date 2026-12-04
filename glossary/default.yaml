@@ -1,5 +1,3 @@
-# Glosarium bawaan (aman untuk semua drama).
-# Untuk drama tertentu, salin dan isi bagian names/overrides lalu set GLOSSARY_FILE.
 names: {}
 overrides:
   闺蜜: sahabat
@@ -11,4 +9,3 @@ role_words:
   - "集团"
   - "董事"
   - "总裁夫人"
-

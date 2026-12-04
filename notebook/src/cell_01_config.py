@@ -29,23 +29,39 @@ PROFILES = {}  # __PROFILES_JSON__
 DRAMA_CONTEXT = {}
 LOCAL_DIR = "/content/suba_local"
 
-FPS = 1.0
+FPS = 2.5
 OCR_ENGINE = "rapidocr3-gpu"
-ROI = (0.05, 0.55, 0.95, 0.93)
+WIDE_ROI = (0.05, 0.50, 0.95, 0.95)
+ROI = (0.05, 0.50, 0.95, 0.95)
 MIN_CONF = 0.55
-UPSCALE = 3
+UPSCALE = 1
 OCR_RESIZE_FILTER = "lanczos"
 MAX_WIDTH = 1080
 BATCH_SIZE = 8
 MIN_DUR = 0.35
-TEXT_GATE = True
+TEXT_GATE = False
 TEXT_GATE_MIN_BRIGHT = 0.05
-FRAME_DEDUPE_THRESHOLD = 2.0
-PARALLEL_OCR_WHISPER = True
+FRAME_DEDUPE_THRESHOLD = 1.8
+TRACK_FUZZY_MIN = 0.85
+WHISPER_ENABLED = False
+PARALLEL_OCR_WHISPER = False
+ENABLE_FUNASR_VERIFY = False
+AUTO_PROBE_ROI = True
+AUTO_GLOSSARY = True
+TRANSLATE_MODE = "episode"
+TRANSLATE_ON_ERR = "continue"
+TRANSLATE_EPISODE_CHUNK = 80
+TRANSLATE_CONTEXT_LINES = 4
+OCR_WORKERS = 1
+OCR_COARSE_STRIDE = 1
+OCR_WINDOW_FRAMES = 60
+OCR_HWACCEL = False
+OCR_MODEL_VERSION = ""
+FAILED_EPISODES = []
 CHUNK_SECONDS = 600
 
 NAMECARD_MODE = "drop"
-LLAMA_CHUNK = 40
+LLAMA_CHUNK = 60
 DIALOG_BAND = None
 OVERLAY_ROI = (0.05, 0.15, 0.95, 0.55)
 OVERLAY_MAX_EPS = 3
@@ -62,6 +78,8 @@ RESCAN_MIN_DUR = 0.2
 ALWAYS_BLUR = True
 BLUR_MAX_SEGMENTS = 120
 NVENC_CQ = None
+NVENC_MAXRATE_FACTOR = 1.8
+NVENC_MIN_MAXRATE = 900_000
 BITRATE_FACTOR = 0
 CRF = 26
 BLUR_RADIUS = 20
@@ -127,15 +145,30 @@ _TEMPLATE_DEFAULTS = {
     "EPISODES_DIR": "/content/drive/MyDrive/duanju/input",
     "BASE_OUT_DIR": "/content/drive/MyDrive/duanju/output",
     "LOCAL_DIR": "/content/suba_local",
-    "FPS": 1.0,
+    "FPS": 2.5,
     "OCR_ENGINE": "rapidocr3-gpu",
-    "ROI": (0.05, 0.55, 0.95, 0.93),
+    "ROI": (0.05, 0.50, 0.95, 0.95),
     "MIN_CONF": 0.55,
-    "UPSCALE": 3,
+    "UPSCALE": 1,
     "OCR_RESIZE_FILTER": "lanczos",
     "MAX_WIDTH": 1080,
     "BATCH_SIZE": 8,
     "MIN_DUR": 0.35,
+    "TEXT_GATE": False,
+    "FRAME_DEDUPE_THRESHOLD": 1.8,
+    "TRACK_FUZZY_MIN": 0.85,
+    "WHISPER_ENABLED": False,
+    "PARALLEL_OCR_WHISPER": False,
+    "ENABLE_FUNASR_VERIFY": False,
+    "AUTO_PROBE_ROI": True,
+    "AUTO_GLOSSARY": True,
+    "TRANSLATE_MODE": "episode",
+    "TRANSLATE_ON_ERR": "continue",
+    "OCR_WORKERS": 1,
+    "OCR_COARSE_STRIDE": 1,
+    "OCR_WINDOW_FRAMES": 60,
+    "OCR_HWACCEL": False,
+    "OCR_MODEL_VERSION": "",
     "WHISPER_MODEL": "large-v3-turbo",
     "WHISPER_BEAM": 5,
     "BLUR_MODE": "none",
@@ -143,14 +176,15 @@ _TEMPLATE_DEFAULTS = {
     "BLUR_TIME_PAD": 0.4,
     "ALWAYS_BLUR": True,
     "CRF": 26,
-    "PARALLEL_OCR_WHISPER": True,
     "VIDEO_CODEC": "hevc",
     "NVENC_CQ": None,
+    "NVENC_MAXRATE_FACTOR": 1.8,
+    "NVENC_MIN_MAXRATE": 900_000,
     "BITRATE_FACTOR": 0,
     "MULTI_SUBTITLE": False,
     "NAMECARD_MODE": "drop",
     "SUB_POS_MODE": "below_zh",
-    "LLAMA_CHUNK": 40,
+    "LLAMA_CHUNK": 60,
     "DIALOG_BAND": None,
     "OVERLAY_ROI": (0.05, 0.15, 0.95, 0.55),
     "OVERLAY_MAX_EPS": 3,
@@ -159,10 +193,14 @@ _TEMPLATE_DEFAULTS = {
 
 def apply_notebook_profile(name, preserve_overrides=False):
     global PROFILE, EPISODES_DIR, BASE_OUT_DIR, LOCAL_DIR, FPS, OCR_ENGINE, ROI, \
-        MIN_CONF, UPSCALE, MAX_WIDTH, BATCH_SIZE, MIN_DUR, WHISPER_MODEL, WHISPER_BEAM, \
-        BLUR_MODE, BLUR_RADIUS, BLUR_TIME_PAD, ALWAYS_BLUR, CRF, PARALLEL_OCR_WHISPER, \
-        VIDEO_CODEC, NVENC_CQ, BITRATE_FACTOR, OCR_RESIZE_FILTER, MULTI_SUBTITLE, \
-        NAMECARD_MODE, SUB_POS_MODE, LLAMA_CHUNK, PER_EP_DIR, \
+        MIN_CONF, UPSCALE, MAX_WIDTH, BATCH_SIZE, MIN_DUR, TEXT_GATE, \
+        FRAME_DEDUPE_THRESHOLD, TRACK_FUZZY_MIN, WHISPER_ENABLED, ENABLE_FUNASR_VERIFY, \
+        AUTO_PROBE_ROI, AUTO_GLOSSARY, TRANSLATE_MODE, TRANSLATE_ON_ERR, OCR_WORKERS, \
+        OCR_COARSE_STRIDE, OCR_WINDOW_FRAMES, OCR_HWACCEL, OCR_MODEL_VERSION, \
+        WHISPER_MODEL, WHISPER_BEAM, BLUR_MODE, BLUR_RADIUS, BLUR_TIME_PAD, ALWAYS_BLUR, \
+        CRF, PARALLEL_OCR_WHISPER, VIDEO_CODEC, NVENC_CQ, NVENC_MAXRATE_FACTOR, NVENC_MIN_MAXRATE, \
+        BITRATE_FACTOR, OCR_RESIZE_FILTER, \
+        MULTI_SUBTITLE, NAMECARD_MODE, SUB_POS_MODE, LLAMA_CHUNK, PER_EP_DIR, \
         HARDSUB_EP_DIR, MERGED_DIR, WORK_DIR, CACHE_PATH, CACHE_PROV_PATH, _cache, _cache_prov
     PROFILE = name
     _p = PROFILES.get(PROFILE, {}) if isinstance(PROFILES, dict) else {}
@@ -189,6 +227,20 @@ def apply_notebook_profile(name, preserve_overrides=False):
         _apply_val("MAX_WIDTH", "max_width", int)
         _apply_val("BATCH_SIZE", "batch_size", int)
         _apply_val("MIN_DUR", "min_dur", float)
+        _apply_val("TEXT_GATE", "text_gate", bool)
+        _apply_val("FRAME_DEDUPE_THRESHOLD", "frame_dedupe_threshold", float)
+        _apply_val("TRACK_FUZZY_MIN", "track_fuzzy_min", float)
+        _apply_val("WHISPER_ENABLED", "whisper_enabled", bool)
+        _apply_val("ENABLE_FUNASR_VERIFY", "enable_funasr_verify", bool)
+        _apply_val("AUTO_PROBE_ROI", "auto_probe_roi", bool)
+        _apply_val("AUTO_GLOSSARY", "auto_glossary", bool)
+        _apply_val("TRANSLATE_MODE", "translate_mode", str)
+        _apply_val("TRANSLATE_ON_ERR", "translate_on_err", str)
+        _apply_val("OCR_WORKERS", "ocr_workers", int)
+        _apply_val("OCR_COARSE_STRIDE", "ocr_coarse_stride", int)
+        _apply_val("OCR_WINDOW_FRAMES", "ocr_window_frames", int)
+        _apply_val("OCR_HWACCEL", "ocr_hwaccel", bool)
+        _apply_val("OCR_MODEL_VERSION", "ocr_model_version", str)
         _apply_val("WHISPER_MODEL", "whisper_model")
         _apply_val("WHISPER_BEAM", "whisper_beam", int)
         _apply_val("BLUR_MODE", "blur_mode")
@@ -199,6 +251,8 @@ def apply_notebook_profile(name, preserve_overrides=False):
         _apply_val("PARALLEL_OCR_WHISPER", "parallel_ocr_whisper", bool)
         _apply_val("VIDEO_CODEC", "video_codec", str)
         _apply_val("NVENC_CQ", "nvenc_cq")
+        _apply_val("NVENC_MAXRATE_FACTOR", "nvenc_maxrate_factor", float)
+        _apply_val("NVENC_MIN_MAXRATE", "nvenc_min_maxrate", int)
         _apply_val("BITRATE_FACTOR", "bitrate_factor", float)
         _apply_val("OCR_RESIZE_FILTER", "ocr_resize_filter", str)
         _apply_val("MULTI_SUBTITLE", "multi_subtitle", bool)
@@ -332,7 +386,7 @@ def _fallback_text_llm(prompt):
 
 
 def refresh_drama_context(auto_extract=False):
-    global DRAMA_CONTEXT, GLOSSARY_NAMES, NAME_OVERRIDES, ROLE_WORDS, GLOSSARY_HASH
+    global DRAMA_CONTEXT, GLOSSARY_NAMES, NAME_OVERRIDES, ROLE_WORDS, GLOSSARY_HASH, ROI
     gpath = _resolve_glossary_path(GLOSSARY_FILE)
     gem_key = _get_secret("GEMINI_API_KEY") if auto_extract else ""
     ctx, chash = load_or_build_drama_context(
@@ -352,6 +406,9 @@ def refresh_drama_context(auto_extract=False):
     NAME_OVERRIDES = dict(ctx.get("overrides") or {})
     ROLE_WORDS = tuple(ctx.get("role_words") or _DEFAULT_ROLE_WORDS)
     GLOSSARY_HASH = chash
+    ctx_roi = ctx.get("roi")
+    if isinstance(ctx_roi, (list, tuple)) and len(ctx_roi) == 4 and tuple(ROI) == _TEMPLATE_DEFAULTS["ROI"]:
+        ROI = tuple(float(x) for x in ctx_roi)
     return ctx
 
 

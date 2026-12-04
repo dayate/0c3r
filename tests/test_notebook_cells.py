@@ -134,11 +134,14 @@ def test_extract_cell_and_skip(tmp_path):
     assert g["_extract_skip"](stem) is False
     with open(skip_json, "w", encoding="utf-8") as f:
         json.dump({"fingerprint": ocr_fp, "segments": []}, f)
+    assert g["_extract_skip"](stem) is True
+    g["WHISPER_ENABLED"] = True
     assert g["_extract_skip"](stem) is False
     with open(skip_json, "w", encoding="utf-8") as f:
         json.dump({"fingerprint": ocr_fp, "whisper_applied": True,
                    "whisper_fingerprint": g["_whisper_fingerprint"](), "segments": []}, f)
     assert g["_extract_skip"](stem) is True
+    g["WHISPER_ENABLED"] = False
     with open(skip_json, "w", encoding="utf-8") as f:
         bad = dict(ocr_fp)
         bad["fps"] = 0.5
@@ -266,7 +269,7 @@ def test_whisper_fuse_rescan_fingerprint_and_wav(tmp_path):
     assert fp["drop_repeat_asr"] == g["DROP_REPEAT_ASR"] == 3, fp
     assert fp["drop_failed_asr"] == 1, fp
     assert fp["model"] == "small" and fp["beam_size"] == 1, fp
-    assert g["FPS"] == 1.0, g["FPS"]
+    assert g["FPS"] == 2.5, g["FPS"]
 
     rep = [{"start": float(i), "end": float(i) + 0.9, "text": t} for i, t in enumerate(
         ["我只想要把你弄得很快", "我只想要把你弄得很快", "我只想要把你弄得很快",
@@ -431,6 +434,7 @@ def test_translate_cell_chain_and_overrides(tmp_path, monkeypatch):
         json.dump({"episode": stem, "video_file": os.path.basename(vid), "duration": 3.0,
                    "width": 640, "height": 360, "segments": segs}, f, ensure_ascii=False)
 
+    g["TRANSLATE_MODE"] = "line_cache"
     g["_cache"] = {"ä½\xa0å¥½": "Halo", "å†\x8dè§\x81": "Sampai jumpa"}
     exec(compile(_read_cell("cell_06_translate.py"), "tr", "exec"), g)
     data = json.load(open(ep_json, encoding="utf-8"))
@@ -553,7 +557,7 @@ def test_translate_cell_chain_and_overrides(tmp_path, monkeypatch):
     segs_big, failed_big = g["translate_segments"]([
         {"start": float(i), "end": float(i) + 0.5, "text_zh": f"你好{i}"} for i in range(305)
     ])
-    assert failed_big == [] and [len(c) for c in calls_chain["llama"]] == [40, 40, 40, 40, 40, 40, 40, 25]
+    assert failed_big == [] and [len(c) for c in calls_chain["llama"]] == [60, 60, 60, 60, 60, 5]
     assert len(segs_big) == 305 and all(s["text_id"] == "OK" for s in segs_big)
 
     seen_req = {}
@@ -691,15 +695,15 @@ def test_render_cell_and_blur(tmp_path):
 
 
 def test_notebook_profiles_and_build(tmp_path):
-    for prof, out_name in (("colab", "colab-suba-hardsub-v2.ipynb"),
-                           ("kaggle", "kaggle-suba-hardsub-v2.ipynb")):
+    for prof, out_name in (("colab", "colab-suba-hardsub-v3.ipynb"),
+                           ("kaggle", "kaggle-suba-hardsub-v3.ipynb")):
         r = subprocess.run(
             [sys.executable, "notebook/build_colab_nb.py", "--profile", prof, "--check"],
             capture_output=True, text=True, cwd=BASE,
         )
         assert r.returncode == 0, r.stderr + r.stdout
         nb = json.load(open(os.path.join(BASE, "notebook", out_name), encoding="utf-8"))
-        assert len(nb["cells"]) == 13, len(nb["cells"])
+        assert len(nb["cells"]) == 15, len(nb["cells"])
         headers = [c for c in nb["cells"] if "".join(c.get("source", [])).startswith("## ")]
         assert headers and all(c["cell_type"] == "markdown" for c in headers)
 
@@ -723,10 +727,12 @@ def test_notebook_profiles_and_build(tmp_path):
         if prof == "kaggle":
             assert g2["EPISODES_DIR"].startswith("/kaggle/input/")
             assert g2["BASE_OUT_DIR"].startswith("/kaggle/working/")
-            assert g2["FPS"] == 1.0 and g2["WHISPER_MODEL"] == "small" and g2["WHISPER_BEAM"] == 1
+            assert g2["FPS"] == 2.5 and g2["UPSCALE"] == 1 and g2["TEXT_GATE"] is False
+            assert g2["WHISPER_ENABLED"] is False and g2["OCR_WORKERS"] == 2
         else:
             assert g2["EPISODES_DIR"].startswith("/content/drive/")
-            assert g2["FPS"] == 1.0 and g2["WHISPER_MODEL"] == "large-v3-turbo" and g2["WHISPER_BEAM"] == 5
+            assert g2["FPS"] == 2.5 and g2["UPSCALE"] == 1 and g2["TEXT_GATE"] is False
+            assert g2["WHISPER_ENABLED"] is False and g2["OCR_WORKERS"] == 1
         assert g2["OCR_ENGINE"] == "rapidocr3-gpu"
 
         install_src = next(s for s in srcs if "pip install" in s)

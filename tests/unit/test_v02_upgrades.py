@@ -88,6 +88,12 @@ def test_load_crop_skips_upscale_when_gate_false(tmp_path):
     _exec_cell("cell_04_ocr.py", ns)
 
     dark = np.zeros((360, 640, 3), dtype=np.uint8)
+    assert ns["TEXT_GATE"] is False
+    arr_ng, _w0, _h0, cw0, ch0, gate_ng, _ = ns["load_crop"](dark)
+    assert gate_ng is True
+    assert arr_ng.shape[:2] == (ch0, cw0)
+
+    ns["TEXT_GATE"] = True
     arr, _w, _h, cw, ch, gate, _thumb = ns["load_crop"](dark)
     assert gate is False
     assert arr.shape[:2] == (ch, cw)
@@ -903,6 +909,59 @@ def test_geometry_guard_single_char_rescan_box_idiom_and_debug_log_switch(tmp_pa
         ns_log["stop_debug_log"]()
     finally:
         sys.stdout, sys.stderr = orig_out, orig_err
+
+
+def test_consensus_drop_on_long_cjk_ocr_gibberish(tmp_path, monkeypatch):
+    ns = _load_cfg_ns(tmp_path)
+    ns["MAX_EPISODES"] = 0
+    ns["TRANSLATE_MODE"] = "line_cache"
+    _exec_cell("cell_01b_validate.py", ns)
+    _exec_cell("cell_06_translate.py", ns)
+    monkeypatch.setenv("CF_API_TOKEN", "cf-tok")
+    monkeypatch.setenv("CF_ACCOUNT_ID", "cf-acc")
+    monkeypatch.setenv("GEMINI_API_KEY", "gem-tok")
+    monkeypatch.setenv("TIPROUTER_API_KEY", "tip-tok")
+    ns["CF_API_URL"] = "https://api.cloudflare.com/client/v4/accounts/cf-acc/ai/v1/chat/completions"
+
+    g1 = "程丘，标道口屋理好页， #行生夫文，它之體直唇越入化安比，滚蓬僵僵的原方 129"
+    g2 = "道热入贸复送，道图图的报"
+    g3 = "大角在0天人四婴码国带史通巨盈组可宁开橱氏"
+    g4 = "扮大您在限系人包安动国带买通盈组可了开厨义"
+
+    calls = {"gem": [], "step": 0}
+    ns["llama_translate"] = lambda lines: ["Halo" if x == "你好" else "[DROP]" for x in lines]
+
+    def _gem(lines, model):
+        calls["gem"].append(model)
+        if model == "gemini-3.5-flash-lite":
+            return ["[DROP]" for _ in lines]
+        raise AssertionError(f"model {model} should not be called after consensus drop")
+
+    ns["gemini_translate"] = _gem
+    ns["tiprouter_translate"] = lambda *a: (_ for _ in ()).throw(AssertionError("step should not be called"))
+
+    segs = [
+        {"start": 0.0, "end": 1.0, "text_zh": "你好", "track": "dialog"},
+        {"start": 50.0, "end": 51.0, "text_zh": g1, "track": "dialog"},
+        {"start": 59.0, "end": 60.0, "text_zh": g2, "track": "dialog"},
+        {"start": 61.0, "end": 62.0, "text_zh": g3, "track": "dialog"},
+        {"start": 62.0, "end": 63.0, "text_zh": g4, "track": "dialog"},
+    ]
+    out_segs, failed = ns["translate_segments"](segs)
+    assert failed == []
+    assert out_segs[0]["text_id"] == "Halo"
+    assert all(s.get("drop") is True and s["text_id"] == "" for s in out_segs[1:])
+    assert calls["gem"] == ["gemini-3.5-flash-lite"]
+    assert ns["_cache_get"](g1) == "__DROP_CONFIRMED__"
+
+    ns["llama_translate"] = lambda *a: (_ for _ in ()).throw(AssertionError("cache should hit"))
+    ns["gemini_translate"] = lambda *a: (_ for _ in ()).throw(AssertionError("cache should hit"))
+    out_cached, failed_cached = ns["translate_segments"]([
+        {"start": 50.0, "end": 51.0, "text_zh": g1, "track": "dialog"},
+        {"start": 61.0, "end": 62.0, "text_zh": g3, "track": "dialog"},
+    ])
+    assert failed_cached == [] and all(s.get("drop") is True for s in out_cached)
+
 
 
 

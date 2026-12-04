@@ -2,6 +2,20 @@
 
 Semua perubahan penting proyek ini, terbaru dulu. Tanggal WIB.
 
+## v3.3 (2026-12-05)
+
+Evolusi arsitektur V3 (V3.0 → V3.1 → V3.2 → V3.3) menuju *pure OCR* berkecepatan tinggi, kalibrasi ROI otomatis, dan terjemahan kontekstual per episode:
+- **V3.3 — Deteksi OCR & Filter Noise Latin:** tambah parameter RapidOCR `"Det.limit_type": "max"` dan `"Det.limit_side_len": 960` di `cell_04_ocr.py` dan `cell_02c_calibrate.py` + `ocr_fingerprint()["det_limit"] = "max:960"`, serta penyempurnaan `is_latin_ocr_noise()` untuk unit/angka valid vs noise huruf besar acak (`ANN XAS`, dll.).
+- **V3.2 — Dedupe Sekuensial & Diagnostik ONNX:** hapus *coarse-stride* skipping (`OCR_COARSE_STRIDE=1`), aktifkan diagnostik `evals`/`det_s`/`rec_s` + inspeksi provider ONNX (`_inspect_rapidocr_providers`), dan atur `LLAMA_CHUNK=60`.
+- **V3.1 — Pengetatan ROI & Kualitas Teks:** rapatkan padding atas `auto_probe_roi` (`pad_top = min(0.04, 0.75 * med_h)`), dedupe *overlap* CJK horizontal, filter `is_flash_gibberish()` & 1-karakter non-dialog di `classify_episode_tracks`, serta aturan spasi Pinyin + pre-filter baris 1-frame noise pada `auto_glossary`.
+- **V3.0 — Pipeline Pure OCR & Translate Kontekstual:**
+  - `auto_probe_roi` (`shared/roi_probe.py`) + cell kalibrasi (`cell_02c_calibrate.py`) + `roi_preview.jpg` + `roi_locked` + *auto-fallback* ke `WIDE_ROI` jika `dur > 45s` dan segmen `< 3`.
+  - `ocr_chunk_v3`: native FFmpeg crop, `FPS=2.5`, `UPSCALE=1`, `TEXT_GATE=False`, *frame dedupe* `1.8`, `track_chunk_clusters_v3` (*fuzzy matching* `>= 0.85` + *majority voting*), dan paralel 2x T4 di Kaggle (`OCR_WORKERS=2`).
+  - `WHISPER_ENABLED=False` secara default (ditambah opsi opt-in `verify_episode_funasr` di `shared/funasr_verify.py`).
+  - Translate per episode utuh (`TRANSLATE_MODE="episode"`, `TRANSLATE_EPISODE_CHUNK=80`, `TRANSLATE_CONTEXT_LINES=4`), Auto-Glossary (`build_auto_glossary_prompt` / `merge_auto_glossary`), dan *non-blocking error handling* (`TRANSLATE_ON_ERR="continue"`, `*_review.json`, `FAILED_EPISODES`).
+  - Notebook disederhanakan menjadi 15 cell (`colab-suba-hardsub-v3.ipynb` & `kaggle-suba-hardsub-v3.ipynb`).
+- **Rapikan Repo & Docs (V3.3):** hapus notebook V2 dan dokumen MVP/sprint lama yang usang, perbarui seluruh dokumentasi (`README.md`, `docs/PRD.md`, `docs/TECHNICAL-SPEC.md`, `docs/GUIDE-KAGGLE.md`, `docs/GUIDE-LOCAL.md`, `docs/adr/005-v3-pure-ocr-dan-auto-roi.md`), dan bersihkan komentar/docstring non-directive.
+
 ## v0.1.0 (2026-12-01)
 
 Rilis publik pertama (`perbaikan-log-nyata` → `main`), mencakup Fase A–G dan Sprint Penutup:

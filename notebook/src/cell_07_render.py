@@ -246,7 +246,9 @@ def render_hardsub(vid_path, out_mp4, segs, vw, vh, mode=None, bar=None, stem=""
     codec = str(globals().get("VIDEO_CODEC", "hevc")).lower()
     bfactor = float(globals().get("BITRATE_FACTOR", 0) or 0)
     cq_cfg = globals().get("NVENC_CQ", None)
-    cq = int(cq_cfg) if cq_cfg is not None else (28 if codec == "hevc" else 24)
+    cq = int(cq_cfg) if cq_cfg is not None else (32 if codec == "hevc" else 27)
+    maxrate_factor = float(globals().get("NVENC_MAXRATE_FACTOR", 1.8) or 0)
+    min_maxrate = int(globals().get("NVENC_MIN_MAXRATE", 900_000) or 900_000)
 
     variants = []
     if bfactor > 0:
@@ -262,7 +264,18 @@ def render_hardsub(vid_path, out_mp4, segs, vw, vh, mode=None, bar=None, stem=""
     else:
         if use_nvenc:
             nv_enc = "hevc_nvenc" if codec == "hevc" else "h264_nvenc"
-            variants.append(["-c:v", nv_enc, "-preset", "p5", "-rc", "vbr", "-cq", str(cq), "-b:v", "0"])
+            cap_flags = []
+            if maxrate_factor > 0:
+                src_br = source_bitrate(src_vid)
+                cap_br = max(min_maxrate, int(src_br * maxrate_factor))
+                cap_flags = ["-maxrate", str(cap_br), "-bufsize", str(cap_br * 2)]
+            if codec == "hevc":
+                variants.append([
+                    "-c:v", nv_enc, "-preset", "p5", "-rc", "vbr", "-cq", str(cq),
+                    "-spatial-aq", "1", "-aq-strength", "8", "-rc-lookahead", "20",
+                    "-bf", "3", "-b_ref_mode", "middle", "-b:v", "0",
+                ] + cap_flags)
+            variants.append(["-c:v", nv_enc, "-preset", "p5", "-rc", "vbr", "-cq", str(cq), "-b:v", "0"] + cap_flags)
         variants.append(["-c:v", "libx264", "-preset", "veryfast", "-crf", str(CRF)])
 
     render_dir = scratch_dir("render")
@@ -297,6 +310,7 @@ def render_hardsub(vid_path, out_mp4, segs, vw, vh, mode=None, bar=None, stem=""
 def render_episode(vid_path, i=None, total=None, bar=None):
     stem = os.path.splitext(os.path.basename(vid_path))[0]
     ep_json = os.path.join(PER_EP_DIR, f"{stem}_ocr.json")
+    id_srt = os.path.join(PER_EP_DIR, f"{stem}_id.srt")
     out_hard_mp4 = os.path.join(HARDSUB_EP_DIR, f"{stem}_id_hardsub.mp4")
     tag = f"{i}/{total} " if i is not None else ""
     if not os.path.exists(ep_json):
@@ -312,6 +326,12 @@ def render_episode(vid_path, i=None, total=None, bar=None):
     with open(ep_json, encoding="utf-8") as f:
         payload = json.load(f)
     segs = payload.get("segments", [])
+    has_missing_id = any((s.get("text_zh") or "").strip() and not s.get("drop") and not (s.get("text_id") or "").strip() for s in segs)
+    if has_missing_id and not os.path.exists(id_srt):
+        dlog(f"[render] {tag}{stem}: skip (belum selesai translate)")
+        if bar is not None:
+            bar.set_postfix_str(f"{stem} skip")
+        return None
     if globals().get("NAMECARD_MODE", "overlay") == "drop":
         segs, _n_cards = drop_name_cards(segs)
     segs, _nstats = normalize_segments(segs)

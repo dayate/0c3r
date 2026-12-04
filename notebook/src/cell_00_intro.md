@@ -1,40 +1,23 @@
-# Suba Hardsub Mandarin -> Indonesia (Colab GPU)
+# Suba Hardsub Mandarin -> Indonesia V3.3 (Colab GPU)
 
-Versi notebook dari pipeline lokal (`local_pipeline.py`). Pipeline dipisah
-beberapa tahap yang bisa dijalankan ulang sendiri-sendiri:
+Pipeline otomatisasi V3.3 untuk mengekstrak *hardsub* bahasa Mandarin dari *short drama* vertikal, menerjemahkannya secara kontekstual per episode ke bahasa Indonesia, serta merender ulang video hardsub via NVENC GPU:
 
-1. **Extract + OCR** — episode di-copy ke disk lokal lalu frame diekstrak;
-   RapidOCR (gratis) sampling `FPS=1.0` di ROI subtitle, checkpoint per chunk.
-2. **Whisper (cell terpisah)** — faster-whisper `large-v3-turbo` beam 5 di
-   Colab/Kaggle (profil `pc`/`vm`/`instabox` memakai `small` beam 1 karena CPU),
-   bahasa Mandarin dikunci, merapikan timing OCR dari ±1 detik ke ~0,1–0,2 detik
-   dan mengisi baris yang kelewat OCR.
-3. **Translate** — rantai free-first: llama dulu, gagal → Gemini (3.5 → 3.1 → latest), gagal → step, gagal → daftar review. Cache per baris, jadi baris yang sudah diterjemah tidak diulang. **Tidak ada baris Mandarin yang dibiarkan di SRT Indonesia.**
-4. **Blur + Burn** — band blur dihitung dari bbox teks, lalu blur + subtitle ID dibakar dalam satu pass ffmpeg.
+1. **Auto-Kalibrasi Konteks & ROI** — ekstrak `drama_context.yaml` dari *screenshot* detail drama dan deteksi pita dialog utama (`auto_probe_roi` dengan padding rapat `pad_top <= 0.04` + `roi_preview.jpg`) dari sampel episode 1–2.
+2. **Fast Pure OCR V3.3** — crop langsung di FFmpeg (`UPSCALE=1`, `FPS=2.5`, `TEXT_GATE=False`), `Det.limit_type="max"` & `Det.limit_side_len=960`, *frame deduplication* sekuensial (`1.8`) + diagnostik `det`/`rec` & provider ONNX, RapidOCR ONNX GPU, *fuzzy tracking* (`>= 0.85`) + *majority voting*, serta filter *noise* Latin, *flash gibberish*, dan *overlap* horizontal. Otomatis paralel di Kaggle 2x T4 (`OCR_WORKERS=2`) dan *auto-fallback* ke ROI lebar untuk episode anomali.
+3. **Auto-Glossary & Translate Kontekstual per Episode** — ekstrak istilah/nama baru dari episode awal (1x), lalu kirim seluruh baris 1 episode secara berurutan ke rantai LLM (*Llama `LLAMA_CHUNK=60` → Gemini → Step*, chunk episode `80` dengan carry-over konteks), tanpa *line-level cache*, serta *non-blocking error handling* (`*_review.json`).
+4. **Render & Merge** — burn subtitle `.ass` (`below_zh` atau `static` blur) via NVENC, merge seluruh SRT + *chapter timestamps*, dan merge video maraton via `concat -c copy`.
 
-Catatan blur (default `BLUR_MODE="none"` / V0 sejak 2026-11-28):
+Catatan blur (default `BLUR_MODE="none"`):
 
-Default blur adalah `none`. Teks Mandarin asli tetap terlihat di bawah subtitle
-Indonesia. Ubah `BLUR_MODE` kalau ingin menutupnya.
+- `BLUR_MODE="none"` = tanpa blur — subtitle ID dibakar tepat di bawah hardsub Mandarin (`SUB_POS_MODE="below_zh"`), paling cepat.
+- `BLUR_MODE="static"` / `"dynamic"` = menutup area hardsub Mandarin jika dibutuhkan.
 
-- `BLUR_MODE="none"` = tanpa blur — subtitle ID dibakar apa adanya, paling cepat.
-- `ALWAYS_BLUR=True` (default) hanya berpengaruh kalau mode blur diaktifkan; selama
-  `BLUR_MODE="none"` tidak ada blur yang dipasang. Kalau mode blur dipakai,
-  `ALWAYS_BLUR=True` membuat band selalu blur sepanjang video sehingga subtitle
-  Mandarin di celah yang tidak terdeteksi OCR tetap tertutup.
-- `ALWAYS_BLUR=False` kembali ke perilaku time-gate (`enable='between(t,a,b)+...'`):
-  blur hanya nyala saat ada segmen terdeteksi.
-- `BLUR_MODE="dynamic"` = box per segmen (tinggi dikunci ke band), paling rapat tapi
-  N× crop+blur+overlay — butuh GPU.
+**Alur jalankan notebook V3.3 (15 cell):**
 
-Subtitle burn pakai ASS dengan `PlayResX/Y` = ukuran video (bukan `force_style` di SRT,
-yang di-scale libass terhadap 384x288 sehingga teks jadi raksasa).
-
-**Alur jalankan notebook (6 cell kode):**
-
-1. **Setup Runtime** *(1x per sesi)* — mount Google Drive + install dependensi & font.
+1. **Setup Runtime** *(1x per sesi)* — mount Google Drive + install dependensi & font (`onnxruntime-gpu`, `rapidocr`, `tqdm`, `pyyaml`, `Pillow`, `numpy`).
 2. **Konfigurasi Drama** — edit `DRAMA_NAME` dan setting di baris paling atas, lalu jalankan cell.
-3. **Run Pipeline Auto (1 Klik)** — otomatis menyalakan `log-colab.txt` → Preflight → Extract → OCR + Whisper Paralel → Translate (Llama → Gemini → Step).
-4. **Render Hardsub Video** — burn subtitle Indonesia tepat di bawah hardsub Mandarin (`below_zh`).
-5. **Merge SRT** — gabungkan semua `*_id.srt` menjadi 1 file.
-6. **Merge Video (Opsional)** — gabungkan semua episode hardsub menjadi 1 file utuh.
+3. **Kalibrasi Konteks & ROI** — ekstrak `drama_context.yaml`, kalibrasi ROI, dan cek visual `roi_preview.jpg`.
+4. **Run Pipeline Auto** — `log-colab.txt` → Preflight → Extract → OCR Cepat V3.3 → Translate per Episode.
+5. **Render Hardsub Video** — burn subtitle Indonesia via NVENC GPU.
+6. **Merge SRT** — gabungkan semua `*_id.srt` + chapter timestamps.
+7. **Merge Video (Opsional)** — gabungkan semua episode hardsub menjadi 1 file utuh.

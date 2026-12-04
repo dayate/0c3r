@@ -1,32 +1,20 @@
-# Python virtual environment
 .venv/
-
-# Python bytecode cache
 __pycache__/
-
-# Output artifacts (generated subtitle/hardsub files)
+.pytest_cache/
+.ipynb_checkpoints/
+input/
 output/
 work/
 suba_hardsub/
-White-Moonlight/
-
-# Test files and notebooks (kept for reference except generated release notebooks)
+RESULT/
 test/
 *.ipynb
-!notebook/colab-suba-hardsub-v2.ipynb
-!notebook/kaggle-suba-hardsub-v2.ipynb
-
-# Large media files (video input/output)
+!notebook/colab-suba-hardsub-v3.ipynb
+!notebook/kaggle-suba-hardsub-v3.ipynb
 *.mp4
 !tests/fixtures/sample_zh.mp4
-
-# Log files
+*.log
 log.txt
-
-# Jupyter cache
-.ipynb_checkpoints/
-
-# OS temporary files
 Thumbs.db
 ehthumbs.db
 Desktop.ini

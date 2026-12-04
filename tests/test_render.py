@@ -326,7 +326,7 @@ def test_local_ocr_sig_perf_config_and_profiles():
     old_profile = lp.PROFILE
     try:
         lp.apply_profile("pc")
-        assert lp.FPS == 1.0
+        assert lp.FPS == 2.5
         assert lp.WHISPER_MODEL == "small"
         assert lp.WHISPER_BEAM == 1
         assert lp._whisper_fingerprint()["model"] == "small"
@@ -351,11 +351,11 @@ def test_local_ocr_sig_perf_config_and_profiles():
         assert profs["colab"]["mount_drive"] is True
         assert profs["kaggle"]["mount_drive"] is False
         assert profs["kaggle"]["episodes_dir"].startswith("/kaggle/input/")
-        assert profs["colab"]["fps"] == 1.0 and profs["colab"]["whisper_model"] == "large-v3-turbo"
-        assert profs["colab"]["whisper_beam"] == 5
+        assert profs["colab"]["fps"] == 2.5 and profs["colab"]["whisper_model"] == "large-v3-turbo"
+        assert profs["colab"]["whisper_beam"] == 5 and profs["colab"]["upscale"] == 1
 
         lp.apply_profile("colab")
-        assert lp.PROFILE == "colab" and lp.FPS == 1.0
+        assert lp.PROFILE == "colab" and lp.FPS == 2.5
         assert lp.WHISPER_MODEL == "large-v3-turbo" and lp.WHISPER_BEAM == 5
         assert lp.OCR_ENGINE == "rapidocr3-gpu"
         assert lp.fingerprint()["profile"] == "colab"
@@ -363,7 +363,7 @@ def test_local_ocr_sig_perf_config_and_profiles():
         assert lp._whisper_fingerprint()["profile"] == "colab"
 
         lp.apply_profile("pc")
-        assert lp.PROFILE == "pc" and lp.FPS == 1.0 and lp.WHISPER_MODEL == "small"
+        assert lp.PROFILE == "pc" and lp.FPS == 2.5 and lp.WHISPER_MODEL == "small"
         assert lp.OCR_ENGINE == "rapidocr1-cpu" and lp.CRF == 26
         assert lp.fingerprint()["profile"] == "pc"
         assert lp.fingerprint()["ocr"] == "rapidocr1-cpu"

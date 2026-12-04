@@ -77,6 +77,7 @@ def test_c5_skip_gemini_without_key_and_fail_without_any_key(monkeypatch, tmp_pa
     ns["MAX_EPISODES"] = 0
     logs = []
     ns["dlog"] = logs.append
+    ns["TRANSLATE_MODE"] = "line_cache"
     _exec_cell("cell_06_translate.py", ns)
 
     for k in ("CF_API_TOKEN", "CF_ACCOUNT_ID", "GEMINI_API_KEY", "TIPROUTER_API_KEY"):
@@ -105,6 +106,7 @@ def test_c6_cooldown_429(tmp_path):
     exec(compile(cfg_txt, "cfg", "exec"), ns)
     _exec_cell("cell_01b_validate.py", ns)
     ns["MAX_EPISODES"] = 0
+    ns["TRANSLATE_MODE"] = "line_cache"
     _exec_cell("cell_06_translate.py", ns)
     ns["mark_429"]("x")
     assert ns["is_down"]("x") is True
@@ -205,6 +207,7 @@ def test_e2_e3_e7_and_f2_f9(tmp_path):
     snap = js.snapshot()
     assert snap["running"] is True and snap["stage"] == "ocr"
 
+    ns["TRANSLATE_MODE"] = "line_cache"
     _exec_cell("cell_06_translate.py", ns)
     ns["GLOSSARY_HASH"] = "hash_a"
     k1 = ns["_cache_key"]("你好")
@@ -243,8 +246,15 @@ def test_render_constant_quality_default_no_bitrate_cap(monkeypatch, tmp_path):
     assert enc == "hevc_nvenc"
     assert "-preset" in cmds[0] and "p5" in cmds[0]
     assert "-rc" in cmds[0] and "vbr" in cmds[0]
-    assert "-cq" in cmds[0] and "28" in cmds[0]
+    assert "-cq" in cmds[0] and "32" in cmds[0]
+    assert "-spatial-aq" in cmds[0] and "-bf" in cmds[0] and "3" in cmds[0]
     assert "-b:v" in cmds[0] and cmds[0][cmds[0].index("-b:v") + 1] == "0"
+    assert "-maxrate" in cmds[0] and int(cmds[0][cmds[0].index("-maxrate") + 1]) >= 900_000
+
+    cmds.clear()
+    ns["NVENC_MAXRATE_FACTOR"] = 0
+    out2 = tmp_path / "out_nocap.mp4"
+    ns["render_hardsub"](str(vid), str(out2), [{"start": 0.1, "end": 0.9, "text_zh": "你好", "text_id": "Halo"}], 640, 360, mode="none")
     assert "-maxrate" not in cmds[0]
 
 
@@ -287,6 +297,7 @@ def test_gemini_dilewati_sekali_tanpa_key(monkeypatch, tmp_path):
     exec(compile(cfg_txt, "cfg", "exec"), ns)
     ns["MAX_EPISODES"] = 0
     _exec_cell("cell_01b_validate.py", ns)
+    ns["TRANSLATE_MODE"] = "line_cache"
     _exec_cell("cell_06_translate.py", ns)
 
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
@@ -315,6 +326,7 @@ def test_s4_02_filter_noise_non_mandarin(tmp_path):
     exec(compile(cfg_txt, "cfg", "exec"), ns)
     ns["MAX_EPISODES"] = 0
     _exec_cell("cell_01b_validate.py", ns)
+    ns["TRANSLATE_MODE"] = "line_cache"
     _exec_cell("cell_06_translate.py", ns)
 
     segs = [

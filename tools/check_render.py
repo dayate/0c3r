@@ -1,5 +1,3 @@
-"""Bandingkan video source vs hasil render: codec, bitrate, ukuran, durasi.
-Pakai: python tools/check_render.py <folder_source> <folder_output>"""
 import json
 import os
 import subprocess
@@ -7,7 +5,6 @@ import sys
 
 
 def probe(path):
-    """Ambil metadata ffprobe video dan ukuran file."""
     out = subprocess.check_output(
         [
             "ffprobe", "-v", "error", "-select_streams", "v:0",
@@ -28,7 +25,6 @@ def probe(path):
 
 
 def _match_source(out_name, src_files):
-    """Cocokkan file output (termasuk pola <stem>_id_hardsub.mp4) ke file source."""
     if out_name in src_files:
         return out_name
     out_stem = os.path.splitext(out_name)[0]

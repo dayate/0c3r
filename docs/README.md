@@ -1,40 +1,22 @@
-# Dokumentasi Suba
+# Dokumentasi Suba V3.3
 
-> **Status:** implementasi sudah ada — hardsub lokal dan notebook Colab, blur band
-> opsional (default `none`), translate rantai free-first (llama → Gemini → step). Lihat [../README.md](../README.md)
-> untuk kondisi saat ini. Dokumen di bawah adalah catatan keputusan MVP awal.
+Dokumentasi aktif untuk pipeline **Suba Hardsub V3.3** (pure OCR, auto-ROI, dan translate kontekstual per episode). Lihat [../README.md](../README.md) untuk ringkasan cepat.
 
-Dokumen di folder ini menjabarkan keputusan MVP dan kebutuhan teknis awal. **[PRD.md](PRD.md) tetap sumber konteks produk; dokumen MVP di sini mempersempit dan mengklarifikasi keputusan yang sudah diberikan pengguna.**
-
-## Dokumen
+## Daftar Dokumen
 
 | Dokumen | Tujuan |
 |---|---|
-| [PRD.md](PRD.md) | Konteks produk dan kebutuhan awal |
-| [SPEC-MVP.md](SPEC-MVP.md) | Scope MVP, keputusan produk, alur, acceptance criteria, yang ditunda |
-| [ARCHITECTURE.md](ARCHITECTURE.md) | Komponen, alur data, tiga jalur, pemrosesan Colab dan lokal |
-| [PERFORMANCE.md](PERFORMANCE.md) | Riset performa, bukti eksternal, batas klaim dan hal yang belum terukur |
-| [BENCHMARK-PLAN.md](BENCHMARK-PLAN.md) | Protokol untuk mengukur end-to-end dan menguji target pada T4 |
-| [BASELINE.md](BASELINE.md) | Angka baseline sebelum perbaikan dan hasil test awal |
-| [ANALISA-HASIL-COLAB-2026-11-30.md](ANALISA-HASIL-COLAB-2026-11-30.md) | Analisa lengkap hasil uji Colab T4 10 episode dan audit QA |
-| [PLAN-2026-11-30.md](PLAN-2026-11-30.md) | Rencana implementasi perbaikan Suba Fase A–G |
-| [PLAN-SPRINT-PENUTUP.md](PLAN-SPRINT-PENUTUP.md) | Papan tiket sprint penutup sebelum merge ke `main` |
-| [adr/](adr/) | Catatan keputusan arsitektur (ADR) |
+| [PRD.md](PRD.md) | Ringkasan produk, masalah V2 yang diselesaikan, scope, dan target metrik V3.3 |
+| [TECHNICAL-SPEC.md](TECHNICAL-SPEC.md) | Arsitektur sistem, struktur modul, spesifikasi komponen V3.3, dan konfigurasi default |
+| [GUIDE-KAGGLE.md](GUIDE-KAGGLE.md) | Panduan lengkap menjalankan `kaggle-suba-hardsub-v3.ipynb` secara privat di Kaggle 2x T4 |
+| [GUIDE-LOCAL.md](GUIDE-LOCAL.md) | Panduan menjalankan dan menguji pipeline secara lokal (`local_pipeline.py` / `gradio_app.py`) |
+| [adr/](adr/) | Catatan keputusan arsitektur (ADR-001 s.d. ADR-005) |
 
-## Keputusan MVP aktif
+## Keputusan Arsitektur Aktif (V3.3)
 
-- Bentuk: Notebook Colab (jalur utama); pipeline lokal hanya untuk testing.
-- Runner default: Colab T4 GPU (ketersediaannya harus dicek saat sesi dibuat).
-- Source: Mandarin (`zh`) saja untuk saat ini; target: Indonesia (`id`).
-- Output: SRT + video hardsub ID.
-- Terjemahan: rantai free-first llama → Gemini → step (satu request per
-  episode, cap 300 baris), 0 baris Mandarin di SRT ID.
-- Blur: `none` (V0) default profil `pc`; `static`/`dynamic` tetap tersedia.
-- Jalur hardsub/OCR + Whisper timing adalah MVP; softsub dan Whisper-only ditunda.
-- Job harus bisa disambung ulang setelah sesi Colab atau koneksi terputus, dengan cek fingerprint konfigurasi per episode.
-
-## Status bukti
-
-- PRD berisi pengukuran internal untuk softsub, ASR CPU, hardsub CPU/T4 dan DeepL.
-- Sumber luar memberi konteks, bukan jaminan hasil Suba. Perangkat, model/checkpoint, bahasa, decoder, ROI, dan pipeline berbeda dapat mengubah performa.
-- Target performa final dikunci setelah protokol di [BENCHMARK-PLAN.md](BENCHMARK-PLAN.md) dijalankan di akun dan lingkungan Colab pengguna.
+- **Notebook utama (15 cell):** `notebook/colab-suba-hardsub-v3.ipynb` (1x T4) dan `notebook/kaggle-suba-hardsub-v3.ipynb` (2x T4 paralel), dibangun deterministik dari `notebook/src/` oleh `notebook/build_colab_nb.py`.
+- **Bahasa:** sumber hardsub Mandarin (`zh`), target subtitle Indonesia (`id`).
+- **OCR V3.3:** native FFmpeg crop, `FPS=2.5`, `UPSCALE=1`, `TEXT_GATE=False`, `Det.limit_type="max"`, `Det.limit_side_len=960`, *frame dedupe* sekuensial (`1.8`), *fuzzy tracking* (`>= 0.85`) + *majority voting*, `auto_probe_roi` dengan padding rapat, dan *auto-fallback* `WIDE_ROI`.
+- **ASR:** `WHISPER_ENABLED=False` dan `ENABLE_FUNASR_VERIFY=False` secara default (opt-in bila sumber video sangat rusak/tertutup watermark).
+- **Terjemahan:** Auto-Glossary 1x + mode `episode` sekuensial (`TRANSLATE_EPISODE_CHUNK=80`, `LLAMA_CHUNK=60`), rantai free-first Llama → Gemini Flash-Lite → TipRouter Step, dengan error handling non-blocking (`*_review.json`).
+- **Render:** default `BLUR_MODE="none"` (`SUB_POS_MODE="below_zh"`), encoding `hevc_nvenc`/`h264_nvenc` (fallback `libx264`).

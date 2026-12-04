@@ -309,6 +309,24 @@ def extract_context_from_images(image_paths, gemini_key="", gemini_url=_DEFAULT_
     return None
 
 
+def _attach_meta_fields(norm, raw):
+    out = dict(norm)
+    raw = raw if isinstance(raw, dict) else {}
+    roi = raw.get("roi")
+    if isinstance(roi, (list, tuple)) and len(roi) == 4:
+        try:
+            vals = [float(x) for x in roi]
+            if 0.0 <= vals[0] < vals[2] <= 1.0 and 0.0 <= vals[1] < vals[3] <= 1.0:
+                out["roi"] = vals
+        except (TypeError, ValueError):
+            pass
+    if "roi_locked" in raw:
+        out["roi_locked"] = bool(raw.get("roi_locked"))
+    if "auto_glossary_done" in raw:
+        out["auto_glossary_done"] = bool(raw.get("auto_glossary_done"))
+    return out
+
+
 def context_hash(ctx):
     norm = _normalize_context_dict(ctx)
     raw = json.dumps(norm, ensure_ascii=False, sort_keys=True)
@@ -357,15 +375,15 @@ def load_or_build_drama_context(episodes_dir, base_out_dir, glossary_file="",
         if existing.get("locked") is True:
             _log(f"[context] pakai drama_context.yaml (locked=True): {ctx_path}")
             norm = _normalize_context_dict(existing)
-            return norm, context_hash(norm)
+            return _attach_meta_fields(norm, existing), context_hash(norm)
         if imgs and existing.get("images_hash") == img_hash:
             _log(f"[context] pakai cache drama_context.yaml ({len(imgs)} gambar sama)")
             norm = _normalize_context_dict(existing)
-            return norm, context_hash(norm)
+            return _attach_meta_fields(norm, existing), context_hash(norm)
         if not imgs and _has_semantic_context(existing):
             _log(f"[context] pakai drama_context.yaml tersimpan: {ctx_path}")
             norm = _normalize_context_dict(existing)
-            return norm, context_hash(norm)
+            return _attach_meta_fields(norm, existing), context_hash(norm)
 
     if imgs:
         _log(f"[context] mengekstrak konteks drama dari {len(imgs)} gambar...")
@@ -384,10 +402,14 @@ def load_or_build_drama_context(episodes_dir, base_out_dir, glossary_file="",
                 "source_images": [os.path.basename(p) for p in imgs],
                 **extracted,
             }
+            if isinstance(existing, dict):
+                for meta_k in ("roi", "roi_locked", "auto_glossary_done"):
+                    if meta_k in existing:
+                        payload[meta_k] = existing[meta_k]
             if ctx_path:
                 _save_yaml_atomic(ctx_path, payload)
                 _log(f"[context] tersimpan ke {ctx_path} ({len(extracted['names'])} nama)")
-            return extracted, context_hash(extracted)
+            return _attach_meta_fields(extracted, payload), context_hash(extracted)
         _log("[context] ekstraksi gambar gagal/dilewati, fallback ke glosarium")
 
     if glossary_file and os.path.exists(glossary_file):
@@ -519,3 +541,62 @@ def build_translate_system_prompt(ctx, names_override=None):
     )
     parts.append("Jawab HANYA dengan daftar bernomor, satu terjemahan per baris, tanpa penjelasan.")
     return " ".join(parts)
+
+
+def build_auto_glossary_prompt(zh_lines, existing_ctx=None):
+    ctx = existing_ctx if isinstance(existing_ctx, dict) else {}
+    existing_names = sorted(str(k) for k in (ctx.get("names") or {}) if k)
+    existing_terms = sorted(str(k) for k in (ctx.get("terms") or {}) if k)
+    sample = "\n".join(str(x).strip() for x in (zh_lines or ())[:300] if str(x).strip())
+    return (
+        "Ekstrak HANYA nama diri tokoh baru dan istilah/panggilan khusus baru dari cuplikan "
+        "dialog drama pendek Mandarin berikut. Balas JSON murni (tanpa markdown):\n"
+        '{"names": {"林辰": "Lin Chen"}, "terms": {"林总": "Direktur Lin"}}\n'
+        "ATURAN:\n"
+        "1. Jangan masukkan nama atau istilah yang sudah ada di daftar eksisting.\n"
+        "2. Jangan masukkan jabatan anonim tanpa nama diri (mis. 医生, 保姆, 司机, 某家庭医生).\n"
+        "3. Romanisasi nama wajib Hanyu Pinyin standar tanpa tanda nada.\n"
+        "4. Pisahkan marga dan nama depan dengan SPASI (mis. 'Lin Chen', BUKAN 'LinChen'), "
+        "dan pisahkan kata bahasa Indonesia dengan SPASI (mis. 'Istri Lin', BUKAN 'IstriLin').\n"
+        f"Nama eksisting: {', '.join(existing_names) or '-'}\n"
+        f"Istilah eksisting: {', '.join(existing_terms) or '-'}\n\n"
+        f"Cuplikan dialog:\n{sample}"
+    )
+
+
+def merge_auto_glossary(ctx_path, new_data, log_fn=None):
+    _log = log_fn or globals().get("dlog") or (lambda _m: None)
+    existing = _load_yaml_dict(ctx_path) if ctx_path else {}
+    if existing.get("locked") is True:
+        _log(f"[glossary] drama_context.yaml locked=True, auto-glossary dilewati")
+        norm = _normalize_context_dict(existing)
+        return _attach_meta_fields(norm, existing), False
+
+    raw_new = new_data if isinstance(new_data, dict) else {}
+    names = dict(existing.get("names") or {})
+    terms = dict(existing.get("terms") or {})
+    added_n = added_t = 0
+
+    for k, v in (raw_new.get("names") or {}).items():
+        ks, vs = str(k or "").strip(), str(v or "").strip()
+        if not ks or not vs or ks in names or _is_generic_role_name(ks):
+            continue
+        names[ks] = vs
+        added_n += 1
+
+    for k, v in (raw_new.get("terms") or {}).items():
+        ks, vs = str(k or "").strip(), str(v or "").strip()
+        if not ks or not vs or ks in terms:
+            continue
+        terms[ks] = vs
+        added_t += 1
+
+    merged = dict(existing) if existing else {"locked": False}
+    merged["names"] = names
+    merged["terms"] = terms
+    merged["auto_glossary_done"] = True
+    if ctx_path:
+        _save_yaml_atomic(ctx_path, merged)
+    _log(f"[glossary] auto-glossary selesai: +{added_n} nama, +{added_t} istilah")
+    norm = _normalize_context_dict(merged)
+    return _attach_meta_fields(norm, merged), True

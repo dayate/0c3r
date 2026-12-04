@@ -44,8 +44,10 @@ def _extract_skip(stem):
         return False
     if payload.get("fingerprint") != _ocr_fingerprint():
         return False
-    return bool(payload.get("whisper_applied")) and \
-        payload.get("whisper_fingerprint") == _whisper_fingerprint()
+    if globals().get("WHISPER_ENABLED", False):
+        return bool(payload.get("whisper_applied")) and \
+            payload.get("whisper_fingerprint") == _whisper_fingerprint()
+    return True
 
 
 def extract_episode(vid_path, i=None, total=None, bar=None):

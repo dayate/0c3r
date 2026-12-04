@@ -37,11 +37,25 @@ def preflight(min_free_gb=10, need_one_provider=True, total_durasi_video_detik=0
         masalah.append("Tidak ada key terjemahan (Cloudflare/Gemini/TipRouter)")
     info.append(f"provider aktif: {provider}")
 
+    gpu = False
     try:
-        import ctranslate2
-        gpu = ctranslate2.get_cuda_device_count() > 0
+        import onnxruntime as _ort
+        gpu = "CUDAExecutionProvider" in _ort.get_available_providers()
     except Exception:
-        gpu = False
+        pass
+    if not gpu:
+        try:
+            import torch
+            gpu = bool(torch.cuda.is_available())
+        except Exception:
+            pass
+    if not gpu and shutil.which("nvidia-smi"):
+        try:
+            import subprocess as _sp
+            _r = _sp.run(["nvidia-smi", "-L"], capture_output=True, text=True, timeout=5)
+            gpu = _r.returncode == 0 and "GPU" in _r.stdout
+        except Exception:
+            pass
     info.append(f"GPU CUDA: {'ada' if gpu else 'TIDAK ADA (CPU, jauh lebih lambat)'}")
 
     check_dir = globals().get("LOCAL_DIR") or "."

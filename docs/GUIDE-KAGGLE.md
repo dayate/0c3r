@@ -1,113 +1,54 @@
-# Panduan Test Run di Kaggle (Suba) — Semua Private
+# Panduan Menjalankan Suba V3.3 di Kaggle — Semua Private
 
-Test run notebook Suba di GPU gratis Kaggle (T4 x2), dengan dataset, notebook,
-dan output semuanya privat — hanya akunmu yang bisa akses.
+Panduan menjalankan notebook `kaggle-suba-hardsub-v3.ipynb` di GPU gratis Kaggle (`T4 x2`), dengan dataset, notebook, dan output semuanya privat.
 
-**Yang kamu butuhkan**
-
-- Akun Kaggle (gratis, tanpa kartu kredit)
-- File `kaggle-suba-hardsub-v2.ipynb` (24 cell, sudah disiapkan, profil `kaggle`)
-- 1 episode video untuk tes (mis. `第000001集.mp4`, ~5,7 MB)
-- `TIPROUTER_API_KEY` (wajib untuk translate TipRouter; tanpa ini semua baris masuk daftar review)
+**Yang dibutuhkan:**
+- Akun Kaggle (terverifikasi nomor HP agar GPU & Internet bisa dinyalakan)
+- File `notebook/kaggle-suba-hardsub-v3.ipynb` (15 cell, profil `kaggle`, `OCR_WORKERS=2`)
+- Dataset berisi episode `.mp4` (dan opsional screenshot detail drama `.jpg`/`.png`)
+- Minimal satu API key provider translate di Kaggle **Secrets**:
+  - `CF_ACCOUNT_ID` + `CF_API_TOKEN` (Cloudflare Workers AI — Llama gratis), atau
+  - `GEMINI_API_KEY` (Google AI Studio — Gemini Flash-Lite + konteks drama gambar), atau
+  - `TIPROUTER_API_KEY` (TipRouter — `step-3.7-flash`)
 
 ## 0. Sekali saja: verifikasi nomor HP
-
-Kaggle → foto profil → Settings → Phone Verification.
-
-Tanpa ini, GPU dan Internet tidak bisa dinyalakan.
+Kaggle → foto profil → **Settings** → **Phone Verification**. Tanpa ini, GPU dan Internet tidak bisa dinyalakan.
 
 ## 1. Buat dataset privat berisi episode
+1. Buka `kaggle.com` → **Datasets** → **New Dataset**.
+2. Title: `Duanju Episodes` → slug otomatis `duanju-episodes` (notebook mencari di `/kaggle/input/duanju-episodes`).
+3. Upload episode `.mp4` (dan screenshot info drama jika ada).
+4. Pastikan Sharing = **Private**, lalu klik **Create**.
 
-1. Buka kaggle.com → **Datasets** → **New Dataset**.
-2. Title: `Duanju Episodes` → slug otomatis jadi `duanju-episodes`.
-   Ini penting: notebook mencari episode di `/kaggle/input/duanju-episodes`.
-3. Upload `第000001集.mp4` (buat tes, 1 episode dulu).
-4. Sharing: pastikan **Private** (ini default di Kaggle, tapi cek sebelum Create).
-5. Klik **Create** → tunggu upload + processing selesai.
-
-## 2. Upload notebook
-
-1. Buka kaggle.com/code → **New Notebook**.
-2. **File → Import Notebook** → pilih file `kaggle-suba-hardsub-v2.ipynb`.
-3. Notebook baru itu privat secara default — jangan klik **Publish** / **Share**.
+## 2. Upload notebook V3
+1. Buka `kaggle.com/code` → **New Notebook**.
+2. **File → Import Notebook** → pilih `notebook/kaggle-suba-hardsub-v3.ipynb`.
+3. Biarkan privat (jangan klik **Publish** / **Share**).
 
 ## 3. Atur setting notebook (panel kanan)
+- **Accelerator:** `GPU T4 x2` (V3.3 otomatis membagi episode round-robin ke 2 GPU lewat `OCR_WORKERS=2`)
+- **Internet:** `On` (dibutuhkan untuk download model RapidOCR dan memanggil API translate/LLM)
+- **Persistence:** `Files only` (agar checkpoint di `/kaggle/working/suba_hardsub` aman saat restart sesi)
+- **Add Data → Your Datasets:** pilih `duanju-episodes` sebelum menjalankan cell
+- **Add-ons → Secrets:** pasang API key (`CF_ACCOUNT_ID`, `CF_API_TOKEN`, `GEMINI_API_KEY`, dan/atau `TIPROUTER_API_KEY`)
 
-- **Accelerator: GPU T4 x2**
-- **Internet: On** (wajib: download model Whisper dari HuggingFace + API translate)
-- **Persistence: Files only** (default — supaya `/kaggle/working` dan checkpoint
-  tetap ada kalau sesi di-restart)
-- **Add Data → Your Datasets** → pilih `duanju-episodes`.
-  Ini yang me-mount dataset ke `/kaggle/input/duanju-episodes`.
-  Lakukan sebelum Run All; kalau sesi sudah jalan, restart session dulu.
-- **Add-ons → Secrets** → tambah `TIPROUTER_API_KEY`.
-  Jangan pernah tempel key di dalam cell mana pun.
+## 4. Sesuaikan config (Cell Konfigurasi Drama)
+- `PROFILE` sudah `"kaggle"`.
+- Untuk uji coba cepat, set `MAX_EPISODES = 1` (atau `200` untuk full batch).
+- Pastikan `EPISODES_DIR` sesuai slug dataset, misalnya `/kaggle/input/duanju-episodes` (atau set `DRAMA_NAME` bila memakai subfolder).
 
-## 4. Sesuaikan config (cell 3 — Konfigurasi Utama)
+## 5. Jalankan berurutan (15 cell)
+1. **Setup Runtime Kaggle** — install `rapidocr`, `onnxruntime-gpu`, `nvidia-cudnn`, font, dan verifikasi `CUDAExecutionProvider` (tanpa Whisper agar setup cepat).
+2. **Konfigurasi Drama** — terapkan profil `kaggle` dan aturan global.
+3. **Kalibrasi Konteks & ROI** — ekstrak `drama_context.yaml`, jalankan `auto_probe_roi` pada sampel episode 1–2, dan tampilkan `roi_preview.jpg`.
+4. **Run Pipeline Auto** — `log-colab.txt` → Preflight → Extract → OCR Cepat V3.3 (2x T4 paralel, `2.5 fps`, `Det.limit=max:960`) → Auto-Glossary → Translate per Episode.
+5. **Render Hardsub Video** — burn `.ass` (`below_zh`, default `BLUR_MODE="none"`) via NVENC GPU.
+6. **Merge SRT** — gabungkan semua `*_id.srt` + chapter timestamps.
+7. **Merge Video (Opsional)** — gabungkan semua hardsub episode menjadi 1 MP4 utuh.
 
-- `PROFILE` sudah `"kaggle"` (dari generator).
-- `MAX_EPISODES = 1` (tes 1 episode dulu; default-nya 200).
-- Cek `EPISODES_DIR` = `/kaggle/input/duanju-episodes`. Kalau slug
-  dataset-mu beda, samakan di sini.
-- Nilai OCR sudah pakai hasil tuning episode 1 (ROI 0.05/0.55/0.95/0.93,
-  min_conf 0.55, upscale 3) — cell tuning 3c boleh dilewati.
+*Batasan Kaggle gratis:* sesi maks 12 jam, kuota GPU ~30 jam/minggu, disk `/kaggle/working` maks ~20 GB — unduh output sebelum sesi berakhir.
 
-## 5. Jalankan
-
-Run All, atau jalankan cell berurutan:
-
-1 (info) → 2 (install) → 3 (config) → 3b (validator) → 4 (OCR) →
-4b (Whisper) → 5 (translate) → 6 (render) → 7 (merge SRT) →
-8 (merge video, opsional)
-
-- Estimasi episode 1 (~158 detik): **~3–6 menit** di T4 x2.
-- Cell 4b (Whisper) boleh dilewati kalau mau lebih cepat, tapi timing
-  jadi kurang akurat.
-- Batasan Kaggle gratis: sesi maks 12 jam, idle ~20–40 menit bisa
-  ke-putus, kuota GPU 30 jam/minggu, output maks ~20 GB.
-
-## 6. Unduh hasil
-
-- Tab **Output** di halaman notebook → unduh filenya:
-  `*_id.srt` (subtitle Indonesia), `*_zh.srt`, `*_id_hardsub.mp4` (video),
-  folder `merged/`.
-- Atau via Kaggle CLI:
-  `kaggle kernels output <username>/<notebook-slug> -p ./hasil/`
-- Output ada di `/kaggle/working/suba_hardsub/` selama sesi berjalan.
-
-## 7. Bersih-bersih (privasi)
-
-Setelah hasil diunduh, kalau tidak mau ada salinannya di Kaggle:
-
-- Hapus dataset (halaman dataset → Settings → Delete).
-- Hapus notebook (menu ⋮ di halaman notebook → Delete).
-- Jangan klik **Publish** di notebook atau dataset — itu yang membuatnya publik.
-
-## Checklist privasi (sebelum Run All)
-
-- [ ] Dataset: **Private** (bukan Public)
-- [ ] Notebook: belum di-publish, tidak ada collaborator
-- [ ] API key hanya di **Secrets**, tidak ada di cell mana pun
-- [ ] Tidak ada link/tunnel yang dibagikan (notebook ini tidak membuka tunnel apa pun)
-
-## Catatan jujur soal privasi
-
-"Private" di Kaggle artinya hanya akunmu (dan orang yang kamu undang
-sebagai collaborator) yang bisa melihat dataset, notebook, dan output.
-File-nya tetap tersimpan di server Kaggle — bukan zero-knowledge. Kalau
-mau 100% tidak keluar dari mesin sendiri, jalankan di PC lokal
-(`local_pipeline.py --profile pc`).
-
-## Troubleshooting singkat
-
-- `FileNotFoundError: /kaggle/input/duanju-episodes` → dataset belum
-  di-attach (Add Data) atau slug beda → samakan `EPISODES_DIR`.
-- Whisper gagal download model → Internet belum On.
-- Translate gagal semua → cek Secrets terpasang; tanpa key, semua baris
-  masuk daftar review (rantai free-first: llama → Gemini → step; key yang
-  dibutuhkan: CF_API_TOKEN, GEMINI_API_KEY, TIPROUTER_API_KEY).
-- Sesi mati di tengah → resume: checkpoint OCR/Whisper per chunk tersimpan
-  di `/kaggle/working` (selama Persistence: Files only), jalankan ulang
-  cell yang sama — fingerprint cocok = pakai checkpoint lama.
-- Error `libcublas` → seharusnya tidak terjadi di Kaggle (library CUDA
-  sudah ada di image); kalau muncul, kabari.
+## 6. Unduh hasil & bersihkan
+- Output tersimpan di `/kaggle/working/suba_hardsub/` (`per_episode/*_id.srt`, `episodes_hardsub_id/*.mp4`, `merged/`).
+- Unduh lewat tab **Output** di Kaggle atau CLI: `kaggle kernels output <username>/<notebook-slug> -p ./hasil/`.
+- Jika ada episode gagal API, cek daftar `FAILED_EPISODES` dan file `per_episode/*_review.json` lalu jalankan ulang setelah key/kuota beres.
