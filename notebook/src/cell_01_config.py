@@ -6,6 +6,8 @@ VIDEO_CODEC = "hevc"
 OUTPUT_720P = False
 MULTI_SUBTITLE = False
 AUTO_DRAMA_CONTEXT = True
+TRANSLATE_PROVIDER = "auto"  # pilihan: "auto" (gemini -> cloudflare), "gemini", "cloudflare" (atau "llama")
+TIPROUTER_ENABLED = False
 DUANJU_ROOT = "/content/drive/MyDrive/duanju"
 EPISODES_DIR = "/content/drive/MyDrive/duanju/input"
 BASE_OUT_DIR = "/content/drive/MyDrive/duanju/output"
@@ -61,7 +63,7 @@ FAILED_EPISODES = []
 CHUNK_SECONDS = 600
 
 NAMECARD_MODE = "drop"
-LLAMA_CHUNK = 60
+LLAMA_CHUNK = 25
 DIALOG_BAND = None
 OVERLAY_ROI = (0.05, 0.15, 0.95, 0.55)
 OVERLAY_MAX_EPS = 3
@@ -77,9 +79,12 @@ RESCAN_MIN_DUR = 0.2
 
 ALWAYS_BLUR = True
 BLUR_MAX_SEGMENTS = 120
+RENDER_WORKERS = 1
+NVENC_PRESET = "p3"
+NVENC_HWACCEL = True
 NVENC_CQ = None
-NVENC_MAXRATE_FACTOR = 1.8
-NVENC_MIN_MAXRATE = 900_000
+NVENC_MAXRATE_FACTOR = 1.35
+NVENC_MIN_MAXRATE = 550_000
 BITRATE_FACTOR = 0
 CRF = 26
 BLUR_RADIUS = 20
@@ -90,14 +95,24 @@ PROGRESS_PCT = 10
 FONT_NAME = "Noto Sans"
 
 CF_API_URL = ""
-LLAMA_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+CF_MODELS = [
+    "@cf/mistralai/mistral-small-3.1-24b-instruct",
+    "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+]
+LLAMA_MODEL = CF_MODELS[0]
 LLAMA_MAX_TOKENS = 4096
 GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
-GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-flash-lite-latest"]
+GEMINI_MODELS = [
+    "gemini-3.6-flash",
+    "gemini-3-flash-preview",
+    "gemini-3.5-flash",
+    "gemini-flash-lite-latest",
+    "gemini-3.1-flash-lite",
+]
 TIPROUTER_URL = "https://api.ciprouter.com/v1/chat/completions"
 STEP_MODEL = "step-3.7-flash"
 TRANSLATE_CHUNK = 300
-TRANSLATE_BISECT_MIN = 25
+TRANSLATE_BISECT_MIN = 10
 TRANSLATE_TIMEOUT = 120
 TRANSLATE_RETRY_DELAY = 8
 PASSTHROUGH_MIN_LEN = 5
@@ -163,6 +178,8 @@ _TEMPLATE_DEFAULTS = {
     "AUTO_PROBE_ROI": True,
     "AUTO_GLOSSARY": True,
     "TRANSLATE_MODE": "episode",
+    "TRANSLATE_PROVIDER": "auto",
+    "TIPROUTER_ENABLED": False,
     "TRANSLATE_ON_ERR": "continue",
     "OCR_WORKERS": 1,
     "OCR_COARSE_STRIDE": 1,
@@ -177,28 +194,62 @@ _TEMPLATE_DEFAULTS = {
     "ALWAYS_BLUR": True,
     "CRF": 26,
     "VIDEO_CODEC": "hevc",
+    "RENDER_WORKERS": 1,
+    "NVENC_PRESET": "p3",
+    "NVENC_HWACCEL": True,
     "NVENC_CQ": None,
-    "NVENC_MAXRATE_FACTOR": 1.8,
-    "NVENC_MIN_MAXRATE": 900_000,
+    "NVENC_MAXRATE_FACTOR": 1.35,
+    "NVENC_MIN_MAXRATE": 550_000,
     "BITRATE_FACTOR": 0,
     "MULTI_SUBTITLE": False,
     "NAMECARD_MODE": "drop",
     "SUB_POS_MODE": "below_zh",
-    "LLAMA_CHUNK": 60,
+    "LLAMA_CHUNK": 25,
     "DIALOG_BAND": None,
     "OVERLAY_ROI": (0.05, 0.15, 0.95, 0.55),
     "OVERLAY_MAX_EPS": 3,
 }
 
 
+def _sync_debug_log_dir():
+    """Rotate active debug-log file when BASE_OUT_DIR changes across drama runs."""
+    import sys as _sys_cfg
+    if not getattr(_sys_cfg.stdout, "_suba_debug_tee", False):
+        return
+    _cur = getattr(getattr(_sys_cfg.stdout, "_log", None), "name", None)
+    _want = os.path.abspath(os.path.join(BASE_OUT_DIR, "log-colab.txt"))
+    if not _cur or os.path.abspath(_cur) == _want:
+        return
+    if callable(globals().get("stop_debug_log")):
+        globals()["stop_debug_log"]()
+    else:
+        _logf = None
+        for _nm in ("stdout", "stderr"):
+            _s = getattr(_sys_cfg, _nm)
+            if getattr(_s, "_suba_debug_tee", False):
+                if _logf is None:
+                    _logf = getattr(_s, "_log", None)
+                setattr(_sys_cfg, _nm, getattr(_s, "_stream", _s))
+        if _logf is not None:
+            try:
+                _logf.write("===== debug-log berhenti =====\n")
+                _logf.flush()
+                _logf.close()
+            except Exception:
+                pass
+    if callable(globals().get("_install_debug_log")):
+        globals()["_install_debug_log"]()
+
+
 def apply_notebook_profile(name, preserve_overrides=False):
     global PROFILE, EPISODES_DIR, BASE_OUT_DIR, LOCAL_DIR, FPS, OCR_ENGINE, ROI, \
         MIN_CONF, UPSCALE, MAX_WIDTH, BATCH_SIZE, MIN_DUR, TEXT_GATE, \
         FRAME_DEDUPE_THRESHOLD, TRACK_FUZZY_MIN, WHISPER_ENABLED, ENABLE_FUNASR_VERIFY, \
-        AUTO_PROBE_ROI, AUTO_GLOSSARY, TRANSLATE_MODE, TRANSLATE_ON_ERR, OCR_WORKERS, \
+        AUTO_PROBE_ROI, AUTO_GLOSSARY, TRANSLATE_MODE, TRANSLATE_PROVIDER, TIPROUTER_ENABLED, TRANSLATE_ON_ERR, OCR_WORKERS, \
         OCR_COARSE_STRIDE, OCR_WINDOW_FRAMES, OCR_HWACCEL, OCR_MODEL_VERSION, \
         WHISPER_MODEL, WHISPER_BEAM, BLUR_MODE, BLUR_RADIUS, BLUR_TIME_PAD, ALWAYS_BLUR, \
-        CRF, PARALLEL_OCR_WHISPER, VIDEO_CODEC, NVENC_CQ, NVENC_MAXRATE_FACTOR, NVENC_MIN_MAXRATE, \
+        CRF, PARALLEL_OCR_WHISPER, VIDEO_CODEC, RENDER_WORKERS, NVENC_PRESET, NVENC_HWACCEL, \
+        NVENC_CQ, NVENC_MAXRATE_FACTOR, NVENC_MIN_MAXRATE, \
         BITRATE_FACTOR, OCR_RESIZE_FILTER, \
         MULTI_SUBTITLE, NAMECARD_MODE, SUB_POS_MODE, LLAMA_CHUNK, PER_EP_DIR, \
         HARDSUB_EP_DIR, MERGED_DIR, WORK_DIR, CACHE_PATH, CACHE_PROV_PATH, _cache, _cache_prov
@@ -235,6 +286,8 @@ def apply_notebook_profile(name, preserve_overrides=False):
         _apply_val("AUTO_PROBE_ROI", "auto_probe_roi", bool)
         _apply_val("AUTO_GLOSSARY", "auto_glossary", bool)
         _apply_val("TRANSLATE_MODE", "translate_mode", str)
+        _apply_val("TRANSLATE_PROVIDER", "translate_provider", str)
+        _apply_val("TIPROUTER_ENABLED", "tiprouter_enabled", bool)
         _apply_val("TRANSLATE_ON_ERR", "translate_on_err", str)
         _apply_val("OCR_WORKERS", "ocr_workers", int)
         _apply_val("OCR_COARSE_STRIDE", "ocr_coarse_stride", int)
@@ -250,6 +303,9 @@ def apply_notebook_profile(name, preserve_overrides=False):
         _apply_val("CRF", "crf", int)
         _apply_val("PARALLEL_OCR_WHISPER", "parallel_ocr_whisper", bool)
         _apply_val("VIDEO_CODEC", "video_codec", str)
+        _apply_val("RENDER_WORKERS", "render_workers", int)
+        _apply_val("NVENC_PRESET", "nvenc_preset", str)
+        _apply_val("NVENC_HWACCEL", "nvenc_hwaccel", bool)
         _apply_val("NVENC_CQ", "nvenc_cq")
         _apply_val("NVENC_MAXRATE_FACTOR", "nvenc_maxrate_factor", float)
         _apply_val("NVENC_MIN_MAXRATE", "nvenc_min_maxrate", int)
@@ -296,6 +352,7 @@ def apply_notebook_profile(name, preserve_overrides=False):
     MERGED_DIR = os.path.join(BASE_OUT_DIR, "merged")
     WORK_DIR = os.path.join(BASE_OUT_DIR, "work")
     CACHE_PATH = os.path.join(BASE_OUT_DIR, "translation_cache.json")
+    _sync_debug_log_dir()
     _legacy_cache = os.path.join(WORK_DIR, "translate_cache.json")
     CACHE_PROV_PATH = os.path.join(BASE_OUT_DIR, "translation_cache_prov.json")
     _legacy_prov = os.path.join(WORK_DIR, "translate_cache_prov.json")
@@ -365,8 +422,9 @@ def _fallback_text_llm(prompt):
     cands = []
     cf_tok = _get_secret("CF_API_TOKEN")
     if cf_tok and CF_API_URL:
-        cands.append((CF_API_URL, cf_tok, LLAMA_MODEL))
-    tr_tok = _get_secret("TIPROUTER_API_KEY")
+        for _cfm in (globals().get("CF_MODELS") or [LLAMA_MODEL]):
+            cands.append((CF_API_URL, cf_tok, _cfm))
+    tr_tok = _get_secret("TIPROUTER_API_KEY") if globals().get("TIPROUTER_ENABLED", False) else ""
     if tr_tok:
         cands.append((TIPROUTER_URL, tr_tok, STEP_MODEL))
     for url, key, model in cands:
@@ -427,8 +485,9 @@ def save_cache():
 
 _n_vid_cfg = len(list_episode_videos(EPISODES_DIR, MAX_EPISODES)) if MAX_EPISODES != 0 else 0
 _n_img_cfg = len(find_context_images(EPISODES_DIR))
+_n_meta_cfg = len(find_context_metadata_files(EPISODES_DIR)) if "find_context_metadata_files" in globals() else 0
 print("Episodes dir         :", EPISODES_DIR, "| ada:" if os.path.isdir(EPISODES_DIR) else "| TIDAK ADA!")
-print("Video ditemukan      :", _n_vid_cfg, "| gambar konteks:", _n_img_cfg)
+print("Video ditemukan      :", _n_vid_cfg, "| metadata:", _n_meta_cfg, "| gambar konteks:", _n_img_cfg)
 print("Per-episode SRT/JSON :", PER_EP_DIR)
 print("Hardsub ID dir       :", HARDSUB_EP_DIR)
 print("Merged dir           :", MERGED_DIR)

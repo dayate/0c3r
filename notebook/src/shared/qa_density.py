@@ -13,7 +13,7 @@ def density_report(episodes, log_fn=None):
         if med > 0 and v < 0.7 * med:
             msg = (f"[qa] PERINGATAN {n}: {v:.1f} baris/menit "
                    f"({100 * v / med:.0f}% median). Cek ROI/MIN_CONF, "
-                   f"mungkin subtitle terlewat.")
+                   f"mungkin subtitle terlewat atau adegan montase/aksi minim dialog.")
             _log(msg)
             warnings.append(n)
     return warnings

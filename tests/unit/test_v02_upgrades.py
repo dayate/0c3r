@@ -279,12 +279,17 @@ def test_translate_bisection_and_single_key_warning(tmp_path, monkeypatch):
     _exec_cell("cell_01b_validate.py", ns)
     _exec_cell("cell_06_translate.py", ns)
 
+    ns["TRANSLATE_PROVIDER"] = "auto"
+    ns["TIPROUTER_ENABLED"] = True
     monkeypatch.setenv("CF_API_TOKEN", "cf-tok")
     monkeypatch.setenv("CF_ACCOUNT_ID", "cf-acc")
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv("TIPROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("TIPROUTER_API_KEY", raising=False)
     ns["CF_API_URL"] = "https://api.cloudflare.com/client/v4/accounts/cf-acc/ai/v1/chat/completions"
     ns["TRANSLATE_BISECT_MIN"] = 10
+    ns["LLAMA_CHUNK"] = 40
 
     seen_sizes = []
 
@@ -294,7 +299,7 @@ def test_translate_bisection_and_single_key_warning(tmp_path, monkeypatch):
             return ["salah"]
         return [f"Terjemahan {i}" for i in range(len(lines))]
 
-    ns["llama_translate"] = _fake_llama
+    ns["cf_translate"] = lambda lines, m=None: _fake_llama(lines)
     ns["gemini_translate"] = lambda *a: (_ for _ in ()).throw(AssertionError("Gemini jangan dipanggil"))
     ns["tiprouter_translate"] = lambda *a: (_ for _ in ()).throw(AssertionError("Step jangan dipanggil"))
     logs = []
@@ -305,12 +310,12 @@ def test_translate_bisection_and_single_key_warning(tmp_path, monkeypatch):
     assert not failed and all(s["text_id"].startswith("Terjemahan ") for s in out_segs)
     assert seen_sizes == [40, 20, 20]
 
-    assert sum("Gemini (3 varian) dilewati" in ln for ln in logs) == 1
+    assert sum(f"Gemini ({len(ns['GEMINI_MODELS'])} varian) dilewati" in ln for ln in logs) == 1
     assert sum("Step dilewati" in ln for ln in logs) == 1
     logs.clear()
     ns["_cache"].clear()
     ns["translate_segments"]([{"start": 0.1, "end": 0.9, "text_zh": "新句"}])
-    assert sum("Gemini (3 varian) dilewati" in ln for ln in logs) == 0
+    assert sum(f"Gemini ({len(ns['GEMINI_MODELS'])} varian) dilewati" in ln for ln in logs) == 0
     assert sum("Step dilewati" in ln for ln in logs) == 0
 
 
@@ -605,8 +610,10 @@ def test_dedupe_consecutive_id_and_drop_translation(tmp_path, monkeypatch):
     _exec_cell("cell_06_translate.py", ns)
     monkeypatch.setenv("CF_API_TOKEN", "cf-tok")
     monkeypatch.setenv("CF_ACCOUNT_ID", "cf-acc")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("TIPROUTER_API_KEY", raising=False)
     ns["CF_API_URL"] = "https://api.cloudflare.com/client/v4/accounts/cf-acc/ai/v1/chat/completions"
-    ns["llama_translate"] = lambda lines: ["[DROP]" for _ in lines]
+    ns["cf_translate"] = lambda lines, m=None: ["[DROP]" for _ in lines]
     segs, failed = ns["translate_segments"]([{"start": 0.0, "end": 1.0, "text_zh": "乱码 129 C"}])
     assert not failed
     assert segs[0].get("drop") is True and segs[0]["text_id"] == ""
@@ -677,6 +684,8 @@ def test_secondary_drop_guard_latin_noise_and_llama_preamble(tmp_path, monkeypat
     _exec_cell("cell_06_translate.py", ns)
     monkeypatch.setenv("CF_API_TOKEN", "cf-tok")
     monkeypatch.setenv("CF_ACCOUNT_ID", "cf-acc")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("TIPROUTER_API_KEY", raising=False)
     monkeypatch.setenv("GEMINI_API_KEY", "gem-tok")
     ns["CF_API_URL"] = "https://api.cloudflare.com/client/v4/accounts/cf-acc/ai/v1/chat/completions"
 
@@ -696,9 +705,9 @@ def test_secondary_drop_guard_latin_noise_and_llama_preamble(tmp_path, monkeypat
     out_api = ns["_translate_via_api"]("https://example.com", "k", "m", ["一", "二"], 10)
     assert out_api == ["Halo", "Dunia"]
 
-    ns["llama_translate"] = lambda lines: ["[DROP]" for _ in lines]
+    ns["cf_translate"] = lambda lines, m=None: ["[DROP]" for _ in lines]
     ns["gemini_translate"] = lambda lines, m: [
-        "(Efek El Nino makin parah)" if m == "gemini-3.5-flash-lite" else None for _ in lines
+        "(Efek El Nino makin parah)" if m == "gemini-3-flash-preview" else None for _ in lines
     ]
     segs = [
         {"start": 0.0, "end": 1.0, "text_zh": "(随着厄尔尼诺气候效应加深)", "track": "secondary"},
@@ -776,6 +785,8 @@ def test_strict_llm_batch_parser_and_meta_comment_rejection(tmp_path, monkeypatc
     _exec_cell("cell_06_translate.py", ns)
     monkeypatch.setenv("CF_API_TOKEN", "cf-tok")
     monkeypatch.setenv("CF_ACCOUNT_ID", "cf-acc")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("TIPROUTER_API_KEY", raising=False)
     monkeypatch.setenv("GEMINI_API_KEY", "gem-tok")
     ns["CF_API_URL"] = "https://api.cloudflare.com/client/v4/accounts/cf-acc/ai/v1/chat/completions"
 
@@ -814,14 +825,16 @@ def test_strict_llm_batch_parser_and_meta_comment_rejection(tmp_path, monkeypatc
 
     ns["_cache"].clear()
     ns["_cache_prov"].clear()
-    ns["llama_translate"] = lambda lines: [
-        '(Tidak ada terjemahan yang tepat, mungkin "tidak berkelas")' if ln == "没品"
-        else ("(Tidak dapat diterjemahkan karena kalimat rusak)" if ln == "22 C" else "Halo")
-        for ln in lines
-    ]
-    ns["gemini_translate"] = lambda lines, m: [
-        "Tidak berkelas" if (m == "gemini-3.5-flash-lite" and ln == "没品") else None for ln in lines
-    ]
+    ns["gemini_translate"] = lambda lines, m: (
+        [
+            '(Tidak ada terjemahan yang tepat, mungkin "tidak berkelas")' if ln == "没品"
+            else ("(Tidak dapat diterjemahkan karena kalimat rusak)" if ln == "22 C" else "Halo")
+            for ln in lines
+        ] if m == "gemini-3.6-flash" else [
+            "Tidak berkelas" if (m == "gemini-3-flash-preview" and ln == "没品") else None
+            for ln in lines
+        ]
+    )
     tr_segs, failed = ns["translate_segments"]([
         {"start": 0.0, "end": 1.0, "text_zh": "你好", "track": "dialog"},
         {"start": 1.0, "end": 2.0, "text_zh": "没品", "track": "dialog"},
@@ -919,6 +932,8 @@ def test_consensus_drop_on_long_cjk_ocr_gibberish(tmp_path, monkeypatch):
     _exec_cell("cell_06_translate.py", ns)
     monkeypatch.setenv("CF_API_TOKEN", "cf-tok")
     monkeypatch.setenv("CF_ACCOUNT_ID", "cf-acc")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("TIPROUTER_API_KEY", raising=False)
     monkeypatch.setenv("GEMINI_API_KEY", "gem-tok")
     monkeypatch.setenv("TIPROUTER_API_KEY", "tip-tok")
     ns["CF_API_URL"] = "https://api.cloudflare.com/client/v4/accounts/cf-acc/ai/v1/chat/completions"
@@ -928,12 +943,17 @@ def test_consensus_drop_on_long_cjk_ocr_gibberish(tmp_path, monkeypatch):
     g3 = "大角在0天人四婴码国带史通巨盈组可宁开橱氏"
     g4 = "扮大您在限系人包安动国带买通盈组可了开厨义"
 
+    ns["TRANSLATE_PROVIDER"] = "auto"
+    ns["_cache"].clear()
+    ns["_cache_prov"].clear()
     calls = {"gem": [], "step": 0}
-    ns["llama_translate"] = lambda lines: ["Halo" if x == "你好" else "[DROP]" for x in lines]
+    ns["cf_translate"] = lambda *a, **kw: (_ for _ in ()).throw(AssertionError("cf should not be called after consensus drop"))
 
     def _gem(lines, model):
         calls["gem"].append(model)
-        if model == "gemini-3.5-flash-lite":
+        if model == "gemini-3.6-flash":
+            return ["Halo" if x == "你好" else "[DROP]" for x in lines]
+        if model == "gemini-3-flash-preview":
             return ["[DROP]" for _ in lines]
         raise AssertionError(f"model {model} should not be called after consensus drop")
 
@@ -951,10 +971,10 @@ def test_consensus_drop_on_long_cjk_ocr_gibberish(tmp_path, monkeypatch):
     assert failed == []
     assert out_segs[0]["text_id"] == "Halo"
     assert all(s.get("drop") is True and s["text_id"] == "" for s in out_segs[1:])
-    assert calls["gem"] == ["gemini-3.5-flash-lite"]
+    assert calls["gem"] == ["gemini-3.6-flash", "gemini-3-flash-preview"]
     assert ns["_cache_get"](g1) == "__DROP_CONFIRMED__"
 
-    ns["llama_translate"] = lambda *a: (_ for _ in ()).throw(AssertionError("cache should hit"))
+    ns["cf_translate"] = lambda *a, **kw: (_ for _ in ()).throw(AssertionError("cache should hit"))
     ns["gemini_translate"] = lambda *a: (_ for _ in ()).throw(AssertionError("cache should hit"))
     out_cached, failed_cached = ns["translate_segments"]([
         {"start": 50.0, "end": 51.0, "text_zh": g1, "track": "dialog"},

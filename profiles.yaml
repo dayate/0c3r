@@ -14,6 +14,8 @@ defaults:
   auto_probe_roi: true
   auto_glossary: true
   translate_mode: episode
+  translate_provider: auto
+  tiprouter_enabled: false
   translate_on_err: continue
   enable_funasr_verify: false
   ocr_workers: 1
@@ -21,16 +23,19 @@ defaults:
   ocr_window_frames: 60
   ocr_hwaccel: false
   ocr_model_version: ""
-  llama_chunk: 60
+  llama_chunk: 25
   blur_mode: none
   blur_radius: 20
   blur_time_pad: 0.4
   always_blur: true
   crf: 26
   video_codec: hevc
+  render_workers: 1
+  nvenc_preset: p3
+  nvenc_hwaccel: true
   nvenc_cq: null
-  nvenc_maxrate_factor: 1.8
-  nvenc_min_maxrate: 900000
+  nvenc_maxrate_factor: 1.35
+  nvenc_min_maxrate: 550000
   bitrate_factor: 0
   ocr_resize_filter: lanczos
   parallel_ocr_whisper: false
@@ -53,6 +58,8 @@ profiles:
     whisper_enabled: false
     parallel_ocr_whisper: false
     ocr_workers: 1
+    ocr_hwaccel: true
+    render_workers: 2
     whisper_model: large-v3-turbo
     whisper_beam: 5
 
@@ -71,6 +78,8 @@ profiles:
     whisper_enabled: false
     parallel_ocr_whisper: false
     ocr_workers: 2
+    ocr_hwaccel: true
+    render_workers: 3
     whisper_model: small
     whisper_beam: 1
 
@@ -87,6 +96,8 @@ profiles:
     whisper_enabled: false
     parallel_ocr_whisper: false
     ocr_workers: 1
+    ocr_hwaccel: true
+    render_workers: 2
     whisper_model: small
     whisper_beam: 1
     blur_mode: none

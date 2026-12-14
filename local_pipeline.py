@@ -44,7 +44,7 @@ from shared.multisub import (
     detect_dialog_band, clean_dialog_ocr_text, is_drop_translation,
     is_llm_meta_comment, is_unverified_single_char_noise,
     merge_consecutive_duplicate_id, build_ass_content,
-    can_drop_source_zh, is_latin_ocr_noise,
+    can_drop_source_zh, is_latin_ocr_noise, detect_batch_alignment_shift,
 )
 INPUT_DIR = os.path.join(BASE_DIR, "input")
 OUTPUT_DIR = os.path.join(BASE_DIR, "output")
@@ -167,12 +167,12 @@ TEXT_GATE = True
 TEXT_GATE_MIN_BRIGHT = 0.05
 FRAME_DEDUPE_THRESHOLD = 2.0
 PASSTHROUGH_MIN_LEN = 5
-TRANSLATE_BISECT_MIN = 25
+TRANSLATE_BISECT_MIN = 10
 DRAMA_CONTEXT = {}
 MULTI_SUBTITLE = False
 NAMECARD_MODE = "drop"
 SUB_POS_MODE = "below_zh"
-LLAMA_CHUNK = 40
+LLAMA_CHUNK = 25
 DIALOG_BAND = None
 OVERLAY_ROI = (0.05, 0.15, 0.95, 0.55)
 OVERLAY_MAX_EPS = 3
@@ -187,10 +187,20 @@ CF_API_URL = (
     f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/v1/chat/completions"
     if CF_ACCOUNT_ID else ""
 )
-LLAMA_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+CF_MODELS = [
+    "@cf/mistralai/mistral-small-3.1-24b-instruct",
+    "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+]
+LLAMA_MODEL = CF_MODELS[0]
 LLAMA_MAX_TOKENS = 4096
 GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
-GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-flash-lite-latest"]
+GEMINI_MODELS = [
+    "gemini-3.6-flash",
+    "gemini-3-flash-preview",
+    "gemini-3.5-flash",
+    "gemini-flash-lite-latest",
+    "gemini-3.1-flash-lite",
+]
 TIPROUTER_URL = "https://api.ciprouter.com/v1/chat/completions"
 STEP_MODEL = "step-3.7-flash"
 TRANSLATE_CHUNK = 300
@@ -1158,8 +1168,9 @@ def _translate_via_api(url, key, model, lines, timeout, max_tokens=None, down_ke
 _NO_KEY_PROVIDERS = set()
 
 
-def llama_translate(lines):
+def cf_translate(lines, model=None):
     global _CF_KEY_WARNED
+    m = model or LLAMA_MODEL
     key = (os.environ.get("CF_API_TOKEN") or "").strip()
     cf_acc = (os.environ.get("CF_ACCOUNT_ID") or "").strip()
     cf_url = CF_API_URL or (
@@ -1167,14 +1178,18 @@ def llama_translate(lines):
         if cf_acc else ""
     )
     if not key or not cf_url:
-        _NO_KEY_PROVIDERS.add("llama")
+        _NO_KEY_PROVIDERS.add(m)
         if not _CF_KEY_WARNED:
-            log.warning("[tr] Llama dilewati: CF_ACCOUNT_ID atau CF_API_TOKEN tidak ada")
+            log.warning("[tr] Cloudflare/Llama dilewati: CF_ACCOUNT_ID atau CF_API_TOKEN tidak ada")
             _CF_KEY_WARNED = True
         return None
-    return _translate_via_api(cf_url, key, LLAMA_MODEL, lines,
+    return _translate_via_api(cf_url, key, m, lines,
                               TRANSLATE_TIMEOUT, max_tokens=LLAMA_MAX_TOKENS,
-                              down_key="llama")
+                              down_key=m)
+
+
+def llama_translate(lines):
+    return cf_translate(lines, LLAMA_MODEL)
 
 
 def gemini_translate(lines, model):
@@ -1323,14 +1338,13 @@ def translate_segments(segs):
         log.info("[tr] %d baris noise non-Mandarin dibuang", n_noise)
 
     uniq = list(dict.fromkeys(todo))
-    stats = {"llama": 0, "gemini-3.5-flash-lite": 0, "gemini-3.1-flash-lite": 0,
-             "gemini-flash-lite-latest": 0, "step": 0}
+    stats = {}
     drop_votes = {}
     _cand_provs = []
     _cf_tok = (os.environ.get("CF_API_TOKEN") or "").strip()
     _cf_acc = (os.environ.get("CF_ACCOUNT_ID") or "").strip()
     if _cf_tok and (CF_API_URL or _cf_acc):
-        _cand_provs.append("llama")
+        _cand_provs.extend(CF_MODELS)
     if (os.environ.get("GEMINI_API_KEY") or "").strip():
         _cand_provs.extend(GEMINI_MODELS)
     if (os.environ.get("TIPROUTER_API_KEY") or "").strip():
@@ -1353,7 +1367,7 @@ def translate_segments(segs):
                 if _can_drop_zh(zh):
                     ck = _cache_key(zh)
                     _cache[ck] = "__DROP__"
-                    stats[prov] += 1
+                    stats[prov] = stats.get(prov, 0) + 1
                     _cache_prov[ck] = prov
                     n += 1
                 else:
@@ -1362,13 +1376,13 @@ def translate_segments(segs):
                     if len(voters) >= need_votes:
                         ck = _cache_key(zh)
                         _cache[ck] = "__DROP_CONFIRMED__"
-                        stats[prov] += 1
+                        stats[prov] = stats.get(prov, 0) + 1
                         _cache_prov[ck] = prov
                         n += 1
             elif id_ and id_ != zh and not has_mandarin(id_):
                 ck = _cache_key(zh)
                 _cache[ck] = id_
-                stats[prov] += 1
+                stats[prov] = stats.get(prov, 0) + 1
                 _cache_prov[ck] = prov
                 n += 1
         return n
@@ -1394,9 +1408,16 @@ def translate_segments(segs):
                 return 0
             out = fn(chunk)
             if _batch_ok(chunk, out):
-                n_saved = _simpan(chunk, out, label)
-                save_cache()
-                return n_saved
+                shift_reason = detect_batch_alignment_shift(
+                    chunk, out, glossary_names=globals().get("GLOSSARY_NAMES") or {}
+                )
+                if shift_reason:
+                    log.warning("[tr] %s terdeteksi pergeseran baris (%s), tolak batch %d baris",
+                                label, shift_reason, len(chunk))
+                else:
+                    n_saved = _simpan(chunk, out, label)
+                    save_cache()
+                    return n_saved
             if down_key and (is_down(down_key) or down_key in _NO_KEY_PROVIDERS):
                 return 0
             if len(chunk) > bisect_min:
@@ -1413,8 +1434,9 @@ def translate_segments(segs):
             log.info("[tr] %s tersimpan %d/%d (sisa %d)", label, n_saved, len(chunk), len(_belum()))
         log.info("[tr] %s total tersimpan %d/%d (sisa %d)", label, n_total, len(still), len(_belum()))
 
-    _run_rung(llama_translate, "llama", down_key="llama",
-              chunk_size=int(globals().get("LLAMA_CHUNK", 40)))
+    for _m in CF_MODELS:
+        _run_rung(lambda chunk, _m=_m: cf_translate(chunk, _m), _m, down_key=_m,
+                  chunk_size=int(globals().get("LLAMA_CHUNK", 25)))
     for _m in GEMINI_MODELS:
         _run_rung(lambda chunk, _m=_m: gemini_translate(chunk, _m), _m, down_key=_m)
     _run_rung(lambda chunk: tiprouter_translate(chunk, STEP_MODEL), "step", down_key="step")
@@ -1440,9 +1462,9 @@ def translate_segments(segs):
                      "reason": "all_providers_failed"}
                     for s in segs
                     if not s.get("drop") and (s.get("text_zh") or "").strip() and not s.get("text_id")]
-    log.info("[tr] llama=%d gemini35=%d gemini31=%d gemini-latest=%d step=%d gagal=%d | %d/%d segmen",
-             stats["llama"], stats["gemini-3.5-flash-lite"], stats["gemini-3.1-flash-lite"],
-             stats["gemini-flash-lite-latest"], stats["step"], len(failed_final), done, len(segs))
+    _stat_parts = " ".join(f"{k}={v}" for k, v in stats.items() if v) or "none=0"
+    log.info("[tr] %s gagal=%d | %d/%d segmen",
+             _stat_parts, len(failed_final), done, len(segs))
     return segs, failed_final
 
 

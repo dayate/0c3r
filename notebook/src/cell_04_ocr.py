@@ -1,4 +1,4 @@
-import glob, json, os, re, shutil, subprocess, time
+import glob, json, os, queue, re, shutil, subprocess, threading, time
 
 from tqdm.auto import tqdm
 
@@ -58,27 +58,47 @@ def _silence_rapidocr():
 
 
 def _inspect_rapidocr_providers(engine):
+    def _find_providers(obj, depth=0, seen=None):
+        if obj is None or depth > 4:
+            return None
+        if seen is None:
+            seen = set()
+        oid = id(obj)
+        if oid in seen:
+            return None
+        seen.add(oid)
+        gp = getattr(obj, "get_providers", None)
+        if callable(gp):
+            try:
+                return list(gp())
+            except Exception:
+                pass
+        for attr in ("session", "infer", "ort_session", "predictor", "net"):
+            sub = getattr(obj, attr, None)
+            if sub is not None:
+                found = _find_providers(sub, depth + 1, seen)
+                if found is not None:
+                    return found
+        try:
+            items = vars(obj).values()
+        except Exception:
+            items = ()
+        for val in items:
+            if val is not None and not isinstance(val, (str, bytes, int, float, bool, list, tuple, dict, set)):
+                found = _find_providers(val, depth + 1, seen)
+                if found is not None:
+                    return found
+        return None
+
     def _prov(comp):
         if comp is None:
             return "?"
-        for path in (("session", "session"), ("session",), ("infer", "session")):
-            cur = comp
-            ok = True
-            for attr in path:
-                cur = getattr(cur, attr, None)
-                if cur is None:
-                    ok = False
-                    break
-            if ok and callable(getattr(cur, "get_providers", None)):
-                try:
-                    return list(cur.get_providers())
-                except Exception:
-                    pass
-        return type(comp).__name__
+        found = _find_providers(comp)
+        return found if found is not None else type(comp).__name__
 
-    det_p = _prov(getattr(engine, "text_det", None))
-    rec_p = _prov(getattr(engine, "text_rec", None))
-    return det_p, rec_p
+    det_comp = next((getattr(engine, a, None) for a in ("text_det", "text_detector", "det") if getattr(engine, a, None) is not None), None)
+    rec_comp = next((getattr(engine, a, None) for a in ("text_rec", "text_recognizer", "rec") if getattr(engine, a, None) is not None), None)
+    return _prov(det_comp), _prov(rec_comp)
 
 
 def get_engine():
@@ -335,10 +355,36 @@ def ocr_chunk_v3(vid_path, start, dur, out_json, bar=None, stem="", scan_overlay
                     prev_out = out
                 buf.clear()
 
+            q = queue.Queue(maxsize=16)
+            stop_ev = threading.Event()
+
+            def _reader():
+                try:
+                    while not stop_ev.is_set():
+                        raw = p.stdout.read(nbytes)
+                        if len(raw) < nbytes:
+                            break
+                        while not stop_ev.is_set():
+                            try:
+                                q.put(raw, timeout=0.2)
+                                break
+                            except queue.Full:
+                                continue
+                finally:
+                    while True:
+                        try:
+                            q.put(None, timeout=0.2)
+                            break
+                        except queue.Full:
+                            if stop_ev.is_set():
+                                break
+
+            reader_t = threading.Thread(target=_reader, daemon=True)
+            reader_t.start()
             try:
                 while True:
-                    raw = p.stdout.read(nbytes)
-                    if len(raw) < nbytes:
+                    raw = q.get()
+                    if raw is None:
                         break
                     nframes += 1
                     crop_rgb = np.frombuffer(raw, np.uint8).reshape(ch, cw, 3)
@@ -367,7 +413,14 @@ def ocr_chunk_v3(vid_path, start, dur, out_json, bar=None, stem="", scan_overlay
                             _flush_main()
                 _flush_main()
             finally:
+                stop_ev.set()
+                while not q.empty():
+                    try:
+                        q.get_nowait()
+                    except queue.Empty:
+                        break
                 p.stdout.close()
+                reader_t.join(timeout=2.0)
                 rc_inner = p.wait()
             return rc_inner
 
@@ -591,6 +644,7 @@ def ocr_episode(vid_path, i=None, total=None, bar=None):
         if trk_w["counts"].get("dialog", 0) > trk_info["counts"].get("dialog", 0):
             segs, trk_info = segs_w, trk_w
             roi_fallback = True
+    segs = [s for s in segs if (s.get("text_zh") or "").strip()]
     if "STAGE_TIMES" in globals():
         STAGE_TIMES["ocr"] = STAGE_TIMES.get("ocr", 0.0) + totals["ocr"]
     write_json_atomic(ep_json, {
@@ -693,7 +747,7 @@ def _run_ocr_multi_gpu(pending_videos, n_workers):
         ocr_fingerprint, to_simplified, clean_zh_for_match, zh_match_score,
         is_unverified_single_char_noise, is_flash_gibberish, _join_horiz_group_text,
         _fuzzy_zh_sim, cluster_frame_detections, track_chunk_clusters_v3, track_chunk_clusters,
-        detect_dialog_band, clean_dialog_ocr_text, classify_episode_tracks,
+        detect_dialog_band, _is_phone_ui_noise, clean_dialog_ocr_text, is_latin_ocr_noise, classify_episode_tracks,
         compute_crop_rect,
         _preload_cuda_libs, _assert_cuda, _silence_rapidocr, _inspect_rapidocr_providers, get_engine,
         _pil_resample, upscale_crop, load_crop, roi_sama, _bbox,
@@ -702,7 +756,7 @@ def _run_ocr_multi_gpu(pending_videos, n_workers):
         ocr_chunk_v3, ocr_segments, ocr_episode,
     ]
     worker_code_lines = [
-        "import glob, json, os, re, shutil, subprocess, sys, time",
+        "import glob, json, os, queue, re, shutil, subprocess, sys, threading, time",
         "from collections import Counter",
         "import numpy as np",
         "from PIL import Image",
@@ -723,8 +777,10 @@ def _run_ocr_multi_gpu(pending_videos, n_workers):
         "_TRACK_ORDER = {'dialog': 0, 'secondary': 1, 'namecard': 2}",
         "_PHONE_UI_WORDS = {'拒绝', '提醒我', '接听', '取消', '确定', '返回', '发送'}",
         "_KEEP_ACRONYMS = frozenset({'CEO','VIP','DNA','APP','ICU','KTV','TV','OK','NO','AI','HR','PR','VP','IT','IP','DJ','MC','PK','VS'})",
+        "_UNIT_ALLOW = frozenset({'USD','RMB','CNY','EUR','GBP','JPY','IDR','VIP','CEO','KM','KG','ML','AM','PM','GB','MB','TB'})",
         "_LEAD_NOISE_RE = re.compile(r'^([A-Z]{1,2}|[A-Z]{4,})\\s+(?=[\\u4e00-\\u9fff])')",
-        "_TRAIL_NOISE_RE = re.compile(r'(?<=[\\u4e00-\\u9fff。！？?!…])\\s+([0-9]|[A-Z]{1,2}|[A-Z]{4,}(?:\\s+[A-Z]{2,})*)$')",
+        "_TRAIL_NOISE_RE = re.compile(r'(?<=[\\u4e00-\\u9fff。！？?!…])\\s*(?:[京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤青藏川宁琼港澳使领][A-Z][A-Z0-9]{4,6}|\\s+(?:[0-9]|\\d{5,}|[A-Z]{1,2}\\d{4,}|[A-Z0-9]*\\d[A-Z0-9]{3,}|[A-Za-z]*\\d[A-Za-z0-9]{2,}[a-z]|[A-Z]{1,2}|[A-Z]{4,}(?:\\s+[A-Z]{2,})*|\\d+\\.\\d+(?:\\s+[A-Z0-9]{2,})*))$')",
+        "_PLATE_GLUED_RE = re.compile(r'[京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤青藏川宁琼港澳使领][A-Z][A-Z0-9]{4,6}')",
     ]
     try:
         for fn_obj in helper_objs:
@@ -765,6 +821,7 @@ if MAX_EPISODES > 0 and globals().get("WHISPER_ENABLED", False) and globals().ge
     dlog(f"[ocr] mode paralel OCR+Whisper aktif ({len(videos)} episode): dijalankan bersamaan di cell Whisper")
     _ocr_summary = f"[ocr] mode paralel aktif ({len(videos)} episode): lanjut ke cell Whisper (5b)"
 else:
+    _pending_cnt_before = len(_pending_ocr_videos(videos))
     _workers = int(globals().get("OCR_WORKERS", 1) or 1)
     _gpu_cnt = _detect_cuda_gpu_count() if _workers > 1 else 0
     _pending_vids = _pending_ocr_videos(videos) if (_workers > 1 and _gpu_cnt >= 2) else []
@@ -780,7 +837,7 @@ else:
         _segs, _d, _w, _h = ocr_episode(vid_path, i, len(videos), bar=_ocr_bar)
         _n_ocr_seg += len(_segs)
     _dt_ocr = time.time() - _t_ocr0
-    if "STAGE_TIMES" in globals():
+    if "STAGE_TIMES" in globals() and (_pending_cnt_before > 0 or not STAGE_TIMES.get("ocr", 0.0)):
         STAGE_TIMES["ocr"] = _dt_ocr
     _ocr_summary = f"[ocr] selesai: {len(videos)} episode, {_n_ocr_seg} segmen, {_dt_ocr:.1f} dtk"
 print(_ocr_summary, flush=True)

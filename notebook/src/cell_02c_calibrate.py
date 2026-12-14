@@ -88,6 +88,10 @@ else:
 
 _ctx_now = globals().get("DRAMA_CONTEXT") or {}
 _ctx_names = _ctx_now.get("names") or {}
+_exp_eps = int(_ctx_now.get("expected_episode_count") or 0)
+if _exp_eps and _calib_videos:
+    _st_msg = "cocok dengan metadata" if len(_calib_videos) == _exp_eps else "BERBEDA — cek folder input!"
+    print(f"[kalibrasi] Kelengkapan episode: {len(_calib_videos)}/{_exp_eps} ({_st_msg})", flush=True)
 print(f"[kalibrasi] Judul: {_ctx_now.get('title_id') or _ctx_now.get('title_zh') or '-'} | "
       f"Tokoh: {len(_ctx_names)} nama -> {dict(list(_ctx_names.items())[:10])}", flush=True)
 

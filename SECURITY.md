@@ -3,7 +3,7 @@
 ## Aturan Secret
 
 - API key (`CF_ACCOUNT_ID`, `CF_API_TOKEN`, `GEMINI_API_KEY`, `TIPROUTER_API_KEY`, `HF_TOKEN`) **tidak boleh** ditulis ke notebook, file konfigurasi repo, maupun log.
-- Di Google Colab, simpan seluruh kredensial lewat panel **Secrets** (`userdata.get`). Di lingkungan lokal/CI, gunakan environment variable.
+- Di Google Colab dan Kaggle, simpan seluruh kredensial lewat panel **Secrets**. Di lingkungan lokal/CI, gunakan environment variable.
 
 ## Catatan Rotasi Token Cloudflare (`S5-02`)
 

@@ -2,6 +2,19 @@
 
 Semua perubahan penting proyek ini, terbaru dulu. Tanggal WIB.
 
+## v3.5 (2026-12-15)
+
+Penyempurnaan lanjutan V3.4 dan V3.5 untuk ketahanan metadata, akurasi terjemahan/OCR pada drama nyata, kecepatan render paralel, serta pemulihan episode gagal:
+- **V3.5 — Metadata Lokal, Provider Order, Render Paralel & Retry Cell:**
+  - **Metadata Lokal & Anti-Pinyin (`shared/drama_context.py`, `cell_02c_calibrate.py`):** parser `parse_drama_json()` dan `parse_drama_txt()` + cek kelengkapan jumlah episode terhadap metadata; filter `_is_raw_pinyin_term()` dan `_COMMON_NON_NAME_WORDS` pada `merge_auto_glossary()`.
+  - **Rantai Translate (`cell_01_config.py`, `cell_06_translate.py`, `cell_02_preflight.py`):** tambah `TRANSLATE_PROVIDER="auto"` (prioritas baru **Gemini** `gemini-3.6-flash` → `3-flash-preview` → `3.5-flash` → `flash-lite-latest` → `3.1-flash-lite` → **Cloudflare** `@cf/mistralai/mistral-small-3.1-24b-instruct` → `@cf/meta/llama-3.3-70b-instruct-fp8-fast`), `LLAMA_CHUNK=25`, `TIPROUTER_ENABLED=False` default, auto-skip model HTTP 400/404 sisa sesi, serta pembersihan otomatis `*_review.json` lama saat episode sukses.
+  - **Cell Retry Episode Gagal (`cell_07b_retry_failed.py`, `build_colab_nb.py`):** notebook menjadi **19 cell** (9 tahap) dengan cell khusus mendeteksi dan mengulang hanya episode yang OCR/translate/render-nya gagal atau belum lengkap.
+  - **Render Paralel & OCR Threading (`cell_07_render.py`, `cell_04_ocr.py`, `profiles.yaml`):** `RENDER_WORKERS` (`2` Colab/PC, `3` Kaggle), `NVENC_PRESET="p3"`, `NVENC_HWACCEL=True`, `NVENC_MAXRATE_FACTOR=1.35`, `NVENC_MIN_MAXRATE=550_000`, single `probe()` per episode, `OCR_HWACCEL=True`, reader thread `queue.Queue` di pipe FFmpeg OCR, `_is_phone_ui_noise()`, dan auto-rotate `log-colab.txt` saat `BASE_OUT_DIR` berubah (`cell_01c_debug_log.py`).
+  - **Perapian Repo & Sinkronisasi Docs:** hapus direktori kosong `glossary/` dan `tests/fixtures/`, hapus shim lama `notebook/src/qa_density.py`, perbaiki isolasi env `test_v02_upgrades.py`, dan sinkronkan seluruh dokumentasi ke V3.5.
+- **V3.4 — Alignment Guard, Noise Filter Lanjutan & Outlier Merge:**
+  - Tambah `detect_batch_alignment_shift()` (`shared/multisub.py`) untuk menolak batch LLM yang bergeser antarbaris (sambil mengizinkan split frasa D-M valid) dan turunkan `TRANSLATE_BISECT_MIN=10`.
+  - Perkuat filter OCR: horizontal gap split di `cluster_frame_detections`, strip plat/serial/badge di `clean_dialog_ocr_text`, penyempurnaan `is_latin_ocr_noise`, drop segmen outro tinggi berlebih di `classify_episode_tracks`, balanced 2-line `_wrap_text` + toleransi float `1e-6` (`shared/validate.py`), inspeksi rekursif `_inspect_rapidocr_providers`, `_LOG_LOCK` thread-safe di `dlog()`, serta normalisasi *outlier-only* sebelum concat di `cell_09_merge_vid.py`.
+
 ## v3.3 (2026-12-05)
 
 Evolusi arsitektur V3 (V3.0 → V3.1 → V3.2 → V3.3) menuju *pure OCR* berkecepatan tinggi, kalibrasi ROI otomatis, dan terjemahan kontekstual per episode:

@@ -16,10 +16,9 @@ def _wrap_text(text, max_len=MAX_CHARS_PER_LINE):
     text = (text or "").strip()
     if not text:
         return []
+    words = [w for w in text.replace("\n", " ").split(" ") if w]
     lines, cur = [], ""
-    for word in text.replace("\n", " ").split(" "):
-        if not word:
-            continue
+    for word in words:
         while len(word) > max_len:
             if cur:
                 lines.append(cur)
@@ -34,6 +33,17 @@ def _wrap_text(text, max_len=MAX_CHARS_PER_LINE):
             cur = word
     if cur:
         lines.append(cur)
+    if len(lines) == 2 and len(words) >= 2 and all(len(w) <= max_len for w in words):
+        best = None
+        for k in range(1, len(words)):
+            l1 = " ".join(words[:k])
+            l2 = " ".join(words[k:])
+            if len(l1) <= max_len and len(l2) <= max_len:
+                score = (abs(len(l1) - len(l2)), len(l1) < len(l2), k)
+                if best is None or score < best[0]:
+                    best = (score, [l1, l2])
+        if best is not None:
+            return best[1]
     return lines
 
 
@@ -115,15 +125,15 @@ def normalize_segments(segs):
             end = float(s["end"])
             if i + 1 < len(grp):
                 nxt = float(grp[i + 1]["start"])
-                if end > nxt - 0.04:
+                if end > nxt - 0.04 + 1e-6:
                     s = dict(s)
                     s["end"] = round(nxt - 0.04, 3)
                     end = float(s["end"])
                     stats["trimmed"] += 1
-            if end - start < MIN_DUR:
+            if end - start < MIN_DUR - 1e-6:
                 stats["dropped"] += 1
                 continue
-            if end - start > max_dur:
+            if end - start > max_dur + 1e-6:
                 s = dict(s)
                 s["end"] = round(start + max_dur, 3)
                 stats["trimmed"] += 1
@@ -149,7 +159,7 @@ def validate_segments(segs, check_id=True):
         prev_end_by_track[track] = max(prev_end or 0.0, end)
         dur = end - start
         max_dur = MAX_DUR_NAMECARD if track == "namecard" else MAX_DUR
-        if dur < MIN_DUR - 1e-6 or dur > max_dur:
+        if dur < MIN_DUR - 1e-6 or dur > max_dur + 1e-6:
             errors.append(f"segmen {idx}: durasi {dur:.2f}s di luar batas wajar")
         for key in ("text_zh", "text_id"):
             txt = (s.get(key) or "").strip()

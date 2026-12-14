@@ -19,16 +19,27 @@ for _p in (ROOT, NB_DIR, SRC):
         sys.path.insert(0, str(_p))
 
 from build_colab_nb import expand_includes
-from shared.drama_context import build_auto_glossary_prompt, merge_auto_glossary
+from shared.drama_context import (
+    build_auto_glossary_prompt,
+    load_or_build_drama_context,
+    merge_auto_glossary,
+    parse_drama_json,
+    parse_drama_txt,
+)
 from shared.funasr_verify import verify_episode_funasr
 from shared.multisub import (
     classify_episode_tracks,
+    clean_dialog_ocr_text,
     cluster_frame_detections,
+    detect_batch_alignment_shift,
+    heal_ocr_spike_sandwiches,
     is_flash_gibberish,
     is_latin_ocr_noise,
+    is_llm_meta_comment,
     track_chunk_clusters_v3,
 )
 from shared.roi_probe import WIDE_ROI, auto_probe_roi, compute_crop_rect
+from shared.validate import _wrap_text
 
 
 def _load_cfg_ns(tmp_path, profile="pc"):
@@ -195,6 +206,7 @@ def test_v3_auto_glossary_contextual_translate_and_nonblocking(tmp_path, monkeyp
     monkeypatch.setenv("CF_API_TOKEN", "cf-tok")
     monkeypatch.setenv("CF_ACCOUNT_ID", "cf-acc")
     ns["CF_API_URL"] = "https://api.cloudflare.com/client/v4/accounts/cf-acc/ai/v1/chat/completions"
+    ns["TRANSLATE_PROVIDER"] = "llama"
     ns["TRANSLATE_EPISODE_CHUNK"] = 5
     ns["LLAMA_CHUNK"] = 5
     ns["TRANSLATE_CONTEXT_LINES"] = 2
@@ -205,7 +217,7 @@ def test_v3_auto_glossary_contextual_translate_and_nonblocking(tmp_path, monkeyp
         seen_calls.append((list(lines), list(context_lines or [])))
         return [x.replace("台词", "Dialog ") for x in lines]
 
-    ns["llama_translate"] = _fake_llama
+    ns["cf_translate"] = lambda lines, m=None, context_lines=None: _fake_llama(lines, context_lines=context_lines)
     segs_8 = [{"start": float(i), "end": float(i) + 0.8, "text_zh": f"台词{i}", "track": "dialog"} for i in range(8)]
     segs_8.append({"start": 9.0, "end": 9.8, "text_zh": "台词0", "track": "dialog"})
     out_ep, failed_ep = ns["translate_segments"](segs_8)
@@ -227,7 +239,7 @@ def test_v3_auto_glossary_contextual_translate_and_nonblocking(tmp_path, monkeyp
     }), encoding="utf-8")
 
     ns["FAILED_EPISODES"] = []
-    ns["llama_translate"] = lambda lines, context_lines=None: None if lines == ["你好"] else ["Sampai jumpa"]
+    ns["cf_translate"] = lambda lines, m=None, context_lines=None: None if lines == ["你好"] else ["Sampai jumpa"]
     ns["gemini_translate"] = lambda *a, **kw: None
     ns["tiprouter_translate"] = lambda *a, **kw: None
     assert ns["translate_episode"](str(ep1), 1, 2) is False
@@ -356,7 +368,7 @@ def test_v31_roi_padding_latin_noise_overlap_dedupe_and_flash_filter(tmp_path):
 def test_v32_sequential_dedupe_diagnostics_and_llama_chunk(tmp_path):
     ns = _load_cfg_ns(tmp_path)
     assert ns["OCR_COARSE_STRIDE"] == 1
-    assert ns["LLAMA_CHUNK"] == 60
+    assert ns["LLAMA_CHUNK"] == 25
     assert ns["OCR_MODEL_VERSION"] == ""
     assert ns["FPS"] == 2.5
 
@@ -423,5 +435,588 @@ def test_v33_det_limit_and_latin_noise(tmp_path):
     _exec_cell("cell_04_ocr.py", ns)
     fp = ns["ocr_fingerprint"]()
     assert fp["det_limit"] == "max:960"
+
+
+def test_v34_shift_guard_spike_healer_and_noise_filters(tmp_path, monkeypatch):
+    for noisy in ("62093872", "144444444444444441", "A·8880", "B-1234"):
+        assert is_latin_ocr_noise(noisy) is True, noisy
+    for valid_lat in ("2025 01", "100 USD", "ALSURR 120.", "Hello world"):
+        assert is_latin_ocr_noise(valid_lat) is False, valid_lat
+
+    frames = [
+        [{"text": "厉家不是顶级豪门吗", "bbox": [0.2009, 0.6479, 0.7944, 0.6906], "kind": "horiz", "conf": 0.9985}],
+        [{"text": "厉家不是顶级豪门吗 个月0号窗", "bbox": [0.2009, 0.6198, 0.9565, 0.6906], "kind": "horiz", "conf": 0.8572}],
+        [{"text": "厉家不是顶级豪门吗", "bbox": [0.2019, 0.6490, 0.7935, 0.6896], "kind": "horiz", "conf": 0.9995}],
+    ]
+    segs = track_chunk_clusters_v3(frames, 107.2, 1.2, fps=2.5, min_dur=0.35, fuzzy_min=0.85)
+    assert len(segs) == 1
+    assert segs[0]["start"] == 107.2 and segs[0]["end"] == 108.4
+    assert segs[0]["text_zh"] == "厉家不是顶级豪门吗"
+    assert segs[0]["bbox"] == [0.2009, 0.6479, 0.7944, 0.6906]
+
+    healed = heal_ocr_spike_sandwiches([
+        {"start": 107.2, "end": 107.6, "text_zh": "厉家不是顶级豪门吗", "bbox": [0.2009, 0.6479, 0.7944, 0.6906], "conf": 0.9985, "track": "dialog"},
+        {"start": 107.6, "end": 108.0, "text_zh": "厉家不是顶级豪门吗 个月0号窗", "bbox": [0.2009, 0.6198, 0.9565, 0.6906], "conf": 0.8572, "track": "dialog"},
+        {"start": 108.0, "end": 108.4, "text_zh": "厉家不是顶级豪门吗", "bbox": [0.2019, 0.6490, 0.7935, 0.6896], "conf": 0.9995, "track": "dialog"},
+    ])
+    assert len(healed) == 1 and healed[0]["text_zh"] == "厉家不是顶级豪门吗"
+
+    assert detect_batch_alignment_shift(
+        ["最后将原主害到", "身败名裂", "林荞", "怎么这么评价宁心儿"],
+        ["Pada akhirnya membuat nyonya hancur", "Lin Qiao", "Bagaimana bisa menilai Ning Xiner begitu?", "Senior"],
+        glossary_names={"宁心儿": "Ning Xiner", "林荞": "Lin Qiao"},
+    ) is not None
+    assert detect_batch_alignment_shift(
+        ["镶嵌了几百颗的钻石", "也就值个五六百万吧", "厉害"],
+        ["Jadi harganya sekitar lima atau enam juta", "Luar biasa", "Jadi harganya sekitar lima atau enam juta"],
+    ) is not None
+    assert detect_batch_alignment_shift(
+        ["嗯", "他是我老公", "明天去医院检查"],
+        ["Sebenarnya hari ini dia sudah berjanji akan datang menemuiku di rumah sakit", "Dia suamiku", "Besok periksa ke rumah sakit"],
+    ) is not None
+    assert detect_batch_alignment_shift(
+        ["林荞来了", "小心走路摔跤", "小心走路摔跤"],
+        ["Lin Qiao datang", "Hati-hati jangan sampai terjatuh", "Hati-hati jangan sampai terjatuh"],
+        glossary_names={"林荞": "Lin Qiao"},
+    ) is None
+
+    ns = _load_cfg_ns(tmp_path)
+    ns["MAX_EPISODES"] = 0
+    _exec_cell("cell_01b_validate.py", ns)
+    _exec_cell("cell_04_ocr.py", ns)
+    _exec_cell("cell_06_translate.py", ns)
+
+    class _FakeSess:
+        def __init__(self, provs):
+            self._provs = provs
+        def get_providers(self):
+            return self._provs
+
+    v3_engine = SimpleNamespace(
+        text_detector=SimpleNamespace(session=SimpleNamespace(infer=_FakeSess(["CUDAExecutionProvider"]))),
+        text_recognizer=SimpleNamespace(session=SimpleNamespace(infer=_FakeSess(["CUDAExecutionProvider", "CPUExecutionProvider"]))),
+    )
+    assert ns["_inspect_rapidocr_providers"](v3_engine) == (
+        ["CUDAExecutionProvider"],
+        ["CUDAExecutionProvider", "CPUExecutionProvider"],
+    )
+
+    monkeypatch.setenv("CF_API_TOKEN", "cf-tok")
+    monkeypatch.setenv("CF_ACCOUNT_ID", "cf-acc")
+    monkeypatch.setenv("GEMINI_API_KEY", "gem-tok")
+    ns["CF_API_URL"] = "https://api.cloudflare.com/client/v4/accounts/cf-acc/ai/v1/chat/completions"
+    ns["TRANSLATE_EPISODE_CHUNK"] = 10
+    ns["LLAMA_CHUNK"] = 10
+    ns["TRANSLATE_BISECT_MIN"] = 10
+    ns["GLOSSARY_NAMES"] = {"林荞": "Lin Qiao", "宁心儿": "Ning Xiner"}
+
+    def _shifted_llama(lines, context_lines=None):
+        return ["Lin Qiao", "Ning Xiner datang", "Tunggu sebentar", "Tunggu sebentar"]
+
+    def _aligned_gemini(lines, model, context_lines=None):
+        mapping = {
+            "第一句": "Kalimat pertama",
+            "林荞": "Lin Qiao",
+            "宁心儿来了": "Ning Xiner datang",
+            "等一下": "Tunggu sebentar",
+        }
+        return [mapping[x] for x in lines]
+
+    ns["cf_translate"] = lambda lines, m=None, context_lines=None: _shifted_llama(lines, context_lines=context_lines)
+    ns["gemini_translate"] = _aligned_gemini
+    ns["tiprouter_translate"] = lambda *a, **kw: None
+    segs_in = [
+        {"start": 0.0, "end": 1.0, "text_zh": "第一句", "track": "dialog"},
+        {"start": 1.2, "end": 2.0, "text_zh": "林荞", "track": "dialog"},
+        {"start": 2.2, "end": 3.2, "text_zh": "宁心儿来了", "track": "dialog"},
+        {"start": 3.4, "end": 4.2, "text_zh": "等一下", "track": "dialog"},
+    ]
+    out_segs, failed = ns["translate_segments"](segs_in)
+    assert not failed
+    assert [s["text_id"] for s in out_segs] == ["Kalimat pertama", "Lin Qiao", "Ning Xiner datang", "Tunggu sebentar"]
+
+
+def test_v34_real_drama_regressions(tmp_path):
+    # 1. Outlier-only merge normalization in cell_09_merge_vid.py
+    hard_dir = tmp_path / "hard"
+    work_dir = tmp_path / "work"
+    merged_dir = tmp_path / "merged"
+    hard_dir.mkdir()
+    work_dir.mkdir()
+    merged_dir.mkdir()
+
+    v1 = hard_dir / "001_id_hardsub.mp4"
+    v2 = hard_dir / "002_id_hardsub.mp4"
+    v3 = hard_dir / "003_id_hardsub.mp4"
+    for vp, fps_val in ((v1, 24), (v2, 30), (v3, 24)):
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", f"testsrc=size=320x240:rate={fps_val}",
+             "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono", "-t", "1",
+             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(vp)],
+            check=True,
+        )
+    m_logs = []
+    ns_m = {
+        "__name__": "__main__",
+        "HARDSUB_EP_DIR": str(hard_dir),
+        "WORK_DIR": str(work_dir),
+        "MERGED_DIR": str(merged_dir),
+        "MAX_EPISODES": 10,
+        "dlog": m_logs.append,
+    }
+    _exec_cell("cell_09_merge_vid.py", ns_m)
+    out_mp4 = merged_dir / "merged_all_episodes_id_hardsub.mp4"
+    assert out_mp4.exists() and out_mp4.stat().st_size > 0
+    assert any("normalisasi 1 outlier" in ln for ln in m_logs), m_logs
+    assert (work_dir / "merge_norm" / "002_id_hardsub.mp4").exists()
+    assert not (work_dir / "merge_norm" / "001_id_hardsub.mp4").exists()
+    out_streams = ns_m["probe_streams"](str(out_mp4))
+    v_out = next(s for s in out_streams if s.get("codec_type") == "video")
+    assert v_out["codec_name"] == "h264" and v_out["r_frame_rate"] == "24/1"
+
+    # 2. Shift detector on real Angin Laut Ep 040, Menikah-Lagi Ep 069 & Ep 034 vs valid Ep 048
+    assert detect_batch_alignment_shift(
+        ["首先得是个", "真正的男人", "他负责任", "正直", "要我自惭形秽"],
+        ["Pertama-tama, dia harus seorang pria sejati", "Pria yang bertanggung jawab", "Jujur", "Sampai aku merasa tidak berdaya", "Memiliki rasa tanggung jawab"],
+    ) is not None
+    assert detect_batch_alignment_shift(
+        ["就在", "孩子的满月宴上", "到时候", "我要让"],
+        ["Di pesta perayaan sebulan anak", "Nanti", "Aku ingin membuat", "Seluruh kota tahu"],
+    ) is not None
+    assert detect_batch_alignment_shift(
+        ["不是更方便办事吗", "对哦", "我们走"],
+        ["Benar juga", "Aku tidak terpikir soal ini", "Ayo pergi"],
+    ) is not None
+    assert detect_batch_alignment_shift(
+        ["还生了两个孩子", "妈妈妈妈", "你就答应爸爸吧"],
+        ["Juga punya dua anak", "Ibu, Ibu", "Tolong setujui Ayah"],
+    ) is None
+    assert detect_batch_alignment_shift(
+        ["我女儿说得没错", "明明是你儿子", "别说了"],
+        ["Anakku benar", "Jelas anakmu", "Sudahlah"],
+    ) is None
+
+    # 3. LLM meta-refusal regex
+    for bad_meta in (
+        "(tidak jelas, mungkin singkatan atau kode)",
+        "(tidak jelas, mungkin ada kesalahan penulisan)",
+        "(tidak diterjemahkan karena terdapat\nkarakter acak)",
+        "Tidak ada terjemahan karena input tidak\nlengkap atau rusak.",
+        "(tidak ada terjemahan karena sama dengan baris sebelumnya)",
+    ):
+        assert is_llm_meta_comment(bad_meta) is True, bad_meta
+    for ok_id in ("Tidak jelas", "Maaf, Tuan Lu"):
+        assert is_llm_meta_comment(ok_id) is False, ok_id
+
+    # 4. classify_episode_tracks: max_h drop outro & early non-ZH drop
+    segs_cls = [
+        {"start": 0.0, "end": 1.2, "text_zh": "我的妻子", "bbox": [0.32, 0.66, 0.68, 0.706], "conf": 0.999},
+        {"start": 1.3, "end": 2.1, "text_zh": "你在哪里", "bbox": [0.32, 0.66, 0.68, 0.706], "conf": 0.999},
+        {"start": 2.2, "end": 3.0, "text_zh": "我回来了", "bbox": [0.32, 0.66, 0.68, 0.706], "conf": 0.999},
+        {"start": 3.2, "end": 4.2, "text_zh": "一切", "bbox": [0.40, 0.625, 0.60, 0.730], "conf": 0.988},
+        {"start": 4.4, "end": 4.8, "text_zh": "Y", "bbox": [0.45, 0.66, 0.55, 0.706], "conf": 0.90},
+        {"start": 5.0, "end": 5.4, "text_zh": "7", "bbox": [0.45, 0.66, 0.55, 0.706], "conf": 0.90},
+        {"start": 5.6, "end": 6.0, "text_zh": "V", "bbox": [0.45, 0.66, 0.55, 0.706], "conf": 0.90},
+        {"start": 6.2, "end": 7.2, "text_zh": "水仕", "bbox": [0.25, 0.625, 0.55, 0.7474], "conf": 0.754},
+        {"start": 7.4, "end": 7.8, "text_zh": "小A", "bbox": [0.30, 0.63, 0.70, 0.7628], "conf": 0.653},
+    ]
+    kept_cls, info_cls = classify_episode_tracks(segs_cls, multi_subtitle=False, namecard_mode="drop")
+    assert [s["text_zh"] for s in kept_cls] == ["我的妻子", "你在哪里", "我回来了", "一切"]
+    assert info_cls["dropped_bg"] == 5
+
+    # 5. Horizontal gap split in cluster_frame_detections
+    roi_n = (0.04, 0.65, 0.96, 0.80)
+    cw, ch = 1000, 300
+    def _q(x0, y0, x1, y1):
+        px0 = (x0 - roi_n[0]) / (roi_n[2] - roi_n[0]) * cw
+        px1 = (x1 - roi_n[0]) / (roi_n[2] - roi_n[0]) * cw
+        py0 = (y0 - roi_n[1]) / (roi_n[3] - roi_n[1]) * ch
+        py1 = (y1 - roi_n[1]) / (roi_n[3] - roi_n[1]) * ch
+        return [[px0, py0], [px1, py0], [px1, py1], [px0, py1]]
+
+    cl_hgap = cluster_frame_detections(
+        ["弦姐坐这", "5.11"], [0.99, 0.85],
+        [_q(0.35, 0.70, 0.65, 0.745), _q(0.75, 0.70, 0.85, 0.745)],
+        1, cw, ch, roi_n,
+    )
+    assert [c["text"] for c in cl_hgap] == ["弦姐坐这", "5.11"]
+
+    # 6. clean_dialog_ocr_text stripping plates, badges, serials
+    assert clean_dialog_ocr_text("我 X05116") == "我"
+    assert clean_dialog_ocr_text("争奇斗艳呢 1684696") == "争奇斗艳呢"
+    assert clean_dialog_ocr_text("弦姐坐这 5.11 TACTIOAL SERES") == "弦姐坐这"
+    assert clean_dialog_ocr_text("参加班会港A15826") == "参加班会"
+    assert clean_dialog_ocr_text("立刻去救治伤员 F123967") == "立刻去救治伤员"
+
+    # 7. is_latin_ocr_noise improvements & preservation
+    for noisy_lat in ("HAN-WD", "6ZVT153", "WwwSA", "29 00000", "Jaáh RtesSun", "TES DEPARTI 04 APR-1 03 APR20 Exprr O"):
+        assert is_latin_ocr_noise(noisy_lat) is True, noisy_lat
+    for keep_lat in ("ALSURR 120.", "2025 01", "100 USD", "Hello world", "Perfect"):
+        assert is_latin_ocr_noise(keep_lat) is False, keep_lat
+
+    # 8. merge_auto_glossary does not contradict existing names
+    ctx_p = tmp_path / "drama_context.yaml"
+    ctx_p.write_text(yaml.safe_dump({"locked": False, "names": {"李大爷": "Kakek Li"}, "terms": {}}), encoding="utf-8")
+    upd, _ = merge_auto_glossary(str(ctx_p), {"names": {}, "terms": {"李大爷": "Paman Li", "陆总": "Direktur Lu"}})
+    assert upd["names"]["李大爷"] == "Kakek Li"
+    assert "李大爷" not in upd["terms"]
+    assert upd["terms"]["陆总"] == "Direktur Lu"
+
+    # 9. Balanced 2-line _wrap_text & idempotency
+    wrapped = _wrap_text("Aku sudah masuk ke pulau terpencil sejak lama", 42)
+    assert wrapped == ["Aku sudah masuk ke pulau", "terpencil sejak lama"]
+    assert _wrap_text("\n".join(wrapped), 42) == wrapped
+
+    # 10. _inspect_rapidocr_providers on nested RapidOCR 3.x object
+    ns_ocr = _load_cfg_ns(tmp_path)
+    ns_ocr["MAX_EPISODES"] = 0
+    ns_ocr["AUTO_PROBE_ROI"] = False
+    _exec_cell("cell_01b_validate.py", ns_ocr)
+    _exec_cell("cell_04_ocr.py", ns_ocr)
+
+    class _FakeSess:
+        def __init__(self, provs):
+            self._provs = provs
+        def get_providers(self):
+            return self._provs
+
+    nested_engine = SimpleNamespace(
+        det=SimpleNamespace(predictor=SimpleNamespace(ort_session=_FakeSess(["CUDAExecutionProvider"]))),
+        rec=SimpleNamespace(predictor=SimpleNamespace(ort_session=_FakeSess(["CUDAExecutionProvider", "CPUExecutionProvider"]))),
+    )
+    assert ns_ocr["_inspect_rapidocr_providers"](nested_engine) == (
+        ["CUDAExecutionProvider"],
+        ["CUDAExecutionProvider", "CPUExecutionProvider"],
+    )
+
+
+def test_v35_metadata_provider_retry_and_antipinyin(tmp_path, monkeypatch):
+    # 1. JSON + TXT metadata parsing and non-duplicate merge with screenshot
+    meta_dir = tmp_path / "drama_meta"
+    meta_dir.mkdir()
+    out_meta = tmp_path / "out_meta"
+    out_meta.mkdir()
+
+    json_p = meta_dir / "drama_info.json"
+    json_p.write_text(json.dumps({
+        "id": "7477420292994763801",
+        "title": "再婚关系",
+        "intro": "结婚五年，沈南乔决定离婚并嫁给陆寒舟。",
+        "tags": ["爱情", "都市爱情"],
+        "episodeCount": 2,
+        "cast": [],
+        "episodes": [
+            {"index": 1, "videoId": "ep01_id", "duration": 100},
+            {"index": 2, "videoId": "ep02_id", "duration": 95},
+        ],
+    }, ensure_ascii=False), encoding="utf-8")
+
+    txt_p = meta_dir / "detail.txt"
+    txt_p.write_text(
+        "剧名：再婚关系\n"
+        "剧的标签：爱情 / 先婚后爱 / 现代\n"
+        "总集数：2\n\n"
+        "【剧情简介】\n"
+        "结婚五年，沈南乔倾尽娘家资源助丈夫公司上市，果断离婚转身嫁给港城陆寒舟。\n\n"
+        "【演员资料】\n\n"
+        "1. 姚慧\n"
+        "本剧饰演：沈南乔\n"
+        "演员简介：姚慧，2002年出生，中国内地女演员。\n\n"
+        "2. 张旋\n"
+        "本剧饰演：陆寒舟\n"
+        "演员简介：张旋，中国内地影视剧男演员。\n",
+        encoding="utf-8",
+    )
+
+    from PIL import Image
+    img_p = meta_dir / "detail.jpg"
+    Image.new("RGB", (64, 64), (10, 20, 30)).save(img_p)
+
+    pj = parse_drama_json(str(json_p))
+    pt = parse_drama_txt(str(txt_p))
+    assert pj["episode_count"] == 2 and pj["episode_ids"] == ["ep01_id", "ep02_id"]
+    assert [(c["zh"], c["gender"]) for c in pt["characters"]] == [("沈南乔", "female"), ("陆寒舟", "male")]
+
+    seen_prompts = []
+    def _fake_llm(prompt):
+        seen_prompts.append(prompt)
+        return json.dumps({
+            "title_zh": "再婚关系",
+            "title_id": "Hubungan Pernikahan Kedua",
+            "synopsis": "Shen Nanqiao bercerai dan menikah dengan Lu Hanzhou.",
+            "names": {"沈南乔": "Shen Nanqiao", "陆寒舟": "Lu Hanzhou"},
+            "overrides": {},
+            "characters": [
+                {"name": "Shen Nanqiao", "zh": "沈南乔", "aliases": [], "gender": "unknown", "note": "Tokoh utama"}
+            ],
+            "terms": {"陆总": "Direktur Lu"},
+            "role_words": ["董事长"],
+            "translation_style": "aku/kamu modern",
+        }, ensure_ascii=False)
+
+    ctx, _ = load_or_build_drama_context(
+        str(meta_dir), str(out_meta),
+        ocr_fn=lambda p: "OCR tambahan",
+        text_llm_fn=_fake_llm,
+        auto_extract=True,
+    )
+    assert len(seen_prompts) == 1
+    assert "再婚关系" in seen_prompts[0] and "OCR tambahan" in seen_prompts[0]
+    assert ctx["title_id"] == "Hubungan Pernikahan Kedua"
+    assert ctx["expected_episode_count"] == 2
+    assert ctx["episode_ids"] == ["ep01_id", "ep02_id"]
+    zh_chars = [c["zh"] for c in ctx["characters"]]
+    assert zh_chars.count("沈南乔") == 1 and "陆寒舟" in zh_chars
+    ch_map = {c["zh"]: c for c in ctx["characters"]}
+    assert ch_map["沈南乔"]["gender"] == "female" and ch_map["陆寒舟"]["gender"] == "male"
+
+    # 2. Anti-Pinyin & generic noun filtering in merge_auto_glossary
+    ctx_file = out_meta / "drama_context.yaml"
+    upd, _ = merge_auto_glossary(str(ctx_file), {
+        "names": {"经理": "Jingli", "阿妈": "A Ma", "知意": "Zhi Yi"},
+        "terms": {
+            "嫌疑人": "Xianyiren",
+            "老公": "Laogong",
+            "大明星": "Da Mingxing",
+            "霍氏": "Huo Shi",
+            "霍太太": "Nyonya Huo",
+            "陆总": "Direktur Lu",
+        },
+    })
+    for bad_nm in ("经理", "阿妈"):
+        assert bad_nm not in upd["names"], bad_nm
+    assert upd["names"]["知意"] == "Zhi Yi"
+    for bad_t in ("嫌疑人", "老公", "大明星", "霍氏"):
+        assert bad_t not in upd["terms"], bad_t
+    assert upd["terms"]["霍太太"] == "Nyonya Huo"
+    assert upd["terms"]["陆总"] == "Direktur Lu"
+
+    # 3. TRANSLATE_PROVIDER modes & TIPROUTER_ENABLED=False default
+    ns = _load_cfg_ns(tmp_path)
+    assert ns["TRANSLATE_PROVIDER"] == "auto"
+    assert ns["TIPROUTER_ENABLED"] is False
+    assert ns["GEMINI_MODELS"] == [
+        "gemini-3.6-flash",
+        "gemini-3-flash-preview",
+        "gemini-3.5-flash",
+        "gemini-flash-lite-latest",
+        "gemini-3.1-flash-lite",
+    ]
+    assert ns["CF_MODELS"] == [
+        "@cf/mistralai/mistral-small-3.1-24b-instruct",
+        "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+    ]
+    ns["MAX_EPISODES"] = 0
+    _exec_cell("cell_01b_validate.py", ns)
+    _exec_cell("cell_06_translate.py", ns)
+
+    monkeypatch.setenv("CF_API_TOKEN", "cf-tok")
+    monkeypatch.setenv("CF_ACCOUNT_ID", "cf-acc")
+    monkeypatch.setenv("GEMINI_API_KEY", "gem-tok")
+    monkeypatch.setenv("TIPROUTER_API_KEY", "tip-tok")
+    ns["CF_API_URL"] = "https://api.cloudflare.com/client/v4/accounts/cf-acc/ai/v1/chat/completions"
+
+    calls_mode = []
+    ns["cf_translate"] = lambda lines, m=None, context_lines=None: (calls_mode.append(m), ["Halo" for _ in lines])[1]
+    ns["gemini_translate"] = lambda lines, m, context_lines=None: (calls_mode.append(m), ["Halo" for _ in lines] if m == "gemini-3.6-flash" else None)[1]
+    ns["tiprouter_translate"] = lambda lines, m, context_lines=None: (calls_mode.append("step"), ["Halo" for _ in lines])[1]
+
+    ns["TRANSLATE_PROVIDER"] = "gemini"
+    out_g, fail_g = ns["translate_segments"]([{"start": 0.0, "end": 1.0, "text_zh": "你好", "track": "dialog"}])
+    assert not fail_g and calls_mode == ["gemini-3.6-flash"]
+
+    calls_mode.clear()
+    ns["TRANSLATE_PROVIDER"] = "cloudflare"
+    out_cf, fail_cf = ns["translate_segments"]([{"start": 0.0, "end": 1.0, "text_zh": "你好", "track": "dialog"}])
+    assert not fail_cf and calls_mode == [ns["CF_MODELS"][0]]
+
+    calls_mode.clear()
+    ns["TRANSLATE_PROVIDER"] = "llama"
+    ns["cf_translate"] = lambda lines, m=None, context_lines=None: (
+        calls_mode.append(m),
+        ["Halo" for _ in lines] if m == ns["CF_MODELS"][1] else None,
+    )[1]
+    out_l, fail_l = ns["translate_segments"]([{"start": 0.0, "end": 1.0, "text_zh": "你好", "track": "dialog"}])
+    assert not fail_l and calls_mode == list(ns["CF_MODELS"])
+
+    calls_mode.clear()
+    ns["TRANSLATE_PROVIDER"] = "auto"
+    ns["gemini_translate"] = lambda lines, m, context_lines=None: (calls_mode.append(m), None)[1]
+    out_a, fail_a = ns["translate_segments"]([{"start": 0.0, "end": 1.0, "text_zh": "你好", "track": "dialog"}])
+    assert not fail_a and calls_mode == list(ns["GEMINI_MODELS"]) + list(ns["CF_MODELS"])
+
+    # 4 & 5. Stale *_review.json cleanup + failed-only Retry cell
+    ep1 = Path(ns["EPISODES_DIR"]) / "ep1.mp4"
+    ep2 = Path(ns["EPISODES_DIR"]) / "ep2.mp4"
+    ep3 = Path(ns["EPISODES_DIR"]) / "ep3.mp4"
+    for ep in (ep1, ep2, ep3):
+        ep.write_bytes(b"0")
+
+    pe = Path(ns["PER_EP_DIR"])
+    hd = Path(ns["HARDSUB_EP_DIR"])
+    # ep1: complete (OCR + ID SRT + hardsub)
+    (pe / "ep1_ocr.json").write_text(json.dumps({
+        "episode": "ep1", "segments": [{"start": 0.0, "end": 1.0, "text_zh": "你好", "text_id": "Halo", "track": "dialog"}],
+    }), encoding="utf-8")
+    (pe / "ep1_id.srt").write_text("1\n00:00:00,000 --> 00:00:01,000\nHalo\n\n", encoding="utf-8")
+    (hd / "ep1_id_hardsub.mp4").write_bytes(b"vid")
+    # ep2: failed translate (has _review.json & missing text_id)
+    (pe / "ep2_ocr.json").write_text(json.dumps({
+        "episode": "ep2", "segments": [{"start": 0.0, "end": 1.0, "text_zh": "再见", "track": "dialog"}],
+    }), encoding="utf-8")
+    (pe / "ep2_review.json").write_text(json.dumps({"episode": "ep2", "failed": [{"text_zh": "再见"}]}), encoding="utf-8")
+    # ep3: missing OCR completely
+
+    _exec_cell("cell_07b_retry_failed.py", ns)
+    plan0 = ns["find_failed_episodes"]([str(ep1), str(ep2), str(ep3)], str(pe), str(hd))
+    assert plan0["ocr"] == [str(ep3)]
+    assert plan0["translate"] == [str(ep2)]
+    assert plan0["render"] == []
+
+    retried_calls = {"ocr": [], "tr": [], "rn": []}
+    def _mock_ocr_ep(vp, i=1, t=1):
+        retried_calls["ocr"].append(Path(vp).stem)
+        (pe / f"{Path(vp).stem}_ocr.json").write_text(json.dumps({
+            "episode": Path(vp).stem,
+            "segments": [{"start": 0.0, "end": 1.0, "text_zh": "谢谢", "track": "dialog"}],
+        }), encoding="utf-8")
+        return [], 1.0, 1080, 1920
+
+    ns["ocr_episode"] = _mock_ocr_ep
+    orig_tr_ep = ns["translate_episode"]
+    def _wrap_tr_ep(vp, i=1, t=1):
+        retried_calls["tr"].append(Path(vp).stem)
+        return orig_tr_ep(vp, i, t)
+    ns["translate_episode"] = _wrap_tr_ep
+    ns["render_episode"] = lambda vp, i=1, t=1: (
+        retried_calls["rn"].append(Path(vp).stem),
+        (hd / f"{Path(vp).stem}_id_hardsub.mp4").write_bytes(b"vid"),
+        ("hevc_nvenc", 0.5),
+    )[2]
+
+    ns["_DOWN_UNTIL"]["gemini-3.6-flash"] = 10**12
+    ns["TRANSLATE_PROVIDER"] = "cloudflare"
+    summary = ns["run_retry_failed"]([str(ep1), str(ep2), str(ep3)])
+    assert ns["_DOWN_UNTIL"] == {}
+    assert retried_calls["ocr"] == ["ep3"]
+    assert retried_calls["tr"] == ["ep2", "ep3"]
+    assert set(retried_calls["rn"]) == {"ep2", "ep3"}
+    assert "ep1" not in retried_calls["ocr"] + retried_calls["tr"] + retried_calls["rn"]
+    assert not (pe / "ep2_review.json").exists()
+    assert summary == {
+        "ocr": 1, "translate": 2, "render": 2,
+        "remaining_ocr": 0, "remaining_translate": 0, "remaining_render": 0,
+    }
+
+    # 6. Split-clause name_shift allowed on D-M split, real shifts still rejected
+    assert detect_batch_alignment_shift(
+        ["就是陆寒舟的", "亡妻了吧", "真可怜"],
+        ["Itu milik Lu Hanzhou", "Istri mendiangnya, kan?", "Kasihan sekali"],
+        glossary_names={"陆寒舟": "Lu Hanzhou"},
+    ) is None  # backward d=-1 is NOT split; wait: check d=+1 direction below!
+    assert detect_batch_alignment_shift(
+        ["就是陆寒舟的", "亡妻了吧", "真可怜"],
+        ["Itu milik", "Mendiang istri Lu Hanzhou, kan?", "Kasihan sekali"],
+        glossary_names={"陆寒舟": "Lu Hanzhou"},
+    ) is None
+    assert detect_batch_alignment_shift(
+        ["今天是我和心蕊", "新幼儿园的家长班会", "走吧"],
+        ["Hari ini adalah", "Rapat orang tua TK baru aku dan Xin Rui", "Ayo pergi"],
+        glossary_names={"心蕊": "Xin Rui"},
+    ) is None
+    assert detect_batch_alignment_shift(
+        ["把沈南乔之前画的", "那些画给找出来", "快去"],
+        ["Cari lukisan yang dulu", "Digambar Shen Nanqiao", "Cepat pergi"],
+        glossary_names={"沈南乔": "Shen Nanqiao"},
+    ) is None
+    assert detect_batch_alignment_shift(
+        ["沈南乔来了。", "快点走吧", "陆寒舟呢"],
+        ["Cepat pergi", "Shen Nanqiao datang", "Mana Lu Hanzhou"],
+        glossary_names={"沈南乔": "Shen Nanqiao"},
+    ) is not None
+
+    # 7. Remaining 3 noise patterns
+    for n3 in ("Ee 2025-10-26", "MISH a8sn8", "PQRS TUV WXYZ 中"):
+        assert is_latin_ocr_noise(n3) is True, n3
+    kept_p, info_p = classify_episode_tracks([
+        {"start": 0.0, "end": 1.0, "text_zh": "PQRS TUV WXYZ 中", "bbox": [0.3, 0.66, 0.7, 0.71], "conf": 0.9},
+        {"start": 1.2, "end": 2.4, "text_zh": "你好吗", "bbox": [0.3, 0.66, 0.7, 0.71], "conf": 0.99},
+        {"start": 2.6, "end": 3.8, "text_zh": "我很好", "bbox": [0.3, 0.66, 0.7, 0.71], "conf": 0.99},
+    ], multi_subtitle=False, namecard_mode="drop")
+    assert [s["text_zh"] for s in kept_p] == ["你好吗", "我很好"]
+    assert info_p["dropped_bg"] == 1
+
+
+def test_v35_render_parallel_hwaccel_keypad_and_log_rotate(tmp_path, monkeypatch):
+    from shared.multisub import _is_phone_ui_noise, classify_episode_tracks
+
+    # 1. Keypad OCR typo & empty segment filtering
+    assert _is_phone_ui_noise("符 PORS 123") is True
+    assert _is_phone_ui_noise("zi 符 123") is True
+    assert _is_phone_ui_noise("符号123号房间") is False
+    assert _is_phone_ui_noise("你好") is False
+
+    kept, info = classify_episode_tracks([
+        {"start": 0.0, "end": 1.0, "text_zh": "   ", "bbox": [0.3, 0.66, 0.7, 0.71], "conf": 0.99},
+        {"start": 1.2, "end": 2.4, "text_zh": "你好", "bbox": [0.3, 0.66, 0.7, 0.71], "conf": 0.99},
+        {"start": 2.6, "end": 3.8, "text_zh": "再见", "bbox": [0.3, 0.66, 0.7, 0.71], "conf": 0.99},
+    ], multi_subtitle=False, namecard_mode="drop")
+    assert [s["text_zh"] for s in kept] == ["你好", "再见"]
+    assert info["dropped_bg"] == 1
+
+    # 2. Auto-rotate log-colab.txt when BASE_OUT_DIR changes between drama configs
+    import sys
+    out_a = tmp_path / "out_a"
+    out_b = tmp_path / "out_b"
+    out_a.mkdir()
+    out_b.mkdir()
+    ns = _load_cfg_ns(tmp_path)
+    ns["BASE_OUT_DIR"] = str(out_a)
+    orig_out, orig_err = sys.stdout, sys.stderr
+    try:
+        _exec_cell("cell_01c_debug_log.py", ns)
+        assert (out_a / "log-colab.txt").exists()
+        ns["BASE_OUT_DIR"] = str(out_b)
+        ns["_sync_debug_log_dir"]()
+        print("MARKER_B_ONLY", flush=True)
+        ns["stop_debug_log"]()
+    finally:
+        sys.stdout, sys.stderr = orig_out, orig_err
+    assert "MARKER_B_ONLY" in (out_b / "log-colab.txt").read_text(encoding="utf-8")
+    assert "MARKER_B_ONLY" not in (out_a / "log-colab.txt").read_text(encoding="utf-8")
+
+    # 3. Parallel RENDER_WORKERS=2 + single probe per episode in cell_07_render.py
+    ns_r = _load_cfg_ns(tmp_path)
+    ns_r["MAX_EPISODES"] = 0
+    ns_r["RENDER_WORKERS"] = 2
+    ns_r["NVENC_PRESET"] = "p3"
+    ns_r["NVENC_HWACCEL"] = True
+    _exec_cell("cell_01b_validate.py", ns_r)
+    _exec_cell("cell_07_render.py", ns_r)
+    ep_paths = []
+    for ep in ("ep1", "ep2", "ep3"):
+        vp = Path(ns_r["EPISODES_DIR"]) / f"{ep}.mp4"
+        vp.write_bytes(b"v")
+        ep_paths.append(str(vp))
+        (Path(ns_r["PER_EP_DIR"]) / f"{ep}_ocr.json").write_text(json.dumps({
+            "episode": ep,
+            "segments": [{"start": 0.1, "end": 0.9, "text_zh": "你好", "text_id": "Halo", "track": "dialog"}],
+        }), encoding="utf-8")
+
+    probe_calls = []
+    seen_cmds = []
+    ns_r["has_nvenc"] = lambda: True
+    ns_r["probe"] = lambda p: (probe_calls.append(Path(p).name), (1.0, 640, 360))[1]
+    ns_r["source_bitrate"] = lambda p: 800_000
+    ns_r["run_ffmpeg"] = lambda cmd, dur, tag, bar=None, stem="": (
+        seen_cmds.append(cmd),
+        Path(cmd[-1]).write_bytes(b"mp4"),
+        (0, "", 0.1),
+    )[2]
+    ns_r["render_episodes"](ep_paths)
+    assert len(probe_calls) == 3
+    assert len(seen_cmds) == 3
+    assert all("-hwaccel" in c and "cuda" in c and "-preset" in c and "p3" in c for c in seen_cmds)
+    assert all((Path(ns_r["HARDSUB_EP_DIR"]) / f"{ep}_id_hardsub.mp4").exists() for ep in ("ep1", "ep2", "ep3"))
 
 

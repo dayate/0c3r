@@ -1,55 +1,57 @@
-# Technical Specifications — Suba Hardsub Pipeline V3.3
+# Technical Specifications — Suba Hardsub Pipeline V3.5
 
 ## 1. Arsitektur Sistem & Alur Data
 
 ```text
-[Source Videos + Context Screenshots]
+[Source Videos + Metadata (.json/.txt) + Context Screenshots]
         │
         ▼
 [Cell 2–3: Config, Calibration & Context]
-  ├── drama_context.py ──► drama_context.yaml (title, synopsis, names, terms, style)
+  ├── drama_context.py ──► drama_context.yaml (metadata + screenshot, cek jumlah episode)
   └── auto_probe_roi   ──► calibrated ROI (saved to YAML + roi_preview.jpg)
         │
         ▼
-[Cell 4: Auto Pipeline — Preflight → Extract → Fast Pure OCR V3.3]
+[Cell 4: Extract & Fast Pure OCR V3.5 (+ Optional Whisper/FunASR)]
   ├── Local Scratch Copy (/content/suba_local atau /kaggle/working/suba_local)
-  ├── FFmpeg Pipe: -vf "fps=2.5,crop=w:h:x:y" (RGB24, UPSCALE=1)
+  ├── FFmpeg Pipe + Reader Thread: -vf "fps=2.5,crop=w:h:x:y" (RGB24, OCR_HWACCEL=True, UPSCALE=1)
   ├── Sequential Frame Dedupe (64x16 grayscale L1 diff < 1.8)
   ├── RapidOCR ONNX GPU (PP-OCRv6, Det.limit_type="max", Det.limit_side_len=960, TEXT_GATE=False)
-  ├── Clustering + Noise Filters (Latin noise, flash gibberish, single-char, horizontal overlap)
+  ├── Clustering (horizontal gap split) + Noise Filters (plat/badge/keypad/outro/Latin/flash/1-char)
   ├── Fuzzy Tracking (zh_match_score >= 0.85) + Majority Voting
   ├── Per-Episode Auto-Fallback (dur > 45s & dialog < 3 ──► re-run WIDE_ROI)
-  └── Kaggle 2x T4 Parallelism (OCR_WORKERS=2, round-robin CUDA_VISIBLE_DEVICES=0/1)
+  ├── Kaggle 2x T4 Parallelism (OCR_WORKERS=2, round-robin CUDA_VISIBLE_DEVICES=0/1)
+  └── (Opt-in) FunASR paraformer-zh / Whisper (default OFF: WHISPER_ENABLED=False, ENABLE_FUNASR_VERIFY=False)
         │
         ├──► Output: per_episode/{stem}_ocr.json & {stem}_zh.srt
         │
-[Cell 4 (lanjutan): Optional ASR & Contextual Translation]
-  ├── (Opt-in) FunASR paraformer-zh / Whisper (default OFF: WHISPER_ENABLED=False, ENABLE_FUNASR_VERIFY=False)
-  ├── (1x) Auto-Glossary Pass (Ep 1-10 ZH text -> merge names/terms ke drama_context.yaml)
-  ├── Per-Episode Sequential Translate (TRANSLATE_EPISODE_CHUNK=80, context carry-over=4)
-  ├── Provider Chain: Cloudflare Llama (LLAMA_CHUNK=60) ──► Gemini Flash-Lite ──► TipRouter Step
-  ├── Non-Blocking Retry: Failed episode ──► {stem}_review.json + FAILED_EPISODES (batch lanjut)
-  └── Normalization & Validation (0% CJK, <=2 lines, <=42 chars, no overlap)
+        ▼
+[Cell 5: Auto-Glossary & Contextual Translation]
+  ├── (1x) Auto-Glossary Pass (Ep 1-10 ZH -> anti-Pinyin & non-name filter -> merge drama_context.yaml)
+  ├── Per-Episode Sequential Translate (TRANSLATE_EPISODE_CHUNK=80, context=4, bisect_min=10)
+  ├── Provider Chain (auto): Gemini (5 model) ──► Cloudflare (Mistral/Llama, LLAMA_CHUNK=25) [──► TipRouter opt-in]
+  ├── Alignment Shift Guard (detect_batch_alignment_shift) + Non-Blocking Retry (*_review.json)
+  └── Normalization & Validation (0% CJK, <=2 lines balanced wrap, <=42 chars, no overlap)
         │
         ├──► Output: per_episode/{stem}_id.srt
         │
         ▼
-[Cell 5–7: Render & Merge]
-  ├── ASS Generator (PlayResX/Y native, below_zh / static / dynamic blur)
-  ├── FFmpeg NVENC (hevc_nvenc / h264_nvenc, fallback libx264)
+[Cell 6–9: Render, Retry & Merge]
+  ├── ASS Generator (PlayResX/Y native, balanced 2-line, below_zh / static / dynamic blur)
+  ├── Parallel FFmpeg NVENC (RENDER_WORKERS=2/3, -preset p3, -hwaccel cuda, fallback libx264)
+  ├── (Optional) Cell 7 Retry Failed Only (cell_07b_retry_failed.py: OCR/Translate/Render yang gagal)
   ├── Merge SRT + Chapter Timestamps + QA Density Report
-  └── (Optional) FFmpeg concat -c copy ──► merged_all_episodes_id_hardsub.mp4
+  └── (Optional) Outlier-Only Merge Normalization + concat -c copy -movflags +faststart
 ```
 
 ---
 
 ## 2. Struktur Modul & Build Pipeline
 
-- **Generator deterministik (`notebook/build_colab_nb.py`):** membaca `profiles.yaml` dan merakit `notebook/src/cell_*.py` + `# @include` dari `notebook/src/shared/` menjadi dua notebook 15-cell:
+- **Generator deterministik (`notebook/build_colab_nb.py`):** membaca `profiles.yaml` dan merakit `notebook/src/cell_*.py` + `# @include` dari `notebook/src/shared/` menjadi dua notebook **19-cell**:
   - `notebook/colab-suba-hardsub-v3.ipynb` (`--profile colab`)
   - `notebook/kaggle-suba-hardsub-v3.ipynb` (`--profile kaggle`)
   - Validasi sinkronisasi dijalankan lewat `--check` (termasuk di GitHub Actions CI).
-- **Susunan 15 cell notebook V3.3:**
+- **Susunan 19 cell notebook V3.5:**
   1. Intro (`cell_00_intro.md`)
   2. Header Setup Runtime (markdown)
   3. Setup Runtime (`cell_00a_install.py` / `cell_00b_install_kaggle.py`)
@@ -57,22 +59,28 @@
   5. Konfigurasi (`cell_01_config.py` dengan injeksi `PROFILE` & `PROFILES`)
   6. Header Kalibrasi (markdown)
   7. Kalibrasi Konteks & ROI (`cell_02c_calibrate.py`)
-  8. Header Run Pipeline Auto (markdown)
-  9. Run Pipeline Auto (`cell_01b_validate.py` + `cell_01c_debug_log.py` + `cell_02_preflight.py` + `cell_03_extract.py` + `cell_04_ocr.py` + `cell_05_whisper.py` + `cell_06_translate.py`)
-  10. Header Render (markdown)
-  11. Render Hardsub (`cell_07_render.py`)
-  12. Header Merge SRT (markdown)
-  13. Merge SRT (`cell_08_merge_srt.py`)
-  14. Header Merge Video (markdown)
-  15. Merge Video (`cell_09_merge_vid.py`)
+  8. Header Extract & OCR (markdown)
+  9. Extract & OCR Cepat V3 + Whisper/FunASR Opsional (`cell_01b_validate.py` + `cell_01c_debug_log.py` + `cell_02_preflight.py` + `cell_03_extract.py` + `cell_04_ocr.py` + `cell_05_whisper.py`)
+  10. Header Translate (markdown)
+  11. Translate per Episode (`cell_01b_validate.py` + `cell_01c_debug_log.py` + `cell_06_translate.py`)
+  12. Header Render (markdown)
+  13. Render Hardsub (`cell_01b_validate.py` + `cell_07_render.py`)
+  14. Header Retry Episode Gagal (markdown)
+  15. Retry Episode Gagal / Belum Lengkap (`cell_01b_validate.py` + `cell_01c_debug_log.py` + `cell_07b_retry_failed.py`)
+  16. Header Merge SRT (markdown)
+  17. Merge SRT (`cell_01b_validate.py` + `cell_08_merge_srt.py`)
+  18. Header Merge Video (markdown)
+  19. Merge Video (`cell_09_merge_vid.py`)
 - **Modul bersama (`notebook/src/shared/`):**
-  - `drama_context.py`: ekstraksi konteks drama dari gambar, prompt & merge Auto-Glossary.
+  - `drama_context.py`: parser metadata lokal (`parse_drama_json`, `parse_drama_txt`, `collect_local_metadata`), ekstraksi konteks dari gambar, prompt & merge Auto-Glossary dengan filter anti-Pinyin (`_is_raw_pinyin_term`) dan kata non-nama (`_COMMON_NON_NAME_WORDS`).
   - `roi_probe.py`: `compute_crop_rect`, `auto_probe_roi`, dan rendering `roi_preview.jpg`.
-  - `multisub.py`: clustering deteksi per frame, `track_chunk_clusters_v3`, filter noise (`is_latin_ocr_noise`, `is_flash_gibberish`, `is_unverified_single_char_noise`), `classify_episode_tracks`, dan helper render ASS/blur.
+  - `multisub.py`: clustering deteksi per frame (termasuk horizontal gap split), `track_chunk_clusters_v3`, strip plat/badge/serial (`clean_dialog_ocr_text`), filter noise (`is_latin_ocr_noise`, `is_flash_gibberish`, `_is_phone_ui_noise`, `is_unverified_single_char_noise`, outro height drop), `classify_episode_tracks`, `detect_batch_alignment_shift`, dan helper render ASS/blur.
+  - `validate.py`: balanced 2-line `_wrap_text`, `normalize_segments` / `validate_segments` (dengan toleransi float `1e-6`), dan penolak Mandarin bocor.
   - `zh_norm.py`: normalisasi teks Mandarin & `zh_match_score`.
   - `fingerprints.py`: `ocr_fingerprint()` dan `whisper_fingerprint()` untuk validasi resume.
   - `funasr_verify.py`: `verify_episode_funasr()` (opt-in).
-  - `namecard.py`, `media.py`, `srt_utils.py`, `validate.py`, `qa_density.py`, `require.py`, `job_state.py`.
+  - `namecard.py`, `media.py`, `srt_utils.py`, `qa_density.py`, `require.py`, `job_state.py`.
+- **Logging thread-safe (`cell_01c_debug_log.py`):** menulis `log-colab.txt` dengan `_LOG_LOCK` serta auto-rotate (`_sync_debug_log_dir`) saat `BASE_OUT_DIR` berubah antardrama.
 - **Jalur lokal (testing):** `local_pipeline.py` dan `gradio_app.py` (memakai ulang `notebook/src/shared/*` dan `cell_10_gradio.py`).
 
 ---
@@ -86,8 +94,9 @@
 * **Dependensi Inti Notebook:** `rapidocr`, `onnxruntime-gpu` (`>= 1.27` di Colab / sesuai versi CUDA di Kaggle), `nvidia-cudnn-cu13` (+ `nvidia-cublas-cu12` di Colab), `tqdm`, `pyyaml`, `Pillow`, `numpy`, `ffmpeg`, `fonts-noto-core`, `fonts-dejavu-core`.
 * **Catatan:** `faster-whisper` dan `ctranslate2` dihapus dari instalasi default V3.
 
-### 3.2. Auto-Kalibrasi ROI (`auto_probe_roi`)
-* **Trigger:** Dijalankan di `cell_02c_calibrate.py` (`AUTO_PROBE_ROI=True`) jika key `roi` belum ada di `drama_context.yaml` (atau saat dipaksa), selama `roi_locked != True`.
+### 3.2. Auto-Kalibrasi Konteks & ROI (`cell_02c_calibrate.py` & `auto_probe_roi`)
+* **Konteks Drama:** Menggabungkan metadata lokal `.json`/`.txt` (`find_context_metadata_files`, `collect_local_metadata`) dengan *screenshot* info drama (`find_context_images`), menyimpan `expected_episode_count` & `episode_ids`, dan mencetak status kelengkapan episode saat kalibrasi.
+* **Trigger ROI:** Dijalankan di `cell_02c_calibrate.py` (`AUTO_PROBE_ROI=True`) jika key `roi` belum ada di `drama_context.yaml` (atau saat dipaksa), selama `roi_locked != True`.
 * **Mekanisme:**
   1. Ambil 15–20 *timestamp* merata (default `n_frames=18`) dari episode 1 (ditambah episode 2 jika episode 1 < 60 detik).
   2. Ekstrak *frame* dengan `WIDE_ROI = (0.05, 0.50, 0.95, 0.95)` melalui `compute_crop_rect` (koordinat genap).
@@ -99,20 +108,19 @@
   5. Simpan `roi` dan `roi_locked` ke `drama_context.yaml` beserta gambar `roi_preview.jpg` (kotak ROI merah pada frame sampel terbaik).
 
 ### 3.3. Engine OCR Cepat (`ocr_chunk_v3`)
-* **FFmpeg Native Crop & Sampling:**
+* **FFmpeg Native Crop, Hardware Decode & Reader Thread:**
   * Hitung `(cw, ch, cx, cy)` genap via `compute_crop_rect(vw, vh, ROI)`.
-  * Perintah: `ffmpeg -v error -i {src_vid} -vf "fps={FPS},crop={cw}:{ch}:{cx}:{cy}" -f rawvideo -pix_fmt rgb24 pipe:1`.
-  * **Parameter Default V3.3:** `FPS = 2.5`, `UPSCALE = 1`, `TEXT_GATE = False`, `OCR_COARSE_STRIDE = 1`, `OCR_MODEL_VERSION = ""` (opsional `"PPOCRV4"`).
-  * **RapidOCR Session (V3.3):** `Global.use_cls=False`, `Global.text_score=MIN_CONF`, `Det.limit_type="max"`, `Det.limit_side_len=960`, `EngineConfig.onnxruntime.use_cuda=use_cuda`. Startup engine mencatat `ONNX providers` serta `det`/`rec` session providers via `_inspect_rapidocr_providers`.
+  * Jika `OCR_HWACCEL=True` (default di `colab`, `kaggle`, `pc`), gunakan `-hwaccel cuda` bila tersedia, lalu baca frame lewat *background reader thread* (`queue.Queue(maxsize=16)`).
+  * **Parameter Default V3.5:** `FPS = 2.5`, `UPSCALE = 1`, `TEXT_GATE = False`, `OCR_COARSE_STRIDE = 1`, `OCR_MODEL_VERSION = ""` (opsional `"PPOCRV4"`).
+  * **RapidOCR Session:** `Global.use_cls=False`, `Global.text_score=MIN_CONF`, `Det.limit_type="max"`, `Det.limit_side_len=960`, `EngineConfig.onnxruntime.use_cuda=use_cuda`. Startup engine mencatat `det`/`rec` session providers secara rekursif via `_inspect_rapidocr_providers`.
 * **Frame Deduplication Sekuensial:**
   * Downscale hasil *crop* ke *grayscale* `64x16` (Bilinear).
   * Hitung `mean(abs(curr - prev))`. Jika `< FRAME_DEDUPE_THRESHOLD` (default `1.8`), *skip* inferensi GPU dan duplikasi hasil *frame* sebelumnya.
   * Output JSON chunk menyimpan metrik `frames`, `berteks`, `evals`, `dedupe`, `det_s`, `rec_s`, `fingerprint`, dan `segments`.
 * **Noise Filtering, Fuzzy Tracking & Majority Voting (`track_chunk_clusters_v3`):**
-  * Dedupe *overlap* horizontal pada satu frame agar fragmen terpecah tidak mengganda.
-  * Tracking memakai `zh_match_score(slot["text"], txt) >= 0.85` dengan guard panjang asimetris agar teks pendek dan kalimat panjang yang tidak berhubungan tidak tergabung.
-  * Setiap *slot* menyimpan `Counter` variasi teks; saat finalisasi dipilih variasi dengan frekuensi tertinggi (*majority vote*, tie-breaker teks terpanjang).
-  * Di level episode (`classify_episode_tracks`), buang *noise* Latin (`is_latin_ocr_noise`, tetap mempertahankan unit valid seperti `USD`, `RMB`, `VIP`, dll.), *flash gibberish* (`dur <= 0.45` dan `>= 18` CJK), serta 1-karakter non-dialog (`is_unverified_single_char_noise`).
+  * Pisahkan deteksi terpisah secara horizontal (*horizontal gap split*) serta dedupe *overlap* horizontal pada satu frame agar fragmen terpecah tidak mengganda.
+  * Tracking memakai `zh_match_score(slot["text"], txt) >= 0.85` dengan guard panjang asimetris dan *majority vote* per slot.
+  * Di level episode (`classify_episode_tracks`), bersihkan teks (`clean_dialog_ocr_text`: strip plat kendaraan, serial, badge), lalu buang *noise* Latin (`is_latin_ocr_noise`), *flash gibberish* (`dur <= 0.45` dan `>= 18` CJK), *keypad/phone UI* (`_is_phone_ui_noise`), segmen tinggi berlebih (*outro*), serta 1-karakter non-dialog (`is_unverified_single_char_noise`).
 * **Per-Episode Auto-Fallback:**
   * Jika `dur > 45.0` detik dan jumlah segmen dialog `< 3`, otomatis jalankan ulang OCR episode tersebut memakai `WIDE_ROI = (0.05, 0.50, 0.95, 0.95)` (mengabaikan cache chunk lama) dan menandai `"roi_fallback": true`.
 * **Fingerprint OCR (`ocr_fingerprint`):**
@@ -120,36 +128,39 @@
 
 ### 3.4. Konteks & Translate (`translate_episode`)
 * **Auto-Glossary (Opsional, 1x per Drama):**
-  * Mengumpulkan segmen `*_ocr.json` dari hingga 10 episode pertama (dibatasi `max_lines=300`, pre-filter membuang segmen 1-frame bernoise/confidence rendah).
-  * Prompt `build_auto_glossary_prompt` mewajibkan aturan Pinyin berspasi dan mengekstrak nama/istilah baru ke `drama_context.yaml` via `merge_auto_glossary` selama `locked != True`.
-* **Per-Episode Sequential Context:**
-  * Pada `TRANSLATE_MODE="episode"`, terjemahkan seluruh segmen 1 episode secara berurutan tanpa memotong dialog via line-level cache.
-  * Jika jumlah segmen melebihi `TRANSLATE_EPISODE_CHUNK` (default `80`), dipecah per chunk dengan membawa `TRANSLATE_CONTEXT_LINES` (default `4`) baris terakhir chunk sebelumnya sebagai konteks referensi.
-  * Provider chain: Cloudflare Llama (`LLAMA_CHUNK=60`) → Google Gemini (`gemini-3.5-flash-lite` → `gemini-3.1-flash-lite` → `gemini-flash-lite-latest`) → TipRouter (`step-3.7-flash`).
-* **Non-Blocking Error Handling:**
-  * Pada `TRANSLATE_ON_ERR="continue"`, jika episode gagal di semua provider, baris gagal ditulis ke `{stem}_review.json`, episode ditambahkan ke `FAILED_EPISODES`, SRT Indonesia belum ditulis untuk episode tersebut, dan batch berlanjut ke episode berikutnya.
+  * Mengumpulkan segmen `*_ocr.json` dari hingga 10 episode pertama (`max_lines=300`, pre-filter membuang segmen 1-frame bernoise/confidence rendah).
+  * `merge_auto_glossary` mewajibkan Pinyin berspasi, menyaring Pinyin mentah (`_is_raw_pinyin_term`) dan kata umum non-nama (`_COMMON_NON_NAME_WORDS`), serta tidak menimpa nama yang sudah ada di `drama_context.yaml`.
+* **Per-Episode Sequential Context & Provider Chain:**
+  * Pada `TRANSLATE_MODE="episode"`, terjemahkan seluruh segmen 1 episode secara berurutan (`TRANSLATE_EPISODE_CHUNK=80`, `TRANSLATE_CONTEXT_LINES=4`, `TRANSLATE_BISECT_MIN=10`).
+  * Mode `TRANSLATE_PROVIDER="auto"` (default): **Gemini** (`gemini-3.6-flash` → `gemini-3-flash-preview` → `gemini-3.5-flash` → `gemini-flash-lite-latest` → `gemini-3.1-flash-lite`) → **Cloudflare** (`@cf/mistralai/mistral-small-3.1-24b-instruct` → `@cf/meta/llama-3.3-70b-instruct-fp8-fast`, `LLAMA_CHUNK=25`). Opsi lain: `"gemini"` atau `"cloudflare"`/`"llama"`. TipRouter (`step-3.7-flash`) hanya aktif bila `TIPROUTER_ENABLED=True`.
+  * HTTP `400`/`404` otomatis menonaktifkan model tersebut untuk sisa sesi; `detect_batch_alignment_shift` menolak batch yang bergeser antarbaris (tetap mengizinkan pemisahan frasa D-M yang valid) sehingga memicu bisection otomatis.
+* **Non-Blocking Error Handling & Cleanup:**
+  * Pada `TRANSLATE_ON_ERR="continue"`, episode gagal ditulis ke `{stem}_review.json` dan `FAILED_EPISODES`, sementara batch berlanjut. Bila episode berhasil diterjemahkan di run ulang/retry, file `*_review.json` lama dibersihkan otomatis.
   * Validasi akhir (`assert_valid_segments` + penolak Mandarin bocor) memastikan 0 karakter CJK lolos ke `*_id.srt`.
 
-### 3.5. Render Hardsub & Merge
-* **ASS Styling:** `build_ass_content` (`PlayResX/Y` native, mode `SUB_POS_MODE="below_zh"` berbasis `_median_dialog_band`, default `BLUR_MODE="none"`, tersedia juga `static` dan `dynamic` dengan batas aman `BLUR_MAX_SEGMENTS=120`).
-* **Encoding:** Prioritas `hevc_nvenc` / `h264_nvenc` (`-preset p5 -rc vbr`), fallback `libx264` (`CRF=26`), render ke scratch lokal lalu pindah ke folder output.
-* **Merge:** Merge semua `*_id.srt` + chapter timestamps (`cell_08_merge_srt.py`) beserta laporan kepadatan (`qa_density.py`), dan merge video maraton via `ffmpeg -f concat -safe 0 -c copy` (`cell_09_merge_vid.py`).
+### 3.5. Render Hardsub, Retry & Merge
+* **ASS Styling:** `build_ass_content` (`PlayResX/Y` native, balanced 2-line `_wrap_text`, mode `SUB_POS_MODE="below_zh"` berbasis `_median_dialog_band`, default `BLUR_MODE="none"`, tersedia juga `static` dan `dynamic` dengan batas aman `BLUR_MAX_SEGMENTS=120`).
+* **Encoding Paralel:** `render_episodes` menjalankan `RENDER_WORKERS` (`2` di Colab/PC, `3` di Kaggle) dengan 1x `probe()` per episode, prioritas `hevc_nvenc` / `h264_nvenc` (`NVENC_PRESET="p3"`, `NVENC_HWACCEL=True`, `NVENC_MAXRATE_FACTOR=1.35`, `NVENC_MIN_MAXRATE=550_000`), fallback `libx264` (`CRF=26`), render ke scratch lokal lalu pindah ke folder output.
+* **Retry Gagal-Saja (`cell_07b_retry_failed.py`):** `find_failed_episodes` mendeteksi episode yang kehilangan `*_ocr.json`, memiliki `*_review.json` / `*_id.srt` belum lengkap, atau belum punya `*_id_hardsub.mp4`, lalu mereset cooldown API (`_DOWN_UNTIL`, `_COUNT_429`) dan mengulang hanya episode gagal.
+* **Merge:** Merge semua `*_id.srt` + chapter timestamps (`cell_08_merge_srt.py`) beserta laporan kepadatan (`qa_density.py`). Untuk video maraton (`cell_09_merge_vid.py`), jika parameter stream berbeda antarepisode, hanya episode *outlier* yang dinormalisasi ke `work/merge_norm/` agar cocok dengan mayoritas sebelum `ffmpeg -f concat -safe 0 -c copy -movflags +faststart`.
 
 ---
 
-## 4. Konfigurasi Default V3.3
+## 4. Konfigurasi Default V3.5
 
-| Parameter | Nilai V2 | Nilai V3.3 | Catatan |
+| Parameter | Nilai V2 | Nilai V3.5 | Catatan |
 | :--- | :--- | :--- | :--- |
 | `FPS` | `1.0` | `2.5` | Tangkap dialog cepat & presisi timing ±0.2s |
 | `UPSCALE` | `3` (rescan `4`) | `1` | Hilangkan bottleneck Lanczos CPU |
 | `TEXT_GATE` | `True` | `False` | Cegah hardsub kuning/berwarna terlewat |
 | `DET_LIMIT` | Default | `max:960` | Batasi resolusi sisi terpanjang deteksi RapidOCR |
+| `OCR_HWACCEL` | `False` | `True` (Colab/Kaggle/PC) | Decode hardware + reader thread pipe |
 | `FRAME_DEDUPE_THRESHOLD` | `2.0` | `1.8` | Dedupe sekuensial pada ROI ketat |
 | `WHISPER_ENABLED` | `True` | `False` | Mode pure OCR default (opt-in FunASR/Whisper) |
 | `AUTO_PROBE_ROI` | Tidak ada | `True` | Kalibrasi pita dialog + `roi_preview.jpg` |
 | `TRACK_FUZZY_MIN` | `1.0` (exact) | `0.85` | Fuzzy tracking + majority voting |
-| `TRANSLATE_MODE` | Line-cache | `episode` | Konteks penuh per episode (`chunk=80`, `LLAMA_CHUNK=60`) |
-| `TRANSLATE_ON_ERR` | `raise` | `continue` | Non-blocking batch dengan `*_review.json` |
+| `TRANSLATE_PROVIDER` | Llama-first | `auto` (Gemini → CF) | TipRouter opt-in (`TIPROUTER_ENABLED=False`) |
+| `TRANSLATE_MODE` | Line-cache | `episode` | Konteks penuh (`chunk=80`, `LLAMA_CHUNK=25`, `bisect_min=10`) |
+| `TRANSLATE_ON_ERR` | `raise` | `continue` | Non-blocking batch dengan `*_review.json` + Cell Retry |
 | `OCR_WORKERS` | `1` | `1` (Colab) / `2` (Kaggle) | Paralel 2x T4 di Kaggle |
-
+| `RENDER_WORKERS` | `1` | `2` (Colab/PC) / `3` (Kaggle) | Render NVENC paralel (`p3`, `hwaccel=True`) |

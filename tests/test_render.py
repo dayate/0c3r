@@ -130,7 +130,7 @@ def test_local_render_blur_and_720p(tmp_path):
 def test_local_translate_chain_and_overrides(tmp_path, monkeypatch):
     old_cache_path = lp.TR_CACHE_PATH
     old_ovr = (lp.GLOSSARY_NAMES, lp.NAME_OVERRIDES)
-    old_providers = (lp.llama_translate, lp.gemini_translate, lp.tiprouter_translate)
+    old_providers = (lp.cf_translate, lp.llama_translate, lp.gemini_translate, lp.tiprouter_translate)
     old_cf_url = lp.CF_API_URL
     old_delay = lp.TRANSLATE_RETRY_DELAY
     lp.TR_CACHE_PATH = str(tmp_path / "cache.json")
@@ -139,33 +139,33 @@ def test_local_translate_chain_and_overrides(tmp_path, monkeypatch):
         lp._cache_prov.clear()
         calls = []
 
-        def fake_llama(lines):
-            calls.append(list(lines))
+        def fake_cf(lines, model=None):
+            calls.append((model, list(lines)))
             return [{"你好": "Halo", "再见": "Sampai jumpa"}.get(t, "Terjemahan") for t in lines]
 
-        lp.llama_translate = fake_llama
+        lp.cf_translate = fake_cf
         segs2, failed2 = lp.translate_segments([{"text_zh": "你好"}, {"text_zh": "再见"}, {"text_zh": "你好"}])
-        assert failed2 == [] and calls == [["你好", "再见"]]
+        assert failed2 == [] and calls == [(lp.CF_MODELS[0], ["你好", "再见"])]
         assert segs2[0]["text_id"] == "Halo" and segs2[2]["text_id"] == "Halo"
-        assert lp._cache_prov.get(lp._cache_key("你好")) == "llama"
+        assert lp._cache_prov.get(lp._cache_key("你好")) == lp.CF_MODELS[0]
 
         lp._cache.clear()
         lp._cache_prov.clear()
         calls2 = []
-        lp.llama_translate = lambda lines: (calls2.append("llama"), None)[1]
+        lp.cf_translate = lambda lines, model=None: (calls2.append(model), None)[1]
         lp.gemini_translate = lambda lines, model: (
             calls2.append(model),
-            ["Tes" for _ in lines] if model == "gemini-3.5-flash-lite" else None,
+            ["Tes" for _ in lines] if model == "gemini-3-flash-preview" else None,
         )[1]
         segs3, failed3 = lp.translate_segments([{"text_zh": "测试"}])
         assert failed3 == [] and segs3[0]["text_id"] == "Tes"
-        assert calls2 == ["llama", "gemini-3.5-flash-lite"]
-        assert lp._cache_prov.get(lp._cache_key("测试")) == "gemini-3.5-flash-lite"
+        assert calls2 == list(lp.CF_MODELS) + ["gemini-3.6-flash", "gemini-3-flash-preview"]
+        assert lp._cache_prov.get(lp._cache_key("测试")) == "gemini-3-flash-preview"
 
         lp._cache.clear()
         lp._cache_prov.clear()
         calls_s = []
-        lp.llama_translate = lambda lines: None
+        lp.cf_translate = lambda lines, model=None: None
         lp.gemini_translate = lambda lines, model: (calls_s.append(model), None)[1]
         lp.tiprouter_translate = lambda lines, model: (calls_s.append("step"), ["Tes" for _ in lines])[1]
         segs_s, failed_s = lp.translate_segments([{"text_zh": "测试"}])
@@ -175,7 +175,7 @@ def test_local_translate_chain_and_overrides(tmp_path, monkeypatch):
 
         lp._cache.clear()
         lp._cache_prov.clear()
-        lp.llama_translate = lambda lines: None
+        lp.cf_translate = lambda lines, model=None: None
         lp.gemini_translate = lambda lines, model: None
         lp.tiprouter_translate = lambda lines, model: None
         segs4, failed4 = lp.translate_segments([{"text_zh": "你好"}])
@@ -185,19 +185,15 @@ def test_local_translate_chain_and_overrides(tmp_path, monkeypatch):
         lp._cache.clear()
         lp._cache_prov.clear()
         calls_p = []
-        lp.llama_translate = lambda lines: (calls_p.append(("llama", list(lines))), None)[1]
+        lp.cf_translate = lambda lines, model=None: (calls_p.append((model, list(lines))), None)[1]
         lp.gemini_translate = lambda lines, model: (calls_p.append((model, list(lines))), None)[1]
         lp.tiprouter_translate = lambda lines, model: (calls_p.append(("step", list(lines))), None)[1]
         segs_p, failed_p = lp.translate_segments([{"text_zh": "ALSURR 120."}, {"text_zh": "你好"}])
         assert len(failed_p) == 1 and segs_p[0]["text_id"] == "ALSURR 120."
         assert lp._cache_prov.get(lp._cache_key("ALSURR 120.")) == "passthrough"
-        assert calls_p == [
-            ("llama", ["你好"]), ("gemini-3.5-flash-lite", ["你好"]),
-            ("gemini-3.1-flash-lite", ["你好"]), ("gemini-flash-lite-latest", ["你好"]),
-            ("step", ["你好"]),
-        ]
+        assert calls_p == [(m, ["你好"]) for m in lp.CF_MODELS] + [(m, ["你好"]) for m in lp.GEMINI_MODELS] + [("step", ["你好"])]
 
-        lp.llama_translate, lp.gemini_translate, lp.tiprouter_translate = old_providers
+        lp.cf_translate, lp.llama_translate, lp.gemini_translate, lp.tiprouter_translate = old_providers
         seen2 = {}
 
         class _FakeResp2:
@@ -210,9 +206,12 @@ def test_local_translate_chain_and_overrides(tmp_path, monkeypatch):
             def read(self):
                 return json.dumps({"choices": [{"message": {"content": "1. Halo Han Muchen"}}]}).encode("utf-8")
 
-        lp.GLOSSARY_NAMES, lp.NAME_OVERRIDES, _ = lp.load_glossary(
-            os.path.join(ROOT, "glossary", "han-muchen-drama.yaml")
+        tmp_glos = tmp_path / "test_glos.yaml"
+        tmp_glos.write_text(
+            "names:\n  韩沐宸: Han Muchen\n  温薏: Wen Yi\noverrides:\n  韩沐宸: Han Muchen\n  瘟疫: Wen Yi\n  温薏: Wen Yi\n  闺蜜: sahabat\n",
+            encoding="utf-8",
         )
+        lp.GLOSSARY_NAMES, lp.NAME_OVERRIDES, _ = lp.load_glossary(str(tmp_glos))
         monkeypatch.setenv("TIPROUTER_API_KEY", "test-key")
         monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: (seen2.update({"data": req.data.decode("utf-8")}), _FakeResp2())[1])
         out2 = lp.tiprouter_translate(["韩沐宸你好"], lp.STEP_MODEL)
@@ -258,7 +257,7 @@ def test_local_translate_chain_and_overrides(tmp_path, monkeypatch):
 
         lp._cache.clear()
         lp._cache_prov.clear()
-        lp.llama_translate = lambda lines: None
+        lp.cf_translate = lambda lines, model=None: None
         lp.gemini_translate = lambda lines, model: None
         lp.tiprouter_translate = lambda lines, model: ['"Sudah dipikirkan dengan baik"']
         segs5, failed5 = lp.translate_segments([{"text_zh": "我想好了"}])
@@ -266,7 +265,7 @@ def test_local_translate_chain_and_overrides(tmp_path, monkeypatch):
     finally:
         lp.TR_CACHE_PATH = old_cache_path
         lp.GLOSSARY_NAMES, lp.NAME_OVERRIDES = old_ovr
-        lp.llama_translate, lp.gemini_translate, lp.tiprouter_translate = old_providers
+        lp.cf_translate, lp.llama_translate, lp.gemini_translate, lp.tiprouter_translate = old_providers
         lp.CF_API_URL = old_cf_url
         lp.TRANSLATE_RETRY_DELAY = old_delay
         lp._DOWN_UNTIL.clear()

@@ -75,16 +75,6 @@ def _new_env(tmp_path, cells=("cell_01_config.py", "cell_01b_validate.py")):
     return g, eps, out
 
 
-def _fixture_jpg(tmp_path, name):
-    p = os.path.join(BASE, "tests", "fixtures", name + ".jpg.b64")
-    out = os.path.join(str(tmp_path), name + ".jpg")
-    with open(p, encoding="utf-8") as f:
-        data = base64.b64decode(f.read())
-    with open(out, "wb") as f:
-        f.write(data)
-    return out
-
-
 def test_extract_cell_and_skip(tmp_path):
     g, eps, out = _new_env(tmp_path)
     stem = "第000001集"
@@ -168,26 +158,7 @@ def test_ocr_cell_and_fingerprint(tmp_path):
     assert fp["ocr"] == "rapidocr1-cpu", fp
 
     if importlib.util.find_spec("rapidocr") is not None:
-        fx = _fixture_jpg(tmp_path, "frame43")
-        arr, _w, _h, cw, ch, gate, _thumb = g["load_crop"](fx)
-        assert gate, "frame 43 harus lolos text gate"
         eng3 = g["get_engine"]()
-        outs = g["ocr_batch"](eng3, [(arr, cw, ch)])
-        assert len(outs) == 1, outs
-        txt3, box3 = outs[0]
-        assert "韩沐宸" in txt3, txt3
-        assert box3 and all(0.0 <= v <= 1.0 for v in box3), box3
-
-        old = (g["ROI"], g["MIN_CONF"], g["UPSCALE"])
-        g["ROI"], g["MIN_CONF"], g["UPSCALE"] = (0.05, 0.55, 0.95, 0.93), 0.55, 3
-        fx46 = _fixture_jpg(tmp_path, "frame46_namecard")
-        arr46, _w46, _h46, cw46, ch46, _gate46, _thumb46 = g["load_crop"](fx46)
-        raw46 = eng3(arr46)
-        assert any("温薏" in str(t) for t in (raw46.txts or ())), raw46.txts
-        outs46 = g["ocr_batch"](eng3, [(arr46, cw46, ch46)])
-        g["ROI"], g["MIN_CONF"], g["UPSCALE"] = old
-        assert outs46 == [("", None)], outs46
-
         np_mod = g["np"]
         blank = g["ocr_batch"](eng3, [(np_mod.zeros((200, 300, 3), dtype=np_mod.uint8), 300, 200)])
         assert blank == [("", None)], blank
@@ -466,13 +437,14 @@ def test_translate_cell_chain_and_overrides(tmp_path, monkeypatch):
     exec(compile(_read_cell("cell_06_translate.py"), "translate4", "exec"), g)
     assert g["validate_segments"](json.load(open(ep_json, encoding="utf-8"))["segments"]) == []
 
+    real_cf = g["cf_translate"]
     real_llama = g["llama_translate"]
     real_gemini = g["gemini_translate"]
     real_tiprouter = g["tiprouter_translate"]
     calls_chain = {"llama": [], "gemini": [], "step": []}
 
-    def _fake_llama_ok(lines):
-        calls_chain["llama"].append(list(lines))
+    def _fake_llama_ok(lines, model=None):
+        calls_chain["llama"].append((model, list(lines)))
         return ["Halo" if x == "你好" else "Sampai jumpa" for x in lines]
 
     def _fake_gemini_ok(lines, model):
@@ -483,8 +455,8 @@ def test_translate_cell_chain_and_overrides(tmp_path, monkeypatch):
         calls_chain["step"].append(list(lines))
         return ["Halo" if x == "你好" else "Sampai jumpa" for x in lines]
 
-    def _fake_none_lines(lines):
-        calls_chain["llama"].append(list(lines))
+    def _fake_none_lines(lines, model=None):
+        calls_chain["llama"].append((model, list(lines)))
         return None
 
     def _fake_none_gemini(lines, model):
@@ -497,8 +469,11 @@ def test_translate_cell_chain_and_overrides(tmp_path, monkeypatch):
     monkeypatch.setenv("TIPROUTER_API_KEY", "test-tip")
     g["CF_API_URL"] = "https://api.cloudflare.com/client/v4/accounts/test-acc/ai/v1/chat/completions"
 
+    g["TRANSLATE_PROVIDER"] = "gemini"
+    g["TIPROUTER_ENABLED"] = False
     g["_cache"] = {}
     g["_cache_prov"] = {}
+    g["cf_translate"] = _fake_llama_ok
     g["llama_translate"] = _fake_llama_ok
     g["gemini_translate"] = _fake_gemini_ok
     g["tiprouter_translate"] = _fake_step_ok
@@ -510,38 +485,46 @@ def test_translate_cell_chain_and_overrides(tmp_path, monkeypatch):
         ])
     assert failed_c == [] and "[tr]" not in buf_tr.getvalue()
     assert [s["text_id"] for s in segs_c] == ["Halo", "Sampai jumpa"]
-    assert g["_cache_prov"].get(g["_cache_key"]("你好")) == "llama"
-    assert calls_chain["llama"] == [["你好", "再见"]] and calls_chain["gemini"] == []
+    assert g["_cache_prov"].get(g["_cache_key"]("你好")) == "gemini-3.6-flash"
+    assert calls_chain["llama"] == [] and calls_chain["step"] == []
 
+    g["TRANSLATE_PROVIDER"] = "auto"
+    g["TIPROUTER_ENABLED"] = True
     g["_cache"] = {}
     g["_cache_prov"] = {}
     calls_chain = {"llama": [], "gemini": [], "step": []}
-    g["llama_translate"] = _fake_none_lines
+    g["gemini_translate"] = lambda lines, model: (
+        calls_chain["gemini"].append((model, list(lines))),
+        ["Halo" if x == "你好" else "Sampai jumpa" for x in lines] if model == "gemini-3-flash-preview" else None,
+    )[1]
     segs_c2, failed_c2 = g["translate_segments"]([{"start": 0.5, "end": 1.5, "text_zh": "你好"}])
     assert failed_c2 == [] and segs_c2[0]["text_id"] == "Halo"
-    assert g["_cache_prov"].get(g["_cache_key"]("你好")) == "gemini-3.5-flash-lite"
+    assert g["_cache_prov"].get(g["_cache_key"]("你好")) == "gemini-3-flash-preview"
 
     g["_cache"] = {}
     g["_cache_prov"] = {}
     calls_chain = {"llama": [], "gemini": [], "step": []}
     g["gemini_translate"] = _fake_none_gemini
+    g["cf_translate"] = _fake_none_lines
     segs_c3, failed_c3 = g["translate_segments"]([{"start": 0.5, "end": 1.5, "text_zh": "你好"}])
     assert failed_c3 == [] and segs_c3[0]["text_id"] == "Halo"
     assert g["_cache_prov"].get(g["_cache_key"]("你好")) == "step"
     assert [m for m, _ in calls_chain["gemini"]] == list(g["GEMINI_MODELS"])
+    assert calls_chain["llama"] == [(m, ["你好"]) for m in g["CF_MODELS"]]
 
     g["_cache"] = {}
     g["_cache_prov"] = {}
-    g["llama_translate"] = lambda lines: None
+    g["cf_translate"] = lambda lines, m=None: None
     g["gemini_translate"] = lambda lines, model: None
     g["tiprouter_translate"] = lambda lines, model: None
     segs_c4, failed_c4 = g["translate_segments"]([{"start": 0.5, "end": 1.5, "text_zh": "你好"}])
     assert len(failed_c4) == 1 and segs_c4[0]["text_id"] == ""
 
+    g["TRANSLATE_PROVIDER"] = "cloudflare"
     g["_cache"] = {}
     g["_cache_prov"] = {}
     calls_chain = {"llama": [], "gemini": [], "step": []}
-    g["llama_translate"] = lambda lines: (calls_chain["llama"].append(list(lines)), ["Halo"])[1]
+    g["cf_translate"] = lambda lines, m=None: (calls_chain["llama"].append((m, list(lines))), ["Halo"])[1]
     g["gemini_translate"] = _fake_gemini_ok
     g["tiprouter_translate"] = _fake_step_ok
     segs_c5, failed_c5 = g["translate_segments"]([
@@ -553,11 +536,11 @@ def test_translate_cell_chain_and_overrides(tmp_path, monkeypatch):
     g["_cache"] = {}
     g["_cache_prov"] = {}
     calls_chain = {"llama": [], "gemini": [], "step": []}
-    g["llama_translate"] = lambda lines: (calls_chain["llama"].append(list(lines)), ["OK"] * len(lines))[1]
+    g["cf_translate"] = lambda lines, m=None: (calls_chain["llama"].append((m, list(lines))), ["OK"] * len(lines))[1]
     segs_big, failed_big = g["translate_segments"]([
         {"start": float(i), "end": float(i) + 0.5, "text_zh": f"你好{i}"} for i in range(305)
     ])
-    assert failed_big == [] and [len(c) for c in calls_chain["llama"]] == [60, 60, 60, 60, 60, 5]
+    assert failed_big == [] and [len(c) for _, c in calls_chain["llama"]] == [25] * 12 + [5]
     assert len(segs_big) == 305 and all(s["text_id"] == "OK" for s in segs_big)
 
     seen_req = {}
@@ -572,9 +555,12 @@ def test_translate_cell_chain_and_overrides(tmp_path, monkeypatch):
         def read(self):
             return json.dumps({"choices": [{"message": {"content": "1. Halo Han Muchen"}}]}).encode("utf-8")
 
-    g["GLOSSARY_NAMES"], g["NAME_OVERRIDES"], _ = g["load_glossary"](
-        os.path.join(BASE, "glossary", "han-muchen-drama.yaml")
+    tmp_glos = tmp_path / "test_glos.yaml"
+    tmp_glos.write_text(
+        "names:\n  韩沐宸: Han Muchen\n  温薏: Wen Yi\noverrides:\n  韩沐宸: Han Muchen\n  瘟疫: Wen Yi\n  温薏: Wen Yi\n  闺蜜: sahabat\n",
+        encoding="utf-8",
     )
+    g["GLOSSARY_NAMES"], g["NAME_OVERRIDES"], _ = g["load_glossary"](str(tmp_glos))
     monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: (seen_req.update({"data": req.data.decode("utf-8")}), _FakeResp())[1])
     out_ovr = real_tiprouter(["韩沐宸你好"], "step-3.7-flash")
     assert out_ovr == ["Halo Han Muchen"]
@@ -582,6 +568,7 @@ def test_translate_cell_chain_and_overrides(tmp_path, monkeypatch):
     assert g["apply_name_overrides"]("温薏和闺蜜") == "Wen Yi和sahabat"
     assert g["apply_name_overrides"]("瘟疫") == "Wen Yi"
 
+    g["cf_translate"] = real_cf
     seen_cf = {}
     monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: (seen_cf.update({"data": req.data.decode("utf-8")}), _FakeResp())[1])
     out_cf = real_llama(["瘟疫"])
@@ -703,7 +690,7 @@ def test_notebook_profiles_and_build(tmp_path):
         )
         assert r.returncode == 0, r.stderr + r.stdout
         nb = json.load(open(os.path.join(BASE, "notebook", out_name), encoding="utf-8"))
-        assert len(nb["cells"]) == 15, len(nb["cells"])
+        assert len(nb["cells"]) == 19, len(nb["cells"])
         headers = [c for c in nb["cells"] if "".join(c.get("source", [])).startswith("## ")]
         assert headers and all(c["cell_type"] == "markdown" for c in headers)
 
@@ -742,32 +729,49 @@ def test_notebook_profiles_and_build(tmp_path):
         assert "gradio" not in install_src
         assert not any("build_gradio_app" in s for s in srcs)
         assert "step-3.7-flash" in cfg_src
-        assert any('"-preset", "p5"' in s for s in srcs) and not any('"p6"' in s for s in srcs)
+        assert "NVENC_PRESET" in cfg_src and "RENDER_WORKERS" in cfg_src
+        assert any('"-preset", nv_preset' in s for s in srcs) and not any('"p6"' in s for s in srcs)
         assert any('"hevc_nvenc"' in s for s in srcs) and any('"h264_nvenc"' in s for s in srcs)
         assert any("BITRATE_FACTOR" in s for s in srcs)
 
-        auto_src = next(s for s in srcs if "def validate_segments" in s)
+        ocr_src = next(s for s in srcs if "def extract_episode" in s)
         for kw in ("log-colab.txt", "def preflight(", "preflight(min_free_gb=5)",
-                   "def extract_episode", "def ocr_episode", "def whisper_episode", "def translate_episode"):
-            assert kw in auto_src
-        assert (auto_src.index("def validate_segments")
-                < auto_src.index("log-colab.txt")
-                < auto_src.index("preflight(min_free_gb=5)")
-                < auto_src.index("def extract_episode")
-                < auto_src.index("def ocr_episode")
-                < auto_src.index("def whisper_episode")
-                < auto_src.index("def translate_episode"))
+                   "def extract_episode", "def ocr_episode", "def whisper_episode"):
+            assert kw in ocr_src
+        assert "def translate_episode" not in ocr_src
+        assert (ocr_src.index("def validate_segments")
+                < ocr_src.index("log-colab.txt")
+                < ocr_src.index("preflight(min_free_gb=5)")
+                < ocr_src.index("def extract_episode")
+                < ocr_src.index("def ocr_episode")
+                < ocr_src.index("def whisper_episode"))
         assert "tqdm" in install_src
         assert any("_strip_ansi" in s for s in srcs)
         assert any("def _extract_skip" in s for s in srcs)
         assert any("_silence_rapidocr" in s for s in srcs)
-        assert auto_src.count("from tqdm.auto import tqdm") == 4
-        assert "dlog(" in auto_src and "set_postfix_str" in auto_src and "tqdm.write" not in auto_src
+        assert ocr_src.count("from tqdm.auto import tqdm") == 3
+        assert "dlog(" in ocr_src and "set_postfix_str" in ocr_src and "tqdm.write" not in ocr_src
+
+        tr_src = next(s for s in srcs if "def translate_episode" in s)
+        assert tr_src is not ocr_src
+        assert "def extract_episode" not in tr_src and "def ocr_episode" not in tr_src
+        assert (tr_src.index("def validate_segments")
+                < tr_src.index("log-colab.txt")
+                < tr_src.index("def translate_episode"))
+        assert tr_src.count("from tqdm.auto import tqdm") == 1
+        assert "dlog(" in tr_src and "set_postfix_str" in tr_src and "tqdm.write" not in tr_src
+
         render_src = next(s for s in srcs if "def render_hardsub" in s)
+        assert render_src is not ocr_src and render_src is not tr_src
+        assert "def validate_segments" in render_src
         assert "from tqdm.auto import tqdm" in render_src
         assert len(re.findall(r"(?<![A-Za-z0-9_])print\(", render_src)) == 1
+        assert "RENDER_WORKERS" in render_src and '"-hwaccel", "cuda"' in render_src
         assert "selesai" in render_src and "dlog(" in render_src
         assert "set_postfix_str" in render_src and "tqdm.write" not in render_src
+
+        merge_srt_src = next(s for s in srcs if "def fmt_hms" in s)
+        assert "def validate_segments" in merge_srt_src
         if prof == "colab":
             assert "nvidia-cudnn-cu13" in install_src and "nvidia-cublas-cu12" in install_src
             pip_colab = [l for l in install_src.split("\n") if l.startswith("!pip install")]

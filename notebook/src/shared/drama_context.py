@@ -8,12 +8,15 @@ import re
 import urllib.request
 
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
+META_EXTS = (".json", ".txt")
 DEFAULT_ROLE_WORDS = ("总裁", "董事长", "总经理", "副总裁", "集团", "董事", "总裁夫人")
 _DEFAULT_GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
 _DEFAULT_GEMINI_MODELS = (
-    "gemini-3.5-flash-lite",
-    "gemini-3.1-flash-lite",
+    "gemini-3.6-flash",
+    "gemini-3-flash-preview",
+    "gemini-3.5-flash",
     "gemini-flash-lite-latest",
+    "gemini-3.1-flash-lite",
 )
 _CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
 _GENERIC_ROLE_MARKERS = (
@@ -21,17 +24,76 @@ _GENERIC_ROLE_MARKERS = (
     "保安", "警察", "律师", "路人", "记者", "服务员", "管家",
     "员工", "群众",
 )
+_COMMON_NON_NAME_WORDS = frozenset({
+    "经理", "经纪人", "队员", "嫌疑人", "犯罪分子", "孕妇", "伤员", "偷盗者",
+    "大明星", "小可爱", "狗男人", "姑奶奶", "老公", "老婆", "阿妈", "形象大使",
+    "大爷", "大妈", "阿姨", "叔叔", "哥哥", "姐姐", "弟弟", "妹妹", "爸爸", "妈妈",
+    "老师", "老板", "朋友", "同学", "队长", "董事长", "总裁", "总经理", "副总",
+})
+_ID_TERM_WORDS = frozenset({
+    "tuan", "nyonya", "nona", "direktur", "presdir", "kapten", "komandan", "keluarga",
+    "grup", "perusahaan", "paman", "kakek", "bibi", "kakak", "ibu", "ayah", "pangkalan",
+    "wilayah", "penggemar", "ketua", "manajer", "dokter", "polisi", "istri", "suami",
+    "anak", "rumah", "kota", "tim", "markas", "kantor", "sekretaris", "asisten",
+    "dokumen", "kontrak", "saham", "tersangka", "bintang", "pelaku", "korban",
+})
+_PINYIN_SYL_PAT = (
+    r"(?:zh|ch|sh|[bpmfdtnlgkhjqxrzcsyw])?"
+    r"(?:iang|iong|uang|ang|eng|ing|ong|iao|ian|uan|uai|uei|iou|ia|ie|iu|in|ua|uo|ui|un|ve|ue|ai|ei|ao|ou|an|en|er|a|o|e|i|u|v)"
+)
+_PINYIN_WORD_RE = re.compile(rf"^(?:{_PINYIN_SYL_PAT})+$", re.IGNORECASE)
+_PINYIN_SYL_FIND_RE = re.compile(_PINYIN_SYL_PAT, re.IGNORECASE)
+_PINYIN_MARKER_RE = re.compile(
+    r"(?:zh|ch|sh|^[xqzcy]|iang|iong|uang|ang|eng|ing|ong|iao|ian|uan|uai|uei|ao|ou|ei|ui|uo|iu|ie|ue|yun|yuan|yue)",
+    re.IGNORECASE,
+)
 
 
 def _is_generic_role_name(zh):
     s = str(zh or "").strip()
     if not s:
         return False
+    if s in _COMMON_NON_NAME_WORDS:
+        return True
     if s.startswith("某"):
         return True
     if len(s) >= 3 and any(m in s for m in _GENERIC_ROLE_MARKERS):
         return True
     return False
+
+
+def _is_raw_pinyin_term(zh, val):
+    ks = str(zh or "").strip()
+    vs = str(val or "").strip()
+    if not ks or not vs:
+        return False
+    low = vs.lower()
+    words = [w.strip(".,!?()[]'\"") for w in low.split() if w.strip(".,!?()[]'\"")]
+    if not words:
+        return False
+    if any(w in _ID_TERM_WORDS for w in words):
+        return False
+    if ks.endswith("氏") and low.endswith(" shi"):
+        return True
+    if not all(re.fullmatch(r"[A-Za-z']+", w) for w in vs.split()):
+        return False
+    orig_words = [w.replace("'", "") for w in vs.split() if w.replace("'", "")]
+    if not orig_words:
+        return False
+    if all(w.islower() for w in orig_words) and len(orig_words) > 1:
+        return False
+    if len(orig_words) == 1 and orig_words[0].islower() and len(orig_words[0]) < 5:
+        return False
+    syl_total = 0
+    has_marker = False
+    for w in orig_words:
+        if not _PINYIN_WORD_RE.fullmatch(w):
+            return False
+        syl_total += len(_PINYIN_SYL_FIND_RE.findall(w))
+        if _PINYIN_MARKER_RE.search(w):
+            has_marker = True
+    cjk_cnt = len(_CJK_CHAR_RE.findall(ks))
+    return bool(has_marker and cjk_cnt >= 2 and abs(syl_total - cjk_cnt) <= 1)
 
 
 _EXTRACTION_PROMPT = (
@@ -253,15 +315,251 @@ def _normalize_context_dict(raw):
     }
 
 
-def extract_context_from_images(image_paths, gemini_key="", gemini_url=_DEFAULT_GEMINI_URL,
-                                gemini_models=_DEFAULT_GEMINI_MODELS, timeout=90,
-                                ocr_fn=None, text_llm_fn=None):
-    if not image_paths:
+def _is_ignored_meta_filename(base):
+    low = str(base or "").lower()
+    if low.startswith((".", "chunk_")):
+        return True
+    if low.endswith(("_ocr.json", "_review.json", "_review_nonzh.json")):
+        return True
+    if low in (
+        "translation_cache.json", "translation_cache_prov.json",
+        "hardsub_concat.txt", "merged_chapter_timestamps.txt",
+        "log-colab.txt", "log.txt", "requirements-ci.txt", "requirements-local.txt",
+    ):
+        return True
+    return False
+
+
+def find_context_metadata_files(directory, recursive_depth=1):
+    directory = _resolve_ci_dir(directory)
+    if not directory or not os.path.isdir(directory):
+        return []
+    try:
+        entries = os.listdir(directory)
+    except OSError:
+        return []
+    paths, subdirs = [], []
+    for base in entries:
+        if _is_ignored_meta_filename(base):
+            continue
+        p = os.path.join(directory, base)
+        if base.lower().endswith(META_EXTS) and os.path.isfile(p):
+            paths.append(p)
+        elif os.path.isdir(p):
+            subdirs.append(p)
+    if not paths and recursive_depth > 0:
+        for sub in sorted(subdirs, key=lambda s: os.path.basename(s).lower()):
+            paths.extend(find_context_metadata_files(sub, recursive_depth - 1))
+    paths.sort(key=lambda p: os.path.basename(p).lower())
+    return paths
+
+
+def parse_drama_json(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
         return None
+    if not isinstance(data, dict):
+        return None
+    if not any(k in data for k in ("title", "intro", "episodes", "episodeCount")):
+        return None
+    title_zh = str(data.get("title") or "").strip()
+    intro_zh = str(data.get("intro") or "").strip()
+    tags = [str(t).strip() for t in (data.get("tags") or []) if str(t).strip()]
+    eps = data.get("episodes") if isinstance(data.get("episodes"), list) else []
+    ep_ids = [str(e.get("videoId")).strip() for e in eps if isinstance(e, dict) and str(e.get("videoId") or "").strip()]
+    try:
+        ep_count = int(data.get("episodeCount") or len(ep_ids) or 0)
+    except (TypeError, ValueError):
+        ep_count = len(ep_ids)
+    chars = []
+    for c in (data.get("cast") or []):
+        if isinstance(c, dict):
+            cz = str(c.get("role") or c.get("character") or c.get("zh") or c.get("name") or "").strip()
+            cg = str(c.get("gender") or "unknown").strip().lower()
+        elif isinstance(c, str):
+            cz = c.strip()
+            cg = "unknown"
+        else:
+            continue
+        if cz and not _is_generic_role_name(cz):
+            chars.append({"name": "", "zh": cz, "aliases": [], "gender": cg, "note": ""})
+    return {
+        "title_zh": title_zh,
+        "intro_zh": intro_zh,
+        "tags": tags,
+        "episode_count": ep_count,
+        "episode_ids": ep_ids,
+        "characters": chars,
+    }
+
+
+def parse_drama_txt(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            txt = f.read()
+    except Exception:
+        return None
+    if not txt or not any(m in txt for m in ("剧名", "剧情简介", "演员资料", "本剧饰演")):
+        return None
+    m_title = re.search(r"(?m)^剧名[：:]\s*(.+)$", txt)
+    title_zh = m_title.group(1).strip() if m_title else ""
+    m_tags = re.search(r"(?m)^剧的标签[：:]\s*(.+)$", txt)
+    tags = []
+    if m_tags:
+        tags = [t.strip() for t in re.split(r"[/,、|]+", m_tags.group(1)) if t.strip()]
+    m_cnt = re.search(r"(?m)^总集数[：:]\s*(\d+)", txt)
+    ep_count = int(m_cnt.group(1)) if m_cnt else 0
+    m_intro = re.search(r"【剧情简介】\s*([\s\S]*?)(?=\n【[^】]+】|\Z)", txt)
+    intro_zh = " ".join(ln.strip() for ln in (m_intro.group(1).splitlines() if m_intro else ()) if ln.strip())
+
+    chars = []
+    m_cast = re.search(r"【演员资料】\s*([\s\S]*)\Z", txt)
+    if m_cast:
+        blocks = re.split(r"(?m)^\s*\d+\.\s+", m_cast.group(1))
+        for blk in blocks:
+            m_role = re.search(r"本剧饰演[：:]\s*([^\r\n]+)", blk)
+            if not m_role:
+                continue
+            raw_role = m_role.group(1).strip()
+            role_parts = [p.strip() for p in re.split(r"[（()）/|、]+", raw_role) if p.strip()]
+            main_zh = role_parts[0] if role_parts else raw_role
+            aliases = [a for a in role_parts[1:] if a and _CJK_CHAR_RE.search(a) and not _is_generic_role_name(a)]
+            if not main_zh or _is_generic_role_name(main_zh):
+                continue
+            gender = "unknown"
+            if "男演员" in blk:
+                gender = "male"
+            elif "女演员" in blk:
+                gender = "female"
+            chars.append({
+                "name": "",
+                "zh": main_zh,
+                "aliases": aliases,
+                "gender": gender,
+                "note": "",
+            })
+    return {
+        "title_zh": title_zh,
+        "intro_zh": intro_zh,
+        "tags": tags,
+        "episode_count": ep_count,
+        "episode_ids": [],
+        "characters": chars,
+    }
+
+
+def collect_local_metadata(meta_paths):
+    merged = {
+        "title_zh": "",
+        "intro_zh": "",
+        "tags": [],
+        "episode_count": 0,
+        "episode_ids": [],
+        "characters": [],
+    }
+    char_by_zh = {}
+    seen_tags = set()
+    used_paths = []
+    for p in (meta_paths or ()):
+        low = os.path.basename(p).lower()
+        parsed = parse_drama_json(p) if low.endswith(".json") else (parse_drama_txt(p) if low.endswith(".txt") else None)
+        if not parsed:
+            continue
+        used_paths.append(p)
+        if parsed["title_zh"] and not merged["title_zh"]:
+            merged["title_zh"] = parsed["title_zh"]
+        if len(parsed["intro_zh"]) > len(merged["intro_zh"]):
+            merged["intro_zh"] = parsed["intro_zh"]
+        for t in parsed["tags"]:
+            if t not in seen_tags:
+                seen_tags.add(t)
+                merged["tags"].append(t)
+        if parsed["episode_count"] > merged["episode_count"]:
+            merged["episode_count"] = parsed["episode_count"]
+        if parsed["episode_ids"] and not merged["episode_ids"]:
+            merged["episode_ids"] = list(parsed["episode_ids"])
+        for ch in parsed["characters"]:
+            cz = ch["zh"]
+            if cz not in char_by_zh:
+                char_by_zh[cz] = dict(ch)
+                merged["characters"].append(char_by_zh[cz])
+            else:
+                cur = char_by_zh[cz]
+                if cur.get("gender") in ("", "unknown") and ch.get("gender") in ("male", "female"):
+                    cur["gender"] = ch["gender"]
+                for al in ch.get("aliases") or ():
+                    if al not in cur["aliases"]:
+                        cur["aliases"].append(al)
+    return (merged, used_paths) if used_paths else (None, [])
+
+
+def _format_metadata_seed(meta):
+    if not meta:
+        return ""
+    lines = ["Metadata resmi drama (prioritas utama, gabungkan tanpa duplikat dengan screenshot jika ada):"]
+    if meta.get("title_zh"):
+        lines.append(f"- Judul Mandarin: {meta['title_zh']}")
+    if meta.get("tags"):
+        lines.append(f"- Tag/Genre: {', '.join(meta['tags'])}")
+    if meta.get("episode_count"):
+        lines.append(f"- Total episode: {meta['episode_count']}")
+    if meta.get("intro_zh"):
+        lines.append(f"- Sinopsis Mandarin:\n{meta['intro_zh']}")
+    if meta.get("characters"):
+        c_rows = [f"{c['zh']} (gender={c.get('gender') or 'unknown'})" for c in meta["characters"]]
+        lines.append("- Tokoh resmi (本剧饰演, JANGAN masukkan nama aktornya): " + "; ".join(c_rows))
+    return "\n".join(lines)
+
+
+def _merge_seed_characters(ctx, meta):
+    if not meta or not meta.get("characters"):
+        return ctx
+    out = dict(ctx)
+    chars = list(out.get("characters") or [])
+    names = dict(out.get("names") or {})
+    by_zh = {}
+    for c in chars:
+        cz = str(c.get("zh") or "").strip()
+        if cz:
+            by_zh[cz] = c
+    for mc in meta["characters"]:
+        cz = mc["zh"]
+        if cz in by_zh:
+            if by_zh[cz].get("gender") in ("", "unknown") and mc.get("gender") in ("male", "female"):
+                by_zh[cz]["gender"] = mc["gender"]
+            if not by_zh[cz].get("name") and cz in names:
+                by_zh[cz]["name"] = names[cz]
+        else:
+            entry = {
+                "name": names.get(cz, ""),
+                "zh": cz,
+                "aliases": list(mc.get("aliases") or []),
+                "gender": mc.get("gender") or "unknown",
+                "note": "Tokoh resmi dari metadata drama",
+            }
+            chars.append(entry)
+            by_zh[cz] = entry
+    out["characters"] = chars
+    if meta.get("title_zh") and not out.get("title_zh"):
+        out["title_zh"] = meta["title_zh"]
+    return out
+
+
+def extract_context_from_sources(meta_paths, image_paths, gemini_key="", gemini_url=_DEFAULT_GEMINI_URL,
+                                 gemini_models=_DEFAULT_GEMINI_MODELS, timeout=90,
+                                 ocr_fn=None, text_llm_fn=None):
+    meta, used_meta = collect_local_metadata(meta_paths)
+    imgs = list(image_paths or ())
+    if not meta and not imgs:
+        return None, []
+    seed_txt = _format_metadata_seed(meta)
+    prompt_txt = _EXTRACTION_PROMPT + (f"\n\n{seed_txt}" if seed_txt else "")
 
     if gemini_key:
-        content = [{"type": "text", "text": _EXTRACTION_PROMPT}]
-        for p in image_paths:
+        content = [{"type": "text", "text": prompt_txt}]
+        for p in imgs:
             content.append({"type": "image_url", "image_url": {"url": encode_image_data_url(p)}})
         for model in (gemini_models or _DEFAULT_GEMINI_MODELS):
             payload = {
@@ -284,29 +582,54 @@ def extract_context_from_images(image_paths, gemini_key="", gemini_url=_DEFAULT_
                 txt = body["choices"][0]["message"]["content"]
                 parsed = _parse_json_object(txt)
                 if parsed is not None:
-                    return _normalize_context_dict(parsed)
+                    norm = _normalize_context_dict(parsed)
+                    return _merge_seed_characters(norm, meta), used_meta
             except Exception:
                 continue
 
-    if callable(ocr_fn) and callable(text_llm_fn):
+    if callable(text_llm_fn):
         raw_texts = []
-        for p in image_paths:
-            try:
-                t = ocr_fn(p)
-                if t and str(t).strip():
-                    raw_texts.append(f"[{os.path.basename(p)}]\n{str(t).strip()}")
-            except Exception:
-                continue
+        if seed_txt:
+            raw_texts.append(seed_txt)
+        if callable(ocr_fn) and imgs:
+            for p in imgs:
+                try:
+                    t = ocr_fn(p)
+                    if t and str(t).strip():
+                        raw_texts.append(f"[{os.path.basename(p)}]\n{str(t).strip()}")
+                except Exception:
+                    continue
         if raw_texts:
-            prompt = _EXTRACTION_PROMPT + "\n\nTeks hasil OCR screenshot:\n" + "\n\n".join(raw_texts)
+            prompt = _EXTRACTION_PROMPT + "\n\nData sumber drama:\n" + "\n\n".join(raw_texts)
             try:
                 txt = text_llm_fn(prompt)
                 parsed = _parse_json_object(txt)
                 if parsed is not None:
-                    return _normalize_context_dict(parsed)
+                    norm = _normalize_context_dict(parsed)
+                    return _merge_seed_characters(norm, meta), used_meta
             except Exception:
                 pass
-    return None
+
+    if meta:
+        fallback_raw = {
+            "title_zh": meta.get("title_zh", ""),
+            "title_id": "",
+            "synopsis": meta.get("intro_zh", ""),
+            "names": {},
+            "characters": meta.get("characters", []),
+        }
+        return _normalize_context_dict(fallback_raw), used_meta
+    return None, used_meta
+
+
+def extract_context_from_images(image_paths, gemini_key="", gemini_url=_DEFAULT_GEMINI_URL,
+                                gemini_models=_DEFAULT_GEMINI_MODELS, timeout=90,
+                                ocr_fn=None, text_llm_fn=None):
+    ctx, _ = extract_context_from_sources(
+        [], image_paths, gemini_key=gemini_key, gemini_url=gemini_url,
+        gemini_models=gemini_models, timeout=timeout, ocr_fn=ocr_fn, text_llm_fn=text_llm_fn,
+    )
+    return ctx
 
 
 def _attach_meta_fields(norm, raw):
@@ -324,6 +647,13 @@ def _attach_meta_fields(norm, raw):
         out["roi_locked"] = bool(raw.get("roi_locked"))
     if "auto_glossary_done" in raw:
         out["auto_glossary_done"] = bool(raw.get("auto_glossary_done"))
+    if raw.get("expected_episode_count"):
+        try:
+            out["expected_episode_count"] = int(raw.get("expected_episode_count"))
+        except (TypeError, ValueError):
+            pass
+    if isinstance(raw.get("episode_ids"), list) and raw.get("episode_ids"):
+        out["episode_ids"] = [str(x) for x in raw.get("episode_ids") if str(x).strip()]
     return out
 
 
@@ -368,7 +698,10 @@ def load_or_build_drama_context(episodes_dir, base_out_dir, glossary_file="",
     _log = log_fn or globals().get("dlog") or (lambda _m: None)
     ctx_path = os.path.join(base_out_dir, "drama_context.yaml") if base_out_dir else ""
     imgs = find_context_images(episodes_dir) if auto_extract else []
-    img_hash = hash_files(imgs) if imgs else ""
+    metas = find_context_metadata_files(episodes_dir) if auto_extract else []
+    meta_seed, valid_metas = collect_local_metadata(metas) if metas else (None, [])
+    all_srcs = valid_metas + imgs
+    img_hash = hash_files(all_srcs) if all_srcs else ""
 
     existing = _load_yaml_dict(ctx_path) if ctx_path else {}
     if existing:
@@ -376,18 +709,19 @@ def load_or_build_drama_context(episodes_dir, base_out_dir, glossary_file="",
             _log(f"[context] pakai drama_context.yaml (locked=True): {ctx_path}")
             norm = _normalize_context_dict(existing)
             return _attach_meta_fields(norm, existing), context_hash(norm)
-        if imgs and existing.get("images_hash") == img_hash:
-            _log(f"[context] pakai cache drama_context.yaml ({len(imgs)} gambar sama)")
+        if all_srcs and existing.get("images_hash") == img_hash:
+            _log(f"[context] pakai cache drama_context.yaml ({len(valid_metas)} metadata, {len(imgs)} gambar sama)")
             norm = _normalize_context_dict(existing)
             return _attach_meta_fields(norm, existing), context_hash(norm)
-        if not imgs and _has_semantic_context(existing):
+        if not all_srcs and _has_semantic_context(existing):
             _log(f"[context] pakai drama_context.yaml tersimpan: {ctx_path}")
             norm = _normalize_context_dict(existing)
             return _attach_meta_fields(norm, existing), context_hash(norm)
 
-    if imgs:
-        _log(f"[context] mengekstrak konteks drama dari {len(imgs)} gambar...")
-        extracted = extract_context_from_images(
+    if all_srcs:
+        _log(f"[context] mengekstrak konteks drama dari {len(valid_metas)} metadata + {len(imgs)} gambar...")
+        extracted, used_meta = extract_context_from_sources(
+            valid_metas,
             imgs,
             gemini_key=gemini_key,
             gemini_url=gemini_url,
@@ -399,9 +733,14 @@ def load_or_build_drama_context(episodes_dir, base_out_dir, glossary_file="",
             payload = {
                 "locked": False,
                 "images_hash": img_hash,
+                "source_metadata": [os.path.basename(p) for p in used_meta],
                 "source_images": [os.path.basename(p) for p in imgs],
                 **extracted,
             }
+            if meta_seed and meta_seed.get("episode_count"):
+                payload["expected_episode_count"] = int(meta_seed["episode_count"])
+            if meta_seed and meta_seed.get("episode_ids"):
+                payload["episode_ids"] = list(meta_seed["episode_ids"])
             if isinstance(existing, dict):
                 for meta_k in ("roi", "roi_locked", "auto_glossary_done"):
                     if meta_k in existing:
@@ -410,7 +749,7 @@ def load_or_build_drama_context(episodes_dir, base_out_dir, glossary_file="",
                 _save_yaml_atomic(ctx_path, payload)
                 _log(f"[context] tersimpan ke {ctx_path} ({len(extracted['names'])} nama)")
             return _attach_meta_fields(extracted, payload), context_hash(extracted)
-        _log("[context] ekstraksi gambar gagal/dilewati, fallback ke glosarium")
+        _log("[context] ekstraksi konteks gagal/dilewati, fallback ke glosarium")
 
     if glossary_file and os.path.exists(glossary_file):
         raw_g = _load_yaml_dict(glossary_file)
@@ -528,10 +867,15 @@ def build_translate_system_prompt(ctx, names_override=None):
         parts.append(f"Gaya terjemahan: {style}")
 
     parts.append(
-        "Terjemahkan idiom, slang, dan istilah budaya/kuliner Mandarin secara maknawi ke "
-        "bahasa Indonesia percakapan natural, bukan harfiah "
+        "Terjemahkan idiom, slang, dan sapaan drama Mandarin secara maknawi ke "
+        "bahasa Indonesia percakapan natural dan ringkas, bukan harfiah "
         "(mis. 戴帽子/戴绿帽子 = diselingkuhi, 螺蛳粉 = mi siput/luosifen, "
-        "不是我说你 = bukannya aku mau menegurmu)."
+        "不是我说你 = bukannya aku mau menegurmu, 老子 untuk diri sendiri = aku/gue bukan ayah, "
+        "人家 = aku (manja), 恋爱脑 = bucin, 绿茶 = bermuka dua/sok polos, "
+        "双开门 = bahu bidang/atletis, 流氓 = mesum, 小姐 = Nona bukan Nyonya, "
+        "我的姑奶奶 = astaga/ya ampun bukan nenek moyang, 我去 (seruan) = waduh/astaga bukan aku pergi, "
+        "不好了 = gawat/celaka, 破地方 = tempat bobrok/terpencil, "
+        "早死早超生/早超生 = cepat mati cepat reinkarnasi bukan melahirkan, 旺子 = subur keturunan bukan nama marga)."
     )
     parts.append(
         "Terjemahkan SEMUA baris termasuk berita TV, narasi dalam kurung (...), judul tempat/waktu, "
@@ -539,7 +883,13 @@ def build_translate_system_prompt(ctx, names_override=None):
         "benar-benar karakter rusak acak tanpa arti sama sekali (mis. 22 能C正 129); JANGAN PERNAH "
         "balas [DROP] untuk berita, narasi ber-kurung, atau kalimat Mandarin yang utuh."
     )
-    parts.append("Jawab HANYA dengan daftar bernomor, satu terjemahan per baris, tanpa penjelasan.")
+    parts.append(
+        "ATURAN FORMAT KETAT: Jawab HANYA dengan daftar bernomor 1..N yang jumlah dan urutannya "
+        "PERSIS sama dengan input, satu terjemahan per baris, tanpa penjelasan. DILARANG "
+        "menggabungkan dua baris berurutan ke satu nomor, DILARANG melewati nomor, dan DILARANG "
+        "menggeser atau menduplikasi baris untuk menyamakan jumlah; jika kalimat terpotong di "
+        "dua baris, terjemahkan bagian masing-masing pada nomornya sendiri."
+    )
     return " ".join(parts)
 
 
@@ -554,9 +904,14 @@ def build_auto_glossary_prompt(zh_lines, existing_ctx=None):
         '{"names": {"林辰": "Lin Chen"}, "terms": {"林总": "Direktur Lin"}}\n'
         "ATURAN:\n"
         "1. Jangan masukkan nama atau istilah yang sudah ada di daftar eksisting.\n"
-        "2. Jangan masukkan jabatan anonim tanpa nama diri (mis. 医生, 保姆, 司机, 某家庭医生).\n"
-        "3. Romanisasi nama wajib Hanyu Pinyin standar tanpa tanda nada.\n"
-        "4. Pisahkan marga dan nama depan dengan SPASI (mis. 'Lin Chen', BUKAN 'LinChen'), "
+        "2. DILARANG memasukkan jabatan/kata benda umum atau sapaan keluarga ke 'names' maupun 'terms' "
+        "(mis. 医生, 保姆, 司机, 经理, 经纪人, 队员, 嫌疑人, 犯罪分子, 孕妇, 伤员, 大明星, 小可爱, 老公, 老婆, 阿妈, 姑奶奶).\n"
+        "3. Nilai pada 'terms' WAJIB terjemahan bahasa Indonesia yang natural (mis. '霍氏': 'Keluarga Huo', '陆总': 'Direktur Lu'), "
+        "DILARANG keras mengisi 'terms' dengan romanisasi Pinyin mentah (mis. 'Xianyiren', 'Laogong', 'Huo Shi').\n"
+        "4. Romanisasi nama tokoh di 'names' wajib Hanyu Pinyin standar tanpa tanda nada. Verifikasi pelafalan setiap "
+        "karakter secara cermat (mis. 荞=Qiao bukan Kong, 婳=Hua, 淮=Huai); JANGAN menebak bunyi "
+        "dari radikal yang terlihat mirip.\n"
+        "5. Pisahkan marga dan nama depan dengan SPASI (mis. 'Lin Chen', BUKAN 'LinChen'), "
         "dan pisahkan kata bahasa Indonesia dengan SPASI (mis. 'Istri Lin', BUKAN 'IstriLin').\n"
         f"Nama eksisting: {', '.join(existing_names) or '-'}\n"
         f"Istilah eksisting: {', '.join(existing_terms) or '-'}\n\n"
@@ -586,7 +941,8 @@ def merge_auto_glossary(ctx_path, new_data, log_fn=None):
 
     for k, v in (raw_new.get("terms") or {}).items():
         ks, vs = str(k or "").strip(), str(v or "").strip()
-        if not ks or not vs or ks in terms:
+        if (not ks or not vs or ks in terms or ks in names
+                or ks in _COMMON_NON_NAME_WORDS or _is_raw_pinyin_term(ks, vs)):
             continue
         terms[ks] = vs
         added_t += 1

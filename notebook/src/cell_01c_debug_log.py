@@ -1,9 +1,11 @@
 import os
 import re
 import sys
+import threading
 import time
 
 _LOG_PATH = None
+_LOG_LOCK = threading.Lock()
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
@@ -17,8 +19,9 @@ def dlog(msg):
         _logf = getattr(sys.stdout, "_log", None)
         if _logf is None:
             return
-        _logf.write(_strip_ansi(str(msg)) + "\n")
-        _logf.flush()
+        with _LOG_LOCK:
+            _logf.write(_strip_ansi(str(msg)) + "\n")
+            _logf.flush()
     except Exception:
         pass
 
@@ -33,8 +36,9 @@ class _TeeWriter:
     def write(self, s):
         self._stream.write(s)
         try:
-            self._log.write(_strip_ansi(s))
-            self._log.flush()
+            with _LOG_LOCK:
+                self._log.write(_strip_ansi(s))
+                self._log.flush()
         except Exception:
             pass
         return len(s)

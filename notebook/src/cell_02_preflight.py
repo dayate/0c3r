@@ -25,16 +25,18 @@ def preflight(min_free_gb=10, need_one_provider=True, total_durasi_video_detik=0
             masalah.append(f"{exe} tidak ditemukan")
 
     provider = []
+    tr_prov = str(globals().get("TRANSLATE_PROVIDER", "auto") or "auto").lower()
+    tip_on = bool(globals().get("TIPROUTER_ENABLED", False))
     cf_url = globals().get("CF_API_URL", "")
     cf_acc = globals().get("CF_ACCOUNT_ID", "")
-    if _secret_present("CF_API_TOKEN") and (cf_url or cf_acc or _secret_present("CF_ACCOUNT_ID")):
-        provider.append("llama")
-    if _secret_present("GEMINI_API_KEY"):
+    if tr_prov in ("gemini", "auto") and _secret_present("GEMINI_API_KEY"):
         provider.append("gemini")
-    if _secret_present("TIPROUTER_API_KEY"):
+    if tr_prov in ("cloudflare", "cf", "llama", "auto") and _secret_present("CF_API_TOKEN") and (cf_url or cf_acc or _secret_present("CF_ACCOUNT_ID")):
+        provider.append("cloudflare")
+    if tip_on and _secret_present("TIPROUTER_API_KEY"):
         provider.append("step")
     if need_one_provider and not provider:
-        masalah.append("Tidak ada key terjemahan (Cloudflare/Gemini/TipRouter)")
+        masalah.append("Tidak ada key terjemahan (Gemini/Cloudflare)")
     info.append(f"provider aktif: {provider}")
 
     gpu = False

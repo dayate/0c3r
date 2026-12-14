@@ -1,4 +1,4 @@
-import glob, json, os, shutil, subprocess, time
+import concurrent.futures, glob, json, os, shutil, subprocess, time
 import re as _re
 
 from tqdm.auto import tqdm
@@ -193,15 +193,16 @@ def source_bitrate(path):
         return 800_000
 
 
-def render_hardsub(vid_path, out_mp4, segs, vw, vh, mode=None, bar=None, stem=""):
+def render_hardsub(vid_path, out_mp4, segs, vw, vh, mode=None, bar=None, stem="",
+                   dur=None, use_nvenc=None):
     mode = mode or BLUR_MODE
     stem = stem or os.path.splitext(os.path.basename(vid_path))[0]
     src_vid = resolve_video_path(vid_path)
     out_size = output_size(vw, vh)
     dlog("  [render] ukuran output "
          + (f"{out_size[0]}x{out_size[1]}" if out_size else "asli"))
-    use_nvenc = has_nvenc()
-    dur = probe(src_vid)[0]
+    use_nvenc = has_nvenc() if use_nvenc is None else bool(use_nvenc)
+    dur = float(dur) if dur is not None else probe(src_vid)[0]
     band = compute_band(segs, vh)
     dlog(f"  [blur] band={tuple(round(v, 3) for v in band) if band else None} mode={mode} "
          f"segmen={sum(1 for s in segs if s.get('bbox'))} radius={BLUR_RADIUS} "
@@ -231,8 +232,7 @@ def render_hardsub(vid_path, out_mp4, segs, vw, vh, mode=None, bar=None, stem=""
         else:
             fc = f"{blur_prefix};{bg_label}{sub}[v]"
             vmap = "[v]"
-        cmd = ["ffmpeg", "-y", "-v", "error", "-i", src_vid, "-filter_complex", fc,
-               "-map", vmap, "-map", "0:a?", "-c:a", "copy"]
+        tail_args = ["-filter_complex", fc, "-map", vmap, "-map", "0:a?", "-c:a", "copy"]
     else:
         if mode != "none":
             if band:
@@ -240,15 +240,19 @@ def render_hardsub(vid_path, out_mp4, segs, vw, vh, mode=None, bar=None, stem=""
             else:
                 dlog("  [blur] tidak ada bbox teks, blur dilewati")
         vf = f"{sub},scale={out_size[0]}:{out_size[1]}" if out_size else sub
-        cmd = ["ffmpeg", "-y", "-v", "error", "-i", src_vid, "-vf", vf, "-map", "0:v:0",
-               "-map", "0:a?", "-c:a", "copy"]
+        tail_args = ["-vf", vf, "-map", "0:v:0", "-map", "0:a?", "-c:a", "copy"]
+
+    base_args = ["ffmpeg", "-y", "-v", "error", "-i", src_vid] + tail_args
+    hw_args = ["ffmpeg", "-y", "-v", "error", "-hwaccel", "cuda", "-i", src_vid] + tail_args
 
     codec = str(globals().get("VIDEO_CODEC", "hevc")).lower()
     bfactor = float(globals().get("BITRATE_FACTOR", 0) or 0)
     cq_cfg = globals().get("NVENC_CQ", None)
     cq = int(cq_cfg) if cq_cfg is not None else (32 if codec == "hevc" else 27)
-    maxrate_factor = float(globals().get("NVENC_MAXRATE_FACTOR", 1.8) or 0)
-    min_maxrate = int(globals().get("NVENC_MIN_MAXRATE", 900_000) or 900_000)
+    nv_preset = str(globals().get("NVENC_PRESET", "p3") or "p3")
+    nv_hwaccel = bool(use_nvenc and globals().get("NVENC_HWACCEL", True))
+    maxrate_factor = float(globals().get("NVENC_MAXRATE_FACTOR", 1.35) or 0)
+    min_maxrate = int(globals().get("NVENC_MIN_MAXRATE", 550_000) or 550_000)
 
     variants = []
     if bfactor > 0:
@@ -259,8 +263,11 @@ def render_hardsub(vid_path, out_mp4, segs, vw, vh, mode=None, bar=None, stem=""
                     "-bufsize", str(int(target_br * 3))]
         if use_nvenc:
             nv_enc = "hevc_nvenc" if codec == "hevc" else "h264_nvenc"
-            variants.append(["-c:v", nv_enc, "-preset", "p5", "-rc", "vbr", "-cq", str(cq)] + br_flags)
-        variants.append(["-c:v", "libx264", "-preset", "veryfast", "-crf", str(CRF)] + br_flags)
+            enc_nv = ["-c:v", nv_enc, "-preset", nv_preset, "-rc", "vbr", "-cq", str(cq)] + br_flags
+            if nv_hwaccel:
+                variants.append((True, enc_nv))
+            variants.append((False, enc_nv))
+        variants.append((False, ["-c:v", "libx264", "-preset", "veryfast", "-crf", str(CRF)] + br_flags))
     else:
         if use_nvenc:
             nv_enc = "hevc_nvenc" if codec == "hevc" else "h264_nvenc"
@@ -269,14 +276,11 @@ def render_hardsub(vid_path, out_mp4, segs, vw, vh, mode=None, bar=None, stem=""
                 src_br = source_bitrate(src_vid)
                 cap_br = max(min_maxrate, int(src_br * maxrate_factor))
                 cap_flags = ["-maxrate", str(cap_br), "-bufsize", str(cap_br * 2)]
-            if codec == "hevc":
-                variants.append([
-                    "-c:v", nv_enc, "-preset", "p5", "-rc", "vbr", "-cq", str(cq),
-                    "-spatial-aq", "1", "-aq-strength", "8", "-rc-lookahead", "20",
-                    "-bf", "3", "-b_ref_mode", "middle", "-b:v", "0",
-                ] + cap_flags)
-            variants.append(["-c:v", nv_enc, "-preset", "p5", "-rc", "vbr", "-cq", str(cq), "-b:v", "0"] + cap_flags)
-        variants.append(["-c:v", "libx264", "-preset", "veryfast", "-crf", str(CRF)])
+            enc_nv = ["-c:v", nv_enc, "-preset", nv_preset, "-rc", "vbr", "-cq", str(cq), "-b:v", "0"] + cap_flags
+            if nv_hwaccel:
+                variants.append((True, enc_nv))
+            variants.append((False, enc_nv))
+        variants.append((False, ["-c:v", "libx264", "-preset", "veryfast", "-crf", str(CRF)]))
 
     render_dir = scratch_dir("render")
     out_dir = os.path.dirname(os.path.abspath(out_mp4))
@@ -284,9 +288,11 @@ def render_hardsub(vid_path, out_mp4, segs, vw, vh, mode=None, bar=None, stem=""
     use_local_tmp = out_dir != os.path.abspath(render_dir)
     tmp_mp4 = os.path.join(render_dir, os.path.basename(out_mp4)) if use_local_tmp else out_mp4
 
-    for enc in variants:
-        full = cmd + enc + ["-movflags", "+faststart", tmp_mp4]
-        dlog(f"  [render] enc={enc[1]}")
+    for use_hw, enc in variants:
+        full = (hw_args if use_hw else base_args) + enc + ["-movflags", "+faststart", tmp_mp4]
+        _hw_tag = "cuda" if use_hw else "cpu"
+        _pr_tag = nv_preset if "nvenc" in enc[1] else "veryfast"
+        dlog(f"  [render] enc={enc[1]} hwdec={_hw_tag} preset={_pr_tag}")
         if bar is not None:
             bar.set_postfix_str(f"{stem} {enc[1]}")
         rc, err, t_enc = run_ffmpeg(full, dur, "render", bar=bar, stem=stem)
@@ -307,7 +313,7 @@ def render_hardsub(vid_path, out_mp4, segs, vw, vh, mode=None, bar=None, stem=""
     raise RuntimeError("semua encoder gagal")
 
 
-def render_episode(vid_path, i=None, total=None, bar=None):
+def render_episode(vid_path, i=None, total=None, bar=None, use_nvenc=None):
     stem = os.path.splitext(os.path.basename(vid_path))[0]
     ep_json = os.path.join(PER_EP_DIR, f"{stem}_ocr.json")
     id_srt = os.path.join(PER_EP_DIR, f"{stem}_id.srt")
@@ -340,29 +346,56 @@ def render_episode(vid_path, i=None, total=None, bar=None):
     dlog(f"[render] {tag}{stem} | {dur:.1f}s {vw}x{vh} {len(segs)} segmen")
     if bar is not None:
         bar.set_postfix_str(f"{stem} {dur:.0f}s")
-    enc, t_render = render_hardsub(vid_path, out_hard_mp4, segs, vw, vh, bar=bar, stem=stem)
+    enc, t_render = render_hardsub(vid_path, out_hard_mp4, segs, vw, vh, bar=bar, stem=stem,
+                                 dur=dur, use_nvenc=use_nvenc)
     dlog(f"[render] {tag}{stem}: OK enc={enc} {t_render:.1f}s")
     if bar is not None:
         bar.set_postfix_str(f"{stem} OK {enc} {t_render:.1f}s")
     return enc, t_render
 
 
+def render_episodes(videos):
+    t_all = time.time()
+    _n_rn_proc = 0
+    _n_rn_skip = 0
+    _use_nvenc_all = has_nvenc()
+    _n_rn_workers = max(1, int(globals().get("RENDER_WORKERS", 1) or 1))
+    if _n_rn_workers <= 1 or len(videos) <= 1:
+        _rn_bar = tqdm(videos, desc="[render]", total=len(videos))
+        for i, vid_path in enumerate(_rn_bar, 1):
+            _rn_bar.set_postfix_str(os.path.basename(vid_path))
+            if render_episode(vid_path, i, len(videos), bar=_rn_bar, use_nvenc=_use_nvenc_all) is not None:
+                _n_rn_proc += 1
+            else:
+                _n_rn_skip += 1
+    else:
+        dlog(f"[render] mode paralel {_n_rn_workers} worker (nvenc={_use_nvenc_all})")
+        _rn_bar = tqdm(total=len(videos), desc=f"[render x{_n_rn_workers}]")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=_n_rn_workers) as _rn_ex:
+            _rn_futs = {
+                _rn_ex.submit(render_episode, vp, idx, len(videos), None, _use_nvenc_all): os.path.basename(vp)
+                for idx, vp in enumerate(videos, 1)
+            }
+            for _fut in concurrent.futures.as_completed(_rn_futs):
+                _vp_name = _rn_futs[_fut]
+                _res = _fut.result()
+                _rn_bar.update(1)
+                if _res is not None:
+                    _n_rn_proc += 1
+                    _rn_bar.set_postfix_str(f"{_vp_name} OK {_res[0]} {_res[1]:.1f}s")
+                else:
+                    _n_rn_skip += 1
+                    _rn_bar.set_postfix_str(f"{_vp_name} skip")
+        _rn_bar.close()
+
+    _dt_rn = time.time() - t_all
+    if "STAGE_TIMES" in globals():
+        STAGE_TIMES["render"] = _dt_rn
+    print(f"[render] selesai: {_n_rn_proc} dirender, {_n_rn_skip} dilewati, "
+          f"{_dt_rn / 60:.1f} menit", flush=True)
+
+
 videos = list_episode_videos(EPISODES_DIR, MAX_EPISODES)
 dlog(f"[render] {len(videos)} episode (maks {MAX_EPISODES})")
-
-t_all = time.time()
-_n_rn_proc = 0
-_n_rn_skip = 0
-_rn_bar = tqdm(videos, desc="[render]", total=len(videos))
-for i, vid_path in enumerate(_rn_bar, 1):
-    _rn_bar.set_postfix_str(os.path.basename(vid_path))
-    if render_episode(vid_path, i, len(videos), bar=_rn_bar) is not None:
-        _n_rn_proc += 1
-    else:
-        _n_rn_skip += 1
-
-_dt_rn = time.time() - t_all
-if "STAGE_TIMES" in globals():
-    STAGE_TIMES["render"] = _dt_rn
-print(f"[render] selesai: {_n_rn_proc} dirender, {_n_rn_skip} dilewati, "
-      f"{_dt_rn / 60:.1f} menit", flush=True)
+if videos:
+    render_episodes(videos)

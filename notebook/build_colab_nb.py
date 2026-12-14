@@ -119,7 +119,7 @@ def main():
         )
         setup_code = code("cell_00b_install_kaggle.py")
 
-    auto_pipeline_code = combine_cells(
+    ocr_pipeline_code = combine_cells(
         [
             "cell_01b_validate.py",
             "cell_01c_debug_log.py",
@@ -127,9 +127,34 @@ def main():
             "cell_03_extract.py",
             "cell_04_ocr.py",
             "cell_05_whisper.py",
-            "cell_06_translate.py",
         ],
         after_cell={"cell_02_preflight.py": "preflight(min_free_gb=5)"},
+    )
+    translate_code = combine_cells(
+        [
+            "cell_01b_validate.py",
+            "cell_01c_debug_log.py",
+            "cell_06_translate.py",
+        ]
+    )
+    render_code = combine_cells(
+        [
+            "cell_01b_validate.py",
+            "cell_07_render.py",
+        ]
+    )
+    retry_code = combine_cells(
+        [
+            "cell_01b_validate.py",
+            "cell_01c_debug_log.py",
+            "cell_07b_retry_failed.py",
+        ]
+    )
+    merge_srt_code = combine_cells(
+        [
+            "cell_01b_validate.py",
+            "cell_08_merge_srt.py",
+        ]
     )
 
     cells = [
@@ -141,13 +166,17 @@ def main():
         c(config),
         c("## 3 — Kalibrasi Konteks & ROI (Cek Preview & Pinyin)", "md"),
         c(code("cell_02c_calibrate.py")),
-        c("## 4 — Run Pipeline Auto (Log → Preflight → Extract → OCR Cepat V3 → Translate per Episode)", "md"),
-        c(auto_pipeline_code),
-        c("## 5 — Render Hardsub Video", "md"),
-        c(code("cell_07_render.py")),
-        c("## 6 — Merge Seluruh Subtitle (.SRT) Lengkap", "md"),
-        c(code("cell_08_merge_srt.py")),
-        c("## 7 — Merge Seluruh Video Hardsub Jadi 1 File Utuh (Opsional)", "md"),
+        c("## 4 — Extract & OCR Cepat V3 (+ Whisper/FunASR Opsional)", "md"),
+        c(ocr_pipeline_code),
+        c("## 5 — Translate per Episode (Auto-Glossary → Gemini → Llama)", "md"),
+        c(translate_code),
+        c("## 6 — Render Hardsub Video", "md"),
+        c(render_code),
+        c("## 7 — Retry Episode Gagal / Belum Lengkap (Opsional)", "md"),
+        c(retry_code),
+        c("## 8 — Merge Seluruh Subtitle (.SRT) Lengkap", "md"),
+        c(merge_srt_code),
+        c("## 9 — Merge Seluruh Video Hardsub Jadi 1 File Utuh (Opsional)", "md"),
         c(code("cell_09_merge_vid.py")),
     ]
 

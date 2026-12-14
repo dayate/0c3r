@@ -23,7 +23,7 @@ from build_colab_nb import expand_includes
 from shared.job_state import JobState
 from shared.namecard import is_name_card
 from shared.validate import collect_non_mandarin
-from qa_density import density_report
+from shared.qa_density import density_report
 import local_pipeline as lp
 
 
@@ -55,13 +55,18 @@ def test_c3_merge_srt_rejects_mandarin(tmp_path):
         _exec_cell("cell_08_merge_srt.py", ns)
 
 
-def test_c4_glossary_no_hardcoded_drama_names():
+def test_c4_glossary_no_hardcoded_drama_names(tmp_path):
     for p in list(SRC.glob("*.py")) + list(SRC.glob("*.md")) + list(ROOT.glob("*.py")):
         txt = p.read_text(encoding="utf-8", errors="ignore")
         for forbidden in ("Han Muchen", "Wen Yi", "瘟疫"):
             assert forbidden not in txt, f"{forbidden} masih ada di {p}"
 
-    names, overrides, roles = lp.load_glossary(str(ROOT / "glossary" / "han-muchen-drama.yaml"))
+    glos_p = tmp_path / "test_drama.yaml"
+    glos_p.write_text(
+        "names:\n  韩沐宸: Han Muchen\noverrides:\n  瘟疫: Wen Yi\nrole_words:\n  - 总裁\n",
+        encoding="utf-8",
+    )
+    names, overrides, roles = lp.load_glossary(str(glos_p))
     assert names.get("韩沐宸") == "Han Muchen"
     assert overrides.get("瘟疫") == "Wen Yi"
     assert "总裁" in roles
@@ -88,6 +93,8 @@ def test_c5_skip_gemini_without_key_and_fail_without_any_key(monkeypatch, tmp_pa
     with pytest.raises(RuntimeError, match="Tidak ada provider terjemahan"):
         ns["translate_segments"]([{"start": 0.5, "end": 1.5, "text_zh": "你好"}])
 
+    ns["TRANSLATE_PROVIDER"] = "auto"
+    ns["TIPROUTER_ENABLED"] = True
     monkeypatch.setenv("TIPROUTER_API_KEY", "dummy")
     ns["tiprouter_translate"] = lambda lines, m: ["Halo" for _ in lines]
     ns["llama_translate"] = lambda lines: None
@@ -95,7 +102,7 @@ def test_c5_skip_gemini_without_key_and_fail_without_any_key(monkeypatch, tmp_pa
     logs.clear()
     out, failed = ns["translate_segments"]([{"start": 0.5, "end": 1.5, "text_zh": "你好"}])
     assert not failed and out[0]["text_id"] == "Halo"
-    assert sum(1 for ln in logs if "Gemini (3 varian) dilewati" in ln) == 1
+    assert sum(1 for ln in logs if f"Gemini ({len(ns['GEMINI_MODELS'])} varian) dilewati" in ln) == 1
 
 
 def test_c6_cooldown_429(tmp_path):
@@ -244,13 +251,31 @@ def test_render_constant_quality_default_no_bitrate_cap(monkeypatch, tmp_path):
     out = tmp_path / "out.mp4"
     enc, _ = ns["render_hardsub"](str(vid), str(out), [{"start": 0.1, "end": 0.9, "text_zh": "你好", "text_id": "Halo"}], 640, 360, mode="none")
     assert enc == "hevc_nvenc"
-    assert "-preset" in cmds[0] and "p5" in cmds[0]
+    assert "-hwaccel" in cmds[0] and "cuda" in cmds[0]
+    assert "-preset" in cmds[0] and cmds[0][cmds[0].index("-preset") + 1] == "p3"
     assert "-rc" in cmds[0] and "vbr" in cmds[0]
     assert "-cq" in cmds[0] and "32" in cmds[0]
-    assert "-spatial-aq" in cmds[0] and "-bf" in cmds[0] and "3" in cmds[0]
+    assert "-rc-lookahead" not in cmds[0] and "-spatial-aq" not in cmds[0]
     assert "-b:v" in cmds[0] and cmds[0][cmds[0].index("-b:v") + 1] == "0"
     assert "-maxrate" in cmds[0] and int(cmds[0][cmds[0].index("-maxrate") + 1]) >= 900_000
 
+    # CUDA decode failure falls back to CPU decode + hevc_nvenc
+    cmds_fb = []
+
+    def _cuda_fail_then_ok(cmd, dur, tag, bar=None, stem=""):
+        cmds_fb.append(cmd)
+        if "-hwaccel" in cmd:
+            return 1, "hwaccel failed", 0.05
+        Path(cmd[-1]).write_bytes(b"ok")
+        return 0, "", 0.1
+
+    ns["run_ffmpeg"] = _cuda_fail_then_ok
+    out_fb = tmp_path / "out_fb.mp4"
+    enc_fb, _ = ns["render_hardsub"](str(vid), str(out_fb), [{"start": 0.1, "end": 0.9, "text_zh": "你好", "text_id": "Halo"}], 640, 360, mode="none")
+    assert enc_fb == "hevc_nvenc" and len(cmds_fb) == 2
+    assert "-hwaccel" in cmds_fb[0] and "-hwaccel" not in cmds_fb[1]
+
+    ns["run_ffmpeg"] = _fake_run
     cmds.clear()
     ns["NVENC_MAXRATE_FACTOR"] = 0
     out2 = tmp_path / "out_nocap.mp4"
@@ -300,6 +325,8 @@ def test_gemini_dilewati_sekali_tanpa_key(monkeypatch, tmp_path):
     ns["TRANSLATE_MODE"] = "line_cache"
     _exec_cell("cell_06_translate.py", ns)
 
+    ns["TRANSLATE_PROVIDER"] = "auto"
+    ns["TIPROUTER_ENABLED"] = True
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv("CF_API_TOKEN", raising=False)
     monkeypatch.delenv("CF_ACCOUNT_ID", raising=False)

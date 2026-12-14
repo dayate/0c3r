@@ -7,14 +7,15 @@ output/
 work/
 suba_hardsub/
 RESULT/
+result/
 test/
 *.ipynb
 !notebook/colab-suba-hardsub-v3.ipynb
 !notebook/kaggle-suba-hardsub-v3.ipynb
 *.mp4
-!tests/fixtures/sample_zh.mp4
 *.log
 log.txt
+log-*.txt
 Thumbs.db
 ehthumbs.db
 Desktop.ini

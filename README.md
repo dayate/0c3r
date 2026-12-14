@@ -2,17 +2,17 @@
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/dayate/0c3r/blob/main/notebook/colab-suba-hardsub-v3.ipynb)
 
-Pipeline otomatisasi V3.3 berbasis notebook (Google Colab & Kaggle) untuk mengekstrak *hardsub* bahasa Mandarin dari *short drama* vertikal (9:16), menerjemahkannya secara kontekstual per episode ke bahasa Indonesia, serta merender ulang video hardsub via NVENC GPU.
+Pipeline otomatisasi V3.5 berbasis notebook (Google Colab & Kaggle) untuk mengekstrak *hardsub* bahasa Mandarin dari *short drama* vertikal (9:16), menerjemahkannya secara kontekstual per episode ke bahasa Indonesia, serta merender ulang video hardsub via NVENC GPU.
 
 **Scope saat ini: fokus Mandarin (`zh`) ke Indonesia (`id`).** Notebook Colab/Kaggle adalah jalur utama; `local_pipeline.py` dan `gradio_app.py` adalah cermin lokal untuk testing, dengan `notebook/src/` sebagai sumber kebenaran.
 
-## Cara kerja (V3.3)
+## Cara kerja (V3.5)
 
-1. **Auto-Kalibrasi Konteks & ROI (`cell_02c_calibrate.py`)** — mengekstrak `drama_context.yaml` dari screenshot detail drama (judul, sinopsis, daftar tokoh/Pinyin) dan menjalankan `auto_probe_roi` (15–20 sampel frame episode 1–2) dengan padding rapat (`pad_top = min(0.04, 0.75 * med_h)`) plus output `roi_preview.jpg`.
-2. **Fast Pure OCR V3.3 (`cell_04_ocr.py`)** — crop native langsung di FFmpeg (`FPS=2.5`, `UPSCALE=1`, `TEXT_GATE=False`), batas deteksi `Det.limit_type="max"` & `Det.limit_side_len=960`, *frame deduplication* sekuensial (`FRAME_DEDUPE_THRESHOLD=1.8`), RapidOCR ONNX GPU (`PP-OCRv6`), *fuzzy tracking* (`TRACK_FUZZY_MIN=0.85`) + *majority voting*, filter *noise* Latin/flash/1-karakter & *overlap* CJK horizontal, *auto-fallback* ke `WIDE_ROI` jika segmen < 3 pada episode > 45 detik, serta paralel 2 GPU di Kaggle (`OCR_WORKERS=2`).
+1. **Auto-Kalibrasi Konteks & ROI (`cell_02c_calibrate.py`)** — mengekstrak `drama_context.yaml` dari metadata lokal (`.json`/`.txt`) dan/atau screenshot detail drama (judul, sinopsis, daftar tokoh/Pinyin, gender, dan cek kelengkapan jumlah episode), lalu menjalankan `auto_probe_roi` (15–20 sampel frame episode 1–2) dengan padding rapat (`pad_top = min(0.04, 0.75 * med_h)`) plus output `roi_preview.jpg`.
+2. **Fast Pure OCR V3.5 (`cell_04_ocr.py`)** — crop native langsung di FFmpeg dengan reader thread (`OCR_HWACCEL=True`, `FPS=2.5`, `UPSCALE=1`, `TEXT_GATE=False`), batas deteksi `Det.limit_type="max"` & `Det.limit_side_len=960`, *frame deduplication* sekuensial (`FRAME_DEDUPE_THRESHOLD=1.8`), RapidOCR ONNX GPU (`PP-OCRv6`), *fuzzy tracking* (`TRACK_FUZZY_MIN=0.85`) + *majority voting*, filter *noise* V3.4–V3.5 (horizontal gap split, strip plat/serial/badge, keypad/phone UI, outro tinggi berlebih, Latin/flash/1-karakter & *overlap* CJK horizontal), *auto-fallback* ke `WIDE_ROI` jika segmen < 3 pada episode > 45 detik, serta paralel 2 GPU di Kaggle (`OCR_WORKERS=2`).
 3. **Verifikasi ASR Opsional (`cell_05_whisper.py`)** — `WHISPER_ENABLED=False` dan `ENABLE_FUNASR_VERIFY=False` secara default (mode V3 OCR murni). Tetap tersedia secara opt-in (`funasr` `paraformer-zh` untuk segmen confidence rendah/celah kosong, atau `faster-whisper`).
-4. **Auto-Glossary & Translate Kontekstual (`cell_06_translate.py`)** — pass Auto-Glossary 1x dari episode awal ke `drama_context.yaml`, lalu terjemahkan seluruh segmen per episode secara berurutan (`TRANSLATE_MODE="episode"`, `TRANSLATE_EPISODE_CHUNK=80`, `TRANSLATE_CONTEXT_LINES=4`) lewat rantai free-first **Cloudflare Llama (`LLAMA_CHUNK=60`) → Gemini Flash-Lite (`3.5 → 3.1 → latest`) → TipRouter Step (`step-3.7-flash`)**. Kegagalan API bersifat non-blocking (`*_review.json`, `FAILED_EPISODES`), dan validator menolak SRT Indonesia yang masih membocorkan karakter Mandarin.
-5. **Render & Merge (`cell_07_render.py` – `cell_09_merge_vid.py`)** — generate `.ass` dengan `PlayResX/Y` native (`SUB_POS_MODE="below_zh"`, `BLUR_MODE="none"` default, atau `static`/`dynamic`), encode via `hevc_nvenc`/`h264_nvenc` (fallback `libx264`), merge SRT + chapter timestamps, serta merge video maraton via `concat -c copy`.
+4. **Auto-Glossary & Translate Kontekstual (`cell_06_translate.py`)** — pass Auto-Glossary 1x dari episode awal ke `drama_context.yaml` (dengan filter anti-Pinyin, filter kata non-nama, dan proteksi nama yang sudah ada), lalu terjemahkan seluruh segmen per episode secara berurutan (`TRANSLATE_MODE="episode"`, `TRANSLATE_EPISODE_CHUNK=80`, `TRANSLATE_CONTEXT_LINES=4`, `TRANSLATE_BISECT_MIN=10`) lewat rantai default `TRANSLATE_PROVIDER="auto"`: **Gemini (`3.6-flash` → `3-flash-preview` → `3.5-flash` → `flash-lite-latest` → `3.1-flash-lite`) → Cloudflare (`mistral-small-3.1-24b-instruct` → `llama-3.3-70b-instruct-fp8-fast`, `LLAMA_CHUNK=25`)**, dengan TipRouter (`step-3.7-flash`) opt-in via `TIPROUTER_ENABLED=True`. Dilengkapi guard pergeseran baris (`detect_batch_alignment_shift`), pembersihan otomatis `*_review.json` lama, error handling non-blocking (`FAILED_EPISODES`), dan validator penolak Mandarin bocor.
+5. **Render, Retry & Merge (`cell_07_render.py` – `cell_09_merge_vid.py`)** — generate `.ass` dengan `PlayResX/Y` native & balanced 2-line wrap (`SUB_POS_MODE="below_zh"`, `BLUR_MODE="none"` default, atau `static`/`dynamic`), encode paralel via NVENC (`RENDER_WORKERS=2` Colab / `3` Kaggle, `NVENC_PRESET="p3"`, `NVENC_HWACCEL=True`, fallback `libx264`), cell opsional **Retry Episode Gagal (`cell_07b_retry_failed.py`)**, merge SRT + chapter timestamps + QA density, serta merge video maraton dengan normalisasi *outlier-only* sebelum `concat -c copy -movflags +faststart`.
 
 Semua tahap resumable: fingerprint OCR ikut memvalidasi `native_crop_v3`, `v31_opt`, `det_limit: max:960`, ROI, FPS, dan profil; episode yang sudah valid dilewati saat run ulang.
 
@@ -25,17 +25,16 @@ profiles.yaml                    profil device (colab, kaggle, pc, vm, instabox)
 suba_config.json                 override durasi chunk + batas episode lokal
 notebook/
   build_colab_nb.py              generator deterministik notebook Colab & Kaggle V3
-  colab-suba-hardsub-v3.ipynb    notebook Google Colab V3.3 (15 cell)
-  kaggle-suba-hardsub-v3.ipynb   notebook Kaggle 2x T4 V3.3 (15 cell)
-  src/                           sumber tiap cell + modul bersama di shared/
+  colab-suba-hardsub-v3.ipynb    notebook Google Colab V3.5 (19 cell)
+  kaggle-suba-hardsub-v3.ipynb   notebook Kaggle 2x T4 V3.5 (19 cell)
+  src/                           sumber tiap cell (cell_00..cell_10, termasuk cell_07b_retry_failed)
     shared/                      drama_context, fingerprints, funasr_verify, job_state,
                                  media, multisub, namecard, qa_density, require,
                                  roi_probe, srt_utils, validate, zh_norm
 tests/                           unit test & smoke test (pytest)
 tools/check_render.py            pembanding video source vs hasil render
-docs/                            PRD V3.3, Technical Spec V3.3, panduan Kaggle/Lokal, ADR
-glossary/                        glosarium YAML bawaan dan contoh per drama
-input/                           taruh video & screenshot drama di sini (tidak di-commit)
+docs/                            PRD V3.5, Technical Spec V3.5, panduan Kaggle/Lokal, ADR
+input/                           taruh video, metadata (.json/.txt), & screenshot drama di sini (tidak di-commit)
 output/                          SRT + hardsub + merged (tidak di-commit)
 work/                            checkpoint & cache sementara (tidak di-commit)
 ```
@@ -43,21 +42,21 @@ work/                            checkpoint & cache sementara (tidak di-commit)
 ## Quickstart (Colab / Kaggle)
 
 1. Buka `notebook/colab-suba-hardsub-v3.ipynb` di Google Colab (atau `notebook/kaggle-suba-hardsub-v3.ipynb` di Kaggle dengan `GPU T4 x2` & `Internet On`).
-2. Tambahkan API key di **Secrets** (minimal satu provider translate: `CF_ACCOUNT_ID` + `CF_API_TOKEN`, `GEMINI_API_KEY`, atau `TIPROUTER_API_KEY`).
-3. Taruh episode `.mp4` dan screenshot info drama (`.jpg`/`.png`) di folder input (`DRAMA_NAME` atau `EPISODES_DIR`).
-4. Jalankan cell **Setup Runtime** → **Konfigurasi Drama** → **Kalibrasi Konteks & ROI** (cek `roi_preview.jpg` & daftar nama) → **Run Pipeline Auto** → **Render** → **Merge**.
+2. Tambahkan API key di **Secrets** (minimal satu provider translate: `GEMINI_API_KEY` atau `CF_ACCOUNT_ID` + `CF_API_TOKEN`, atau `TIPROUTER_API_KEY` jika `TIPROUTER_ENABLED=True`).
+3. Taruh episode `.mp4` dan opsional metadata lokal (`.json`/`.txt`) atau screenshot info drama (`.jpg`/`.png`) di folder input (`DRAMA_NAME` atau `EPISODES_DIR`).
+4. Jalankan cell **Setup Runtime** → **Konfigurasi Drama** → **Kalibrasi Konteks & ROI** (cek `roi_preview.jpg` & daftar nama) → **Extract & OCR** → **Translate** → **Render** → *(opsional)* **Retry Episode Gagal** → **Merge**.
 
 ## Secret yang dibutuhkan
 
 | Nama | Wajib? | Fungsi | Sumber |
 |---|---|---|---|
-| `CF_ACCOUNT_ID` | Opsional | Account ID Cloudflare Workers AI (Llama) | Dashboard Cloudflare |
+| `GEMINI_API_KEY` | Opsional | Provider utama (`TRANSLATE_PROVIDER="auto"`) + ekstraksi konteks gambar | Google AI Studio |
+| `CF_ACCOUNT_ID` | Opsional | Account ID Cloudflare Workers AI (Mistral/Llama cadangan) | Dashboard Cloudflare |
 | `CF_API_TOKEN` | Opsional | API token Workers AI | Dashboard Cloudflare |
-| `GEMINI_API_KEY` | Opsional | Terjemahan cadangan + ekstraksi konteks gambar | Google AI Studio |
-| `TIPROUTER_API_KEY` | Opsional | Cadangan terakhir (`step-3.7-flash`) | Akun TipRouter |
+| `TIPROUTER_API_KEY` | Opsional | Cadangan opt-in (`step-3.7-flash`, aktifkan `TIPROUTER_ENABLED=True`) | Akun TipRouter |
 | `HF_TOKEN` | Opsional | Percepat unduh model ASR jika opt-in diaktifkan | Hugging Face |
 
-Minimal satu provider terjemahan harus memiliki key; jika tidak ada satu pun, tahap `preflight` akan menghentikan pipeline sebelum OCR/translate berjalan.
+Minimal satu provider terjemahan yang aktif harus memiliki key; jika tidak ada satu pun, tahap `preflight` akan menghentikan pipeline sebelum OCR/translate berjalan.
 
 ## Build Notebook & Testing Lokal
 

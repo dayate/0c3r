@@ -37,3 +37,20 @@ def test_tidak_ada_text_id_kosong_setelah_pecah():
     assert len(out) > 1, "teks panjang seharusnya dipecah"
     assert all(s["text_id"].strip() for s in out)
     assert validate_segments(out) == [], validate_segments(out)
+
+
+def test_presisi_float_grid_04s_dan_idempoten():
+    data = [
+        seg(2.8, 12.0, "第一句", "Kalimat pertama yang panjang"),
+        seg(60.0, 64.79, "第二句", "Kalimat kedua"),
+        seg(64.8, 72.5, "第三句", "Kalimat ketiga"),
+    ]
+    out1, stats1 = normalize_segments(copy.deepcopy(data))
+    assert out1[0]["end"] == 9.8
+    assert validate_segments(out1) == [], validate_segments(out1)
+    _v.assert_valid_segments(out1, where="test_04s")
+
+    out2, stats2 = normalize_segments(copy.deepcopy(out1))
+    assert out2 == out1
+    assert stats2 == {"trimmed": 0, "dropped": 0, "wrapped": 0, "split": 0}
+

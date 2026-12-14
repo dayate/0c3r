@@ -9,7 +9,16 @@ _DROP_TEXT_RE = re.compile(
     re.IGNORECASE,
 )
 _LLM_META_RE = re.compile(
-    r"^\s*(?:[\(\[]\s*)?(?:berikut\s+(?:adalah\s+)?terjemahan|terjemahan\s+dari\s+baris|here\s+is\s+the\s+translation|tidak\s+ada\s+terjemahan\s+yang\s+tepat|catatan\s*:)",
+    r"^\s*(?:[\(\[]\s*)?(?:"
+    r"berikut\s+(?:adalah\s+)?terjemahan|"
+    r"terjemahan\s+dari\s+baris|"
+    r"here\s+is\s+the\s+translation|"
+    r"tidak\s+ada\s+terjemahan(?:\s+(?:yang\s+tepat|karena\b))?|"
+    r"tidak\s+diterjemahkan\b|"
+    r"catatan\s*:"
+    r")"
+    r"|^\s*[\(\[]\s*tidak\s+jelas\s*,"
+    r"|karena\s+(?:terdapat\s+karakter\s+acak|input\s+tidak\s+lengkap|sama\s+dengan\s+baris\s+sebelumnya)",
     re.IGNORECASE,
 )
 _KEEP_ACRONYMS = frozenset({
@@ -22,7 +31,13 @@ _UNIT_ALLOW = frozenset({
 })
 _LEAD_NOISE_RE = re.compile(r"^([A-Z]{1,2}|[A-Z]{4,})\s+(?=[\u4e00-\u9fff])")
 _TRAIL_NOISE_RE = re.compile(
-    r"(?<=[\u4e00-\u9fff。！？?!…])\s+([0-9]|[A-Z]{1,2}|[A-Z]{4,}(?:\s+[A-Z]{2,})*)$"
+    r"(?<=[\u4e00-\u9fff。！？?!…])\s*(?:"
+    r"[京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤青藏川宁琼港澳使领][A-Z][A-Z0-9]{4,6}"
+    r"|\s+(?:[0-9]|\d{5,}|[A-Z]{1,2}\d{4,}|[A-Z0-9]*\d[A-Z0-9]{3,}|[A-Za-z]*\d[A-Za-z0-9]{2,}[a-z]|[A-Z]{1,2}|[A-Z]{4,}(?:\s+[A-Z]{2,})*|\d+\.\d+(?:\s+[A-Z0-9]{2,})*)"
+    r")$"
+)
+_PLATE_GLUED_RE = re.compile(
+    r"[京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤青藏川宁琼港澳使领][A-Z][A-Z0-9]{4,6}"
 )
 _VALID_1CHAR_ZH = frozenset(
     "啊嗯哦唉哇哈喂好走滚停别慢等行对是妈爸姐哥弟妹叔姨爷奶谁啥哪懂来去吃喝睡看听想爱恨哭笑疯死救帮请谢"
@@ -160,12 +175,25 @@ def cluster_frame_detections(txts, scores, boxes, up, cw, ch, roi,
                 groups.append([it])
         for g in groups:
             g.sort(key=lambda it: (it["bbox"][0], it["bbox"][1]))
-            clusters.append({
-                "text": _join_horiz_group_text(g),
-                "bbox": _merge_norm_boxes([it["bbox"] for it in g]),
-                "kind": "horiz",
-                "conf": round(sum(it["conf"] for it in g) / len(g), 4),
-            })
+            sub_groups = [[g[0]]]
+            for it in g[1:]:
+                prev = sub_groups[-1][-1]
+                h_gap = float(it["bbox"][0]) - float(prev["bbox"][2])
+                prev_cjk = bool(_CJK_RE.search(prev["text"]))
+                cur_cjk = bool(_CJK_RE.search(it["text"]))
+                max_h_pair = max(prev["h"], it["h"])
+                h_lim = 0.03 if (prev_cjk != cur_cjk) else max(0.06, 1.2 * max_h_pair)
+                if h_gap > h_lim:
+                    sub_groups.append([it])
+                else:
+                    sub_groups[-1].append(it)
+            for sg in sub_groups:
+                clusters.append({
+                    "text": _join_horiz_group_text(sg),
+                    "bbox": _merge_norm_boxes([it["bbox"] for it in sg]),
+                    "kind": "horiz",
+                    "conf": round(sum(it["conf"] for it in sg) / len(sg), 4),
+                })
 
     if card_items:
         card_items.sort(key=lambda it: (it["bbox"][0], it["bbox"][1]))
@@ -308,7 +336,73 @@ def track_chunk_clusters_v3(parsed_frames, start, dur, fps, min_dur=0.35, fuzzy_
         _finalize(slot, max(end_bound, slot["start"] + 1.0 / float(fps)))
 
     finished.sort(key=lambda s: (float(s["start"]), float(s["end"])))
-    return finished
+    return heal_ocr_spike_sandwiches(finished)
+
+
+def heal_ocr_spike_sandwiches(segs, max_spike_dur=0.55, max_gap=0.15):
+    if not segs or len(segs) < 3:
+        return list(segs or [])
+    groups = {}
+    for s in segs:
+        key = (s.get("kind") or "horiz", s.get("track") or "dialog")
+        groups.setdefault(key, []).append(dict(s))
+
+    healed = []
+    for grp in groups.values():
+        grp.sort(key=lambda s: (float(s.get("start", 0.0)), float(s.get("end", 0.0))))
+        i = 0
+        while i + 2 < len(grp):
+            prev, mid, nxt = grp[i], grp[i + 1], grp[i + 2]
+            p_start, p_end = float(prev["start"]), float(prev["end"])
+            m_start, m_end = float(mid["start"]), float(mid["end"])
+            n_start, n_end = float(nxt["start"]), float(nxt["end"])
+            if (
+                m_start - p_end <= max_gap + 1e-6
+                and n_start - m_end <= max_gap + 1e-6
+                and (m_end - m_start) <= max_spike_dur + 1e-6
+            ):
+                prev_t = (prev.get("text_zh") or "").strip()
+                mid_t = (mid.get("text_zh") or "").strip()
+                nxt_t = (nxt.get("text_zh") or "").strip()
+                if prev_t and nxt_t and (prev_t == nxt_t or _fuzzy_zh_sim(prev_t, nxt_t) >= 0.90):
+                    is_strict_sup = (
+                        (prev_t in mid_t and len(mid_t) > len(prev_t))
+                        or (nxt_t in mid_t and len(mid_t) > len(nxt_t))
+                    )
+                    p_conf = prev.get("conf")
+                    m_conf = mid.get("conf")
+                    n_conf = nxt.get("conf")
+                    is_low_conf_spike = (
+                        p_conf is not None
+                        and m_conf is not None
+                        and n_conf is not None
+                        and float(m_conf) < min(float(p_conf), float(n_conf)) - 0.05
+                        and _fuzzy_zh_sim(prev_t, mid_t) >= 0.55
+                    )
+                    if is_strict_sup or is_low_conf_spike:
+                        if p_conf is not None and n_conf is not None and abs(float(p_conf) - float(n_conf)) > 1e-6:
+                            best_t = prev_t if float(p_conf) >= float(n_conf) else nxt_t
+                        elif (n_end - n_start) > (p_end - p_start) + 1e-6:
+                            best_t = nxt_t
+                        else:
+                            best_t = prev_t
+                        merged = dict(prev)
+                        merged["start"] = prev["start"]
+                        merged["end"] = nxt["end"]
+                        merged["text_zh"] = best_t
+                        mbox = _merge_norm_boxes([b for b in (prev.get("bbox"), nxt.get("bbox")) if b])
+                        if mbox:
+                            merged["bbox"] = mbox
+                        if p_conf is not None and n_conf is not None:
+                            merged["conf"] = round((float(p_conf) + float(n_conf)) / 2.0, 4)
+                        grp[i:i + 3] = [merged]
+                        continue
+            i += 1
+        healed.extend(grp)
+
+    healed.sort(key=lambda s: (float(s.get("start", 0.0)), float(s.get("end", 0.0)),
+                               _TRACK_ORDER.get(s.get("track") or "dialog", 9)))
+    return healed
 
 
 def track_chunk_clusters(parsed_frames, start, dur, fps, min_dur=0.35, fuzzy_min=1.0):
@@ -356,7 +450,12 @@ def detect_dialog_band(segs, dialog_band_override=None):
 
 
 def _is_phone_ui_noise(txt):
-    cleaned = re.sub(r"[\[\]\(\)（）【】\s,，.。]+", " ", str(txt or "")).strip()
+    s = str(txt or "").strip()
+    if re.search(r"\b(?:PQRS|PORS|TUV|WXYZ)\b", s):
+        return True
+    if "符" in s and re.search(r"\b123\b", s) and len(s) <= 16:
+        return True
+    cleaned = re.sub(r"[\[\]\(\)（）【】\s,，.。]+", " ", s).strip()
     if not cleaned:
         return True
     toks = cleaned.split()
@@ -367,6 +466,7 @@ def clean_dialog_ocr_text(text):
     s = " ".join(str(text or "").strip().split())
     if not s or not _CJK_RE.search(s):
         return s
+    s = _PLATE_GLUED_RE.sub("", s).strip()
     while True:
         m = _LEAD_NOISE_RE.match(s)
         if not m or m.group(1) in _KEEP_ACRONYMS:
@@ -376,7 +476,7 @@ def clean_dialog_ocr_text(text):
         m = _TRAIL_NOISE_RE.search(s)
         if not m:
             break
-        tok = m.group(1)
+        tok = m.group(0).strip()
         if " " not in tok and tok in _KEEP_ACRONYMS:
             break
         s = s[:m.start()].strip()
@@ -386,6 +486,7 @@ def clean_dialog_ocr_text(text):
 def classify_episode_tracks(segs, dialog_band_override=None, multi_subtitle=False,
                             namecard_mode="drop", ctx_names=None, role_words=()):
     y_lo, y_hi, med_h = detect_dialog_band(segs, dialog_band_override)
+    max_h = max(0.085, 1.85 * (med_h or 0.045))
     if not multi_subtitle:
         out = []
         dropped_bg = 0
@@ -402,7 +503,9 @@ def classify_episode_tracks(segs, dialog_band_override=None, multi_subtitle=Fals
                 h = float(b[3]) - float(b[1])
                 xc = (float(b[0]) + float(b[2])) / 2.0
                 min_h = 0.55 * (med_h or 0.04)
-                if not (y_lo <= yc <= y_hi) or h < min_h or not (0.25 <= xc <= 0.75) or _is_phone_ui_noise(txt):
+                conf_v = float(item.get("conf", 1.0) or 1.0)
+                too_tall = h > max_h and (h >= 0.115 or conf_v < 0.92)
+                if not (y_lo <= yc <= y_hi) or h < min_h or too_tall or not (0.25 <= xc <= 0.75) or _is_phone_ui_noise(txt):
                     dropped_bg += 1
                     continue
             cleaned = clean_dialog_ocr_text(txt)
@@ -410,9 +513,15 @@ def classify_episode_tracks(segs, dialog_band_override=None, multi_subtitle=Fals
             if not cleaned or is_unverified_single_char_noise(cleaned) or is_flash_gibberish(cleaned, dur):
                 dropped_bg += 1
                 continue
+            if not _CJK_RE.search(cleaned):
+                inti = re.sub(r"[^0-9A-Za-z]", "", cleaned)
+                if len(inti) < 5 or is_latin_ocr_noise(cleaned):
+                    dropped_bg += 1
+                    continue
             item["text_zh"] = cleaned
             item["track"] = "dialog"
             out.append(item)
+        out = heal_ocr_spike_sandwiches(out)
         return out, {
             "dialog_band": [y_lo, y_hi],
             "counts": {"dialog": len(out)},
@@ -503,6 +612,8 @@ def classify_episode_tracks(segs, dialog_band_override=None, multi_subtitle=Fals
         else:
             dropped_bg += 1
 
+    kept = heal_ocr_spike_sandwiches(kept)
+    kept = [it for it in kept if (it.get("text_zh") or "").strip()]
     return kept, {
         "dialog_band": [y_lo, y_hi],
         "counts": dict(counts),
@@ -530,9 +641,15 @@ def is_latin_ocr_noise(text):
     s = str(text or "").strip()
     if not s:
         return True
-    if re.search(r"[A-Z]{2,}[:\-][A-Z0-9]{3,}", s):
+    if re.fullmatch(r"(?:\d+\s+)*\d{5,}(?:\s+\d+)*", s):
+        return True
+    if re.fullmatch(r"[A-Z]{1,2}[·•.\-][A-Z0-9]*\d{3,}[A-Z0-9]*", s):
+        return True
+    if re.search(r"[A-Z]{2,}[:\-·•][A-Z0-9]{2,}", s):
         return True
     if re.search(r"[A-Z0-9]{2,}&[A-Z0-9]+", s):
+        return True
+    if re.fullmatch(r"(?=[A-Z0-9]*[0-9])(?=[A-Z0-9]*[A-Z])[A-Z0-9]{5,}", s):
         return True
     if re.fullmatch(r"[A-Z]{2,}[0-9]{3,}", s):
         return True
@@ -553,10 +670,20 @@ def is_latin_ocr_noise(text):
         and len(s.split()) >= 2
     ):
         return True
+    if re.search(r"[a-z]{2,}[A-Z]{2,}|[A-Z][a-z]+[A-Z]{2,}", s):
+        return True
+    if re.search(r"\b20\d{2}-\d{2}-\d{2}\b", s):
+        return True
+    if re.search(r"\b(?:[a-z]+\d+[a-z]+\d*|\d+[a-z]+\d+)\b", s):
+        return True
+    if re.search(r"\b(?:PQRS|TUV|WXYZ)\b", s):
+        return True
+    if len(s.split()) >= 3 and re.search(r"\b(?:DEPART\w*|EXPIRE\w*|ISSUED)\b", s, re.IGNORECASE):
+        return True
     single_letters = [t for t in s.split() if len(t) == 1 and t.isalpha()]
     if len(single_letters) >= 3:
         return True
-    if any(ord(ch) > 127 for ch in s) and len(re.findall(r"[A-Z]", s)) >= 6:
+    if any(ord(ch) > 127 for ch in s) and (len(re.findall(r"[A-Z]", s)) >= 6 or re.search(r"[a-z][A-Z]", s)):
         return True
     if len(re.findall(r"[a-z][A-Z][a-z]|[A-Z]{2,}[a-z]+[A-Z]", s)) >= 2:
         return True
@@ -572,6 +699,110 @@ def is_drop_translation(text_id):
     if not s:
         return True
     return bool(_DROP_TEXT_RE.match(s))
+
+
+def _norm_words(text):
+    return re.findall(r"[a-z0-9]+", str(text or "").lower())
+
+
+def _jaccard(a, b):
+    sa, sb = set(a), set(b)
+    if not sa or not sb:
+        return 0.0
+    return len(sa & sb) / len(sa | sb)
+
+
+def detect_batch_alignment_shift(zh_lines, id_lines, glossary_names=None):
+    n = len(zh_lines or ())
+    if n < 3 or len(id_lines or ()) != n:
+        return None
+    gnames = [
+        (str(zk).strip(), str(iv).strip().lower())
+        for zk, iv in (glossary_names or {}).items()
+        if len(str(zk).strip()) >= 2 and len(str(iv).strip()) >= 4
+    ]
+    _split_tail_chars = ("的", "和", "跟", "与", "给", "把", "被", "在", "让", "对", "向")
+    _split_head_chars = ("把", "被", "让", "给", "这")
+    name_hits = []
+    for zk, iv in gnames:
+        for i in range(n):
+            zh_i = str(zh_lines[i] or "").strip()
+            if zk in zh_i and iv not in id_lines[i].lower():
+                for d in (-1, -2, 1, 2):
+                    j = i + d
+                    if 0 <= j < n and zk not in zh_lines[j] and iv in id_lines[j].lower():
+                        is_benign_split = (
+                            d == 1
+                            and not zh_i.endswith(("。", "！", "？", "!", "?"))
+                            and (
+                                zh_i.endswith(_split_tail_chars)
+                                or zh_i.startswith(_split_head_chars)
+                                or zh_i.endswith(zk)
+                            )
+                        )
+                        name_hits.append((zk, i, j, is_benign_split))
+                        break
+    if any(not h[3] for h in name_hits) or len(name_hits) >= 2:
+        first_bad = next((h for h in name_hits if not h[3]), name_hits[0])
+        return f"name_shift:{first_bad[0]}@{first_bad[1] + 1}->{first_bad[2] + 1}"
+    for i in range(n):
+        id_i = str(id_lines[i] or "").strip()
+        w_i = _norm_words(id_i)
+        if len(w_i) < 3 or len(id_i) < 15:
+            continue
+        cjk_i = _CJK_RE.findall(str(zh_lines[i] or ""))
+        for d in (1, 2):
+            j = i + d
+            if j >= n:
+                continue
+            w_j = _norm_words(id_lines[j])
+            if len(w_j) < 3:
+                continue
+            if _jaccard(w_i, w_j) >= 0.72:
+                cjk_j = _CJK_RE.findall(str(zh_lines[j] or ""))
+                if _jaccard(cjk_i, cjk_j) < 0.25:
+                    return f"dup_id_diff_zh:{i + 1}&{j + 1}"
+    kinship_anchors = (
+        ("妈妈", ("ibu", "mama", "bunda", "mamah"), ("妈", "母")),
+        ("爸爸", ("ayah", "papa", "bapak", "papah"), ("爸", "父")),
+        ("老公", ("suami", "suamiku"), ("老公", "丈夫")),
+        ("老婆", ("istri", "istriku"), ("老婆", "妻子")),
+    )
+    for anc, id_toks, zh_guard in kinship_anchors:
+        for i in range(n):
+            zh_i = str(zh_lines[i] or "")
+            if anc in zh_i and len(_CJK_RE.findall(zh_i)) <= 4:
+                id_i_low = str(id_lines[i] or "").lower()
+                if not any(re.search(rf"\b{t}\b", id_i_low) for t in id_toks):
+                    for d in (-1, 1):
+                        j = i + d
+                        if 0 <= j < n:
+                            zh_j = str(zh_lines[j] or "")
+                            id_j_low = str(id_lines[j] or "").lower()
+                            if not any(g in zh_j for g in zh_guard) and any(
+                                re.search(rf"\b{t}\b", id_j_low) for t in id_toks
+                            ):
+                                return f"anchor_shift:{anc}@{i + 1}->{j + 1}"
+    short_to_long = set()
+    long_to_short = set()
+    for i in range(n):
+        zh_s = str(zh_lines[i] or "").strip()
+        cjk_i = _CJK_RE.findall(zh_s)
+        cjk_n = len(cjk_i)
+        id_s = str(id_lines[i] or "").strip()
+        w_i = _norm_words(id_s)
+        if 1 <= cjk_n <= 2 and len(zh_s) <= 3:
+            if len(id_s) >= 35 and len(w_i) >= 6:
+                return f"short_zh_long_id:{i + 1}"
+        if 1 <= cjk_n <= 3 and len(zh_s) <= 4 and len(w_i) >= 4 and len(id_s) >= 22:
+            short_to_long.add(i)
+        if (cjk_n >= 6 and len(w_i) <= 2 and len(id_s) <= 12) or (cjk_n >= 4 and len(w_i) == 1 and len(id_s) <= 8):
+            long_to_short.add(i)
+    for i in sorted(short_to_long):
+        for j in sorted(long_to_short):
+            if abs(i - j) <= 4:
+                return f"length_shift:{i + 1}&{j + 1}"
+    return None
 
 
 def _est_ass_height(raw_txt, font_size):

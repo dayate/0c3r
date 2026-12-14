@@ -96,6 +96,11 @@ def _translate_via_api(url, key, model, lines, timeout, max_tokens=None, down_ke
                 if down_key:
                     mark_429(down_key)
                 return None
+            if e.code in (400, 404):
+                if down_key:
+                    _DOWN_UNTIL[down_key] = time.time() + 10**9
+                dlog(f"  [tr] {model} tidak tersedia (HTTP {e.code}), dilewati sisa sesi")
+                return None
             if e.code in (500, 502, 503, 504) and attempt == 1:
                 dlog(f"  [tr] {model}: HTTP {e.code}, retry {TRANSLATE_RETRY_DELAY} dtk")
                 time.sleep(TRANSLATE_RETRY_DELAY)
@@ -137,17 +142,22 @@ def _translate_via_api(url, key, model, lines, timeout, max_tokens=None, down_ke
     return plain
 
 
-def llama_translate(lines, context_lines=None):
+def cf_translate(lines, model=None, context_lines=None):
     global _CF_KEY_WARNED
+    m = model or LLAMA_MODEL
     key = _get_secret("CF_API_TOKEN")
     if not key or not CF_API_URL:
         if not _CF_KEY_WARNED:
-            dlog("  [tr] Llama dilewati: CF_ACCOUNT_ID atau CF_API_TOKEN tidak ada")
+            dlog("  [tr] Cloudflare/Llama dilewati: CF_ACCOUNT_ID atau CF_API_TOKEN tidak ada")
             _CF_KEY_WARNED = True
         return None
-    return _translate_via_api(CF_API_URL, key, LLAMA_MODEL, lines,
+    return _translate_via_api(CF_API_URL, key, m, lines,
                               TRANSLATE_TIMEOUT, max_tokens=LLAMA_MAX_TOKENS,
-                              down_key="llama", context_lines=context_lines)
+                              down_key=m, context_lines=context_lines)
+
+
+def llama_translate(lines, context_lines=None):
+    return cf_translate(lines, LLAMA_MODEL, context_lines=context_lines)
 
 
 def gemini_translate(lines, model, context_lines=None):
@@ -196,24 +206,29 @@ def _cache_get(zh):
 
 def _available_translate_providers():
     global _CF_KEY_WARNED, _GEMINI_KEY_WARNED, _TIPROUTER_KEY_WARNED
+    tr_prov = str(globals().get("TRANSLATE_PROVIDER", "auto") or "auto").lower()
+    tip_on = bool(globals().get("TIPROUTER_ENABLED", False))
     aktif = []
     pending_logs = []
     warn_cf = warn_gem = warn_tip = False
-    if _get_secret("CF_API_TOKEN") and CF_API_URL:
-        aktif.append("llama")
-    elif not _CF_KEY_WARNED:
-        pending_logs.append("  [tr] Llama dilewati: CF_ACCOUNT_ID atau CF_API_TOKEN tidak ada")
-        warn_cf = True
-    if _get_secret("GEMINI_API_KEY"):
-        aktif.extend(GEMINI_MODELS)
-    elif not _GEMINI_KEY_WARNED:
-        pending_logs.append("  [tr] Gemini (3 varian) dilewati: GEMINI_API_KEY tidak ada")
-        warn_gem = True
-    if _get_secret("TIPROUTER_API_KEY"):
-        aktif.append("step")
-    elif not _TIPROUTER_KEY_WARNED:
-        pending_logs.append("  [tr] Step dilewati: TIPROUTER_API_KEY tidak ada")
-        warn_tip = True
+    if tr_prov in ("gemini", "auto"):
+        if _get_secret("GEMINI_API_KEY"):
+            aktif.extend(GEMINI_MODELS)
+        elif not _GEMINI_KEY_WARNED:
+            pending_logs.append(f"  [tr] Gemini ({len(GEMINI_MODELS)} varian) dilewati: GEMINI_API_KEY tidak ada")
+            warn_gem = True
+    if tr_prov in ("cloudflare", "cf", "llama", "auto"):
+        if _get_secret("CF_API_TOKEN") and CF_API_URL:
+            aktif.extend(globals().get("CF_MODELS") or [LLAMA_MODEL])
+        elif not _CF_KEY_WARNED:
+            pending_logs.append("  [tr] Cloudflare/Llama dilewati: CF_ACCOUNT_ID atau CF_API_TOKEN tidak ada")
+            warn_cf = True
+    if tip_on:
+        if _get_secret("TIPROUTER_API_KEY"):
+            aktif.append("step")
+        elif not _TIPROUTER_KEY_WARNED:
+            pending_logs.append("  [tr] Step dilewati: TIPROUTER_API_KEY tidak ada")
+            warn_tip = True
     if not aktif:
         for msg in pending_logs:
             dlog(msg)
@@ -231,15 +246,17 @@ def _available_translate_providers():
 
 def _call_raw_llm(prompt):
     cands = []
-    cf_tok = _get_secret("CF_API_TOKEN")
-    if cf_tok and CF_API_URL and not is_down("llama"):
-        cands.append((CF_API_URL, cf_tok, LLAMA_MODEL, "llama"))
     gem_tok = _get_secret("GEMINI_API_KEY")
     if gem_tok:
         for m in GEMINI_MODELS:
             if not is_down(m):
                 cands.append((GEMINI_API_URL, gem_tok, m, m))
-    tip_tok = _get_secret("TIPROUTER_API_KEY")
+    cf_tok = _get_secret("CF_API_TOKEN")
+    if cf_tok and CF_API_URL:
+        for _cfm in (globals().get("CF_MODELS") or [LLAMA_MODEL]):
+            if not is_down(_cfm):
+                cands.append((CF_API_URL, cf_tok, _cfm, _cfm))
+    tip_tok = _get_secret("TIPROUTER_API_KEY") if globals().get("TIPROUTER_ENABLED", False) else ""
     if tip_tok and not is_down("step"):
         cands.append((TIPROUTER_URL, tip_tok, STEP_MODEL, "step"))
     for url, key, model, down_k in cands:
@@ -276,7 +293,19 @@ def run_auto_glossary(videos, max_eps=10, max_lines=300):
         except Exception:
             pass
     zh_lines = []
-    for vp in (videos or ())[:max_eps]:
+    vlist = list(videos or ())
+    if max_eps and len(vlist) > max_eps:
+        if max_eps == 1:
+            vlist = [vlist[0]]
+        else:
+            step = (len(vlist) - 1) / float(max_eps - 1)
+            idxs = sorted({int(round(k * step)) for k in range(max_eps)})
+            vlist = [vlist[idx] for idx in idxs]
+        per_ep_cap = max(20, max_lines // max(1, len(vlist)))
+    else:
+        vlist = vlist[:max_eps] if max_eps else vlist
+        per_ep_cap = max_lines
+    for vp in vlist:
         stem = os.path.splitext(os.path.basename(vp))[0]
         ep_json = os.path.join(PER_EP_DIR, f"{stem}_ocr.json")
         if not os.path.exists(ep_json):
@@ -285,6 +314,7 @@ def run_auto_glossary(videos, max_eps=10, max_lines=300):
             segs = json.load(open(ep_json, encoding="utf-8")).get("segments", [])
         except Exception:
             continue
+        ep_added = 0
         for s in segs:
             t = (s.get("text_zh") or "").strip()
             dur = max(0.0, float(s.get("end", 0.0)) - float(s.get("start", 0.0)))
@@ -295,7 +325,8 @@ def run_auto_glossary(videos, max_eps=10, max_lines=300):
             if dur <= 0.45 and (len(t) > 16 or float(s.get("conf", 1.0)) < 0.85):
                 continue
             zh_lines.append(t)
-            if len(zh_lines) >= max_lines:
+            ep_added += 1
+            if len(zh_lines) >= max_lines or ep_added >= per_ep_cap:
                 break
         if len(zh_lines) >= max_lines:
             break
@@ -344,8 +375,7 @@ def _translate_segments_episode_mode(segs, bar=None, stem=""):
     if n_noise:
         dlog(f"  [tr] {n_noise} baris noise non-Mandarin dibuang")
 
-    stats = {"llama": 0, "gemini-3.5-flash-lite": 0, "gemini-3.1-flash-lite": 0,
-             "gemini-flash-lite-latest": 0, "step": 0}
+    stats = {}
     drop_votes = {}
     if ep_items:
         aktif = _available_translate_providers()
@@ -415,11 +445,18 @@ def _translate_segments_episode_mode(segs, bar=None, stem=""):
                 lines = [zh for _, zh in slice_items]
                 out = _invoke(fn, lines, ctx_lines)
                 if isinstance(out, list) and len(out) == len(slice_items):
-                    saved = 0
-                    for (s_idx, zh), id_ in zip(slice_items, out):
-                        if _save_item(s_idx, zh, id_, label):
-                            saved += 1
-                    return saved
+                    shift_reason = detect_batch_alignment_shift(
+                        lines, out, glossary_names=globals().get("GLOSSARY_NAMES") or {}
+                    )
+                    if shift_reason:
+                        dlog(f"  [tr] {label} terdeteksi pergeseran baris ({shift_reason}), "
+                             f"tolak batch {len(slice_items)} baris")
+                    else:
+                        saved = 0
+                        for (s_idx, zh), id_ in zip(slice_items, out):
+                            if _save_item(s_idx, zh, id_, label):
+                                saved += 1
+                        return saved
                 if down_key and is_down(down_key):
                     return 0
                 if len(slice_items) > bisect_min:
@@ -435,16 +472,22 @@ def _translate_segments_episode_mode(segs, bar=None, stem=""):
                 prev_ctx = [zh for _, zh in still[max(0, start_i - ctx_n):start_i]] if (start_i > 0 and ctx_n) else []
                 _call_slice(sl, prev_ctx)
 
-        if "llama" in aktif:
-            _run_ep_rung(llama_translate, "llama", down_key="llama",
-                         chunk_lim=min(ep_chunk_lim, int(globals().get("LLAMA_CHUNK", 40))))
-        for _m in GEMINI_MODELS:
-            if _m in aktif:
-                _run_ep_rung(lambda chunk, context_lines=None, _m=_m: gemini_translate(chunk, _m, context_lines=context_lines)
-                             if context_lines else gemini_translate(chunk, _m), _m, down_key=_m, chunk_lim=ep_chunk_lim)
-        if "step" in aktif:
-            _run_ep_rung(lambda chunk, context_lines=None: tiprouter_translate(chunk, STEP_MODEL, context_lines=context_lines)
-                         if context_lines else tiprouter_translate(chunk, STEP_MODEL), "step", down_key="step", chunk_lim=ep_chunk_lim)
+        cf_set = set(globals().get("CF_MODELS") or [LLAMA_MODEL])
+        for _prov in aktif:
+            if _prov == "llama" or _prov in cf_set:
+                _cf_m = LLAMA_MODEL if _prov == "llama" else _prov
+                _run_ep_rung(
+                    lambda chunk, context_lines=None, _m=_cf_m: cf_translate(chunk, _m, context_lines=context_lines)
+                    if context_lines else cf_translate(chunk, _m),
+                    _prov, down_key=_prov,
+                    chunk_lim=min(ep_chunk_lim, int(globals().get("LLAMA_CHUNK", 25))),
+                )
+            elif _prov == "step":
+                _run_ep_rung(lambda chunk, context_lines=None: tiprouter_translate(chunk, STEP_MODEL, context_lines=context_lines)
+                             if context_lines else tiprouter_translate(chunk, STEP_MODEL), "step", down_key="step", chunk_lim=ep_chunk_lim)
+            else:
+                _run_ep_rung(lambda chunk, context_lines=None, _m=_prov: gemini_translate(chunk, _m, context_lines=context_lines)
+                             if context_lines else gemini_translate(chunk, _m), _prov, down_key=_prov, chunk_lim=ep_chunk_lim)
 
     done = sum(1 for s in segs if not s.get("drop") and s.get("text_id"))
     failed_final = []
@@ -455,10 +498,8 @@ def _translate_segments_episode_mode(segs, bar=None, stem=""):
         if zh and not s.get("text_id"):
             failed_final.append({"start": s.get("start"), "end": s.get("end"),
                                  "text_zh": zh, "reason": "all_providers_failed"})
-    dlog(f"  [tr] llama={stats['llama']} gemini35={stats['gemini-3.5-flash-lite']} "
-         f"gemini31={stats['gemini-3.1-flash-lite']} "
-         f"gemini-latest={stats['gemini-flash-lite-latest']} step={stats['step']} "
-         f"gagal={len(failed_final)} | {done}/{len(segs)} segmen")
+    _stat_parts = " ".join(f"{k}={v}" for k, v in stats.items() if v) or "none=0"
+    dlog(f"  [tr] {_stat_parts} gagal={len(failed_final)} | {done}/{len(segs)} segmen")
     return segs, failed_final
 
 
@@ -504,8 +545,7 @@ def translate_segments(segs, bar=None, stem=""):
         dlog(f"  [tr] {n_noise} baris noise non-Mandarin dibuang")
 
     uniq = list(dict.fromkeys(todo))
-    stats = {"llama": 0, "gemini-3.5-flash-lite": 0, "gemini-3.1-flash-lite": 0,
-             "gemini-flash-lite-latest": 0, "step": 0}
+    stats = {}
     drop_votes = {}
     active_providers = 2
 
@@ -525,7 +565,7 @@ def translate_segments(segs, bar=None, stem=""):
                 if _can_drop_zh(zh):
                     ck = _cache_key(zh)
                     _cache[ck] = "__DROP__"
-                    stats[prov] += 1
+                    stats[prov] = stats.get(prov, 0) + 1
                     _cache_prov[ck] = prov
                     n += 1
                 else:
@@ -534,13 +574,13 @@ def translate_segments(segs, bar=None, stem=""):
                     if len(voters) >= need_votes:
                         ck = _cache_key(zh)
                         _cache[ck] = "__DROP_CONFIRMED__"
-                        stats[prov] += 1
+                        stats[prov] = stats.get(prov, 0) + 1
                         _cache_prov[ck] = prov
                         n += 1
             elif id_ and id_ != zh and not has_mandarin(id_):
                 ck = _cache_key(zh)
                 _cache[ck] = id_
-                stats[prov] += 1
+                stats[prov] = stats.get(prov, 0) + 1
                 _cache_prov[ck] = prov
                 n += 1
         return n
@@ -568,9 +608,16 @@ def translate_segments(segs, bar=None, stem=""):
                 return 0
             out = fn(chunk)
             if _batch_ok(chunk, out):
-                n_saved = _simpan(chunk, out, label)
-                save_cache()
-                return n_saved
+                shift_reason = detect_batch_alignment_shift(
+                    chunk, out, glossary_names=globals().get("GLOSSARY_NAMES") or {}
+                )
+                if shift_reason:
+                    dlog(f"  [tr] {label} terdeteksi pergeseran baris ({shift_reason}), "
+                         f"tolak batch {len(chunk)} baris")
+                else:
+                    n_saved = _simpan(chunk, out, label)
+                    save_cache()
+                    return n_saved
             if down_key and is_down(down_key):
                 return 0
             if len(chunk) > bisect_min:
@@ -596,14 +643,16 @@ def translate_segments(segs, bar=None, stem=""):
         if not aktif:
             raise RuntimeError("Tidak ada provider terjemahan yang punya key")
         active_providers = len(aktif)
-        if "llama" in aktif:
-            _run_rung(llama_translate, "llama", down_key="llama",
-                      chunk_size=int(globals().get("LLAMA_CHUNK", 40)))
-        for _m in GEMINI_MODELS:
-            if _m in aktif:
-                _run_rung(lambda chunk, _m=_m: gemini_translate(chunk, _m), _m, down_key=_m)
-        if "step" in aktif:
-            _run_rung(lambda chunk: tiprouter_translate(chunk, STEP_MODEL), "step", down_key="step")
+        cf_set = set(globals().get("CF_MODELS") or [LLAMA_MODEL])
+        for _prov in aktif:
+            if _prov == "llama" or _prov in cf_set:
+                _cf_m = LLAMA_MODEL if _prov == "llama" else _prov
+                _run_rung(lambda chunk, _m=_cf_m: cf_translate(chunk, _m), _prov, down_key=_prov,
+                          chunk_size=int(globals().get("LLAMA_CHUNK", 25)))
+            elif _prov == "step":
+                _run_rung(lambda chunk: tiprouter_translate(chunk, STEP_MODEL), "step", down_key="step")
+            else:
+                _run_rung(lambda chunk, _m=_prov: gemini_translate(chunk, _m), _prov, down_key=_prov)
 
     for s in segs:
         if s.get("drop"):
@@ -629,10 +678,8 @@ def translate_segments(segs, bar=None, stem=""):
         if zh and not s.get("text_id"):
             failed_final.append({"start": s.get("start"), "end": s.get("end"),
                                  "text_zh": zh, "reason": "all_providers_failed"})
-    dlog(f"  [tr] llama={stats['llama']} gemini35={stats['gemini-3.5-flash-lite']} "
-         f"gemini31={stats['gemini-3.1-flash-lite']} "
-         f"gemini-latest={stats['gemini-flash-lite-latest']} step={stats['step']} "
-         f"gagal={len(failed_final)} | {done}/{len(segs)} segmen")
+    _stat_parts = " ".join(f"{k}={v}" for k, v in stats.items() if v) or "none=0"
+    dlog(f"  [tr] {_stat_parts} gagal={len(failed_final)} | {done}/{len(segs)} segmen")
     return segs, failed_final
 
 
@@ -659,15 +706,25 @@ def translate_episode(vid_path, i=None, total=None, bar=None):
     missing = sum(1 for s in segs if (s.get("text_zh") or "").strip()
                   and not s.get("drop")
                   and not (s.get("text_id") or "").strip())
+    review_path = os.path.join(PER_EP_DIR, f"{stem}_review.json")
     if not missing and os.path.exists(out_id_srt) and payload.get("glossary_hash", _gh) == _gh:
+        if os.path.exists(review_path):
+            try:
+                os.remove(review_path)
+            except OSError:
+                pass
         if str(globals().get("TRANSLATE_MODE", "episode")).lower() == "episode":
             segs = merge_consecutive_duplicate_id(segs)
             segs, _nstats = normalize_segments(segs)
             if (_n_cards or _nstats["trimmed"] or _nstats["dropped"]
                     or _nstats["wrapped"] or _nstats["split"]):
+                assert_valid_segments(segs, where=f"translate {stem}")
                 payload["segments"] = segs
                 write_json_atomic(ep_json, payload)
                 write_srt(segs, out_id_srt, "text_id")
+                dlog(f"[tr] {tag}{stem}: dinormalisasi ulang "
+                     f"durasi_dipangkas={_nstats['trimmed']} dibuang={_nstats['dropped']} "
+                     f"dibungkus={_nstats['wrapped']} dipecah={_nstats['split']}")
             else:
                 dlog(f"[tr] {tag}{stem}: skip ({len(segs)} segmen sudah diterjemah)")
             if bar is not None:
@@ -695,10 +752,15 @@ def translate_episode(vid_path, i=None, total=None, bar=None):
             write_json_atomic(ep_json, payload)
             write_srt(segs, out_id_srt, "text_id")
             dlog(f"[tr] {tag}{stem}: dinormalisasi ulang "
-                 f"teks_dipotong={_nstats['trimmed']} dibuang={_nstats['dropped']} "
+                 f"durasi_dipangkas={_nstats['trimmed']} dibuang={_nstats['dropped']} "
                  f"dibungkus={_nstats['wrapped']} dipecah={_nstats['split']}")
         else:
             dlog(f"[tr] {tag}{stem}: skip ({len(segs)} segmen sudah diterjemah)")
+        if os.path.exists(review_path):
+            try:
+                os.remove(review_path)
+            except OSError:
+                pass
         if bar is not None:
             bar.set_postfix_str(f"{stem} skip")
         return True
@@ -708,7 +770,6 @@ def translate_episode(vid_path, i=None, total=None, bar=None):
     segs, failed_final = translate_segments(segs, bar=bar, stem=stem)
     payload["segments"] = segs
     if failed_final:
-        review_path = os.path.join(PER_EP_DIR, f"{stem}_review.json")
         write_json_atomic(review_path, {"episode": stem, "failed": failed_final})
         globals().setdefault("FAILED_EPISODES", []).append(
             {"episode": stem, "failed": len(failed_final), "review": review_path}
@@ -721,6 +782,11 @@ def translate_episode(vid_path, i=None, total=None, bar=None):
                 f"(lihat {review_path}); perbaiki API key / koneksi lalu jalankan "
                 f"cell ini lagi — hanya baris di daftar review yang dicoba ulang")
         return False
+    if os.path.exists(review_path):
+        try:
+            os.remove(review_path)
+        except OSError:
+            pass
     _nonzh = []
     for s in segs:
         _zh = (s.get("text_zh") or "").strip()
@@ -731,17 +797,17 @@ def translate_episode(vid_path, i=None, total=None, bar=None):
             _nonzh.append(row)
     segs = merge_consecutive_duplicate_id(segs)
     segs, _nstats = normalize_segments(segs)
+    assert_valid_segments(segs, where=f"translate {stem}")
     payload["segments"] = segs
     payload["glossary_hash"] = _gh
     dlog(f"[tr] {tag}{stem}: normalisasi "
-         f"teks_dipotong={_nstats['trimmed']} dibuang={_nstats['dropped']} "
+         f"durasi_dipangkas={_nstats['trimmed']} dibuang={_nstats['dropped']} "
          f"dibungkus={_nstats['wrapped']} dipecah={_nstats['split']}")
     write_json_atomic(ep_json, payload)
     write_srt(segs, out_id_srt, "text_id")
     if _nonzh:
         write_json_atomic(os.path.join(PER_EP_DIR, f"{stem}_review_nonzh.json"),
                           {"episode": stem, "non_mandarin": _nonzh})
-    assert_valid_segments(segs, where=f"translate {stem}")
     if bar is not None:
         bar.set_postfix_str(f"{stem} {len(segs)} segmen")
     return True
