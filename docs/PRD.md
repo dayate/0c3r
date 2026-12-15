@@ -49,7 +49,7 @@ Berdasarkan evaluasi notebook `colab-suba-hardsub-v2`:
 ---
 
 ## 5. Alur Pengguna (User Flow)
-1. **Siapkan Source:** Unggah video episode (penamaan urut) + metadata `.json`/`.txt` dan/atau 1–2 *screenshot* info drama ke folder drama (`DRAMA_NAME`).
-2. **Setup & Kalibrasi:** Jalankan cell Setup → Konfigurasi → Kalibrasi Konteks & ROI → cek visual `roi_preview.jpg`, kelengkapan episode, serta daftar nama tokoh/Pinyin di `drama_context.yaml`.
-3. **Extract & OCR + Translate:** Jalankan cell **Extract & OCR Cepat V3** lalu cell **Translate per Episode**. Episode gagal API dicatat di `FAILED_EPISODES` + `*_review.json` tanpa menghentikan batch.
-4. **Render, Retry & Finishing:** Jalankan cell **Render Hardsub** → *(jika ada episode gagal/kurang)* jalankan cell **Retry Episode Gagal** → **Merge SRT** → **Merge Video Maraton** (opsional).
+1. **Siapkan Source:** Unggah folder series berisi video episode (penamaan urut) + metadata `.json`/`.txt` dan/atau 1–2 *screenshot* info drama ke `input/` (atau dataset Kaggle).
+2. **Setup, Sync & Pilih Series:** Jalankan cell Setup → Konfigurasi Drama (otomatis menyinkronkan folder ke `WAITING` / `ON-PROGRESS` / `DONE`, lalu pilih series lewat dropdown interaktif di output cell) → Kalibrasi Konteks & ROI (cek visual `roi_preview.jpg`, kelengkapan episode, serta daftar nama tokoh/Pinyin).
+3. **Extract & OCR + Translate:** Jalankan cell **Extract & OCR Cepat V3** lalu cell **Translate per Episode** (series otomatis dipromosikan dari `WAITING` ke `ON-PROGRESS`). Episode gagal API dicatat di `FAILED_EPISODES` + `*_review.json` tanpa menghentikan batch.
+4. **Render, Retry & Finishing:** Jalankan cell **Render Hardsub** → *(jika ada episode gagal/kurang)* jalankan cell **Retry Episode Gagal** → **Merge SRT** → **Merge Video Maraton** (opsional; jika 100% selesai termasuk merge video, series otomatis dipindah ke bucket `DONE`).

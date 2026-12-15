@@ -253,3 +253,111 @@ def auto_probe_roi(videos, base_out_dir, engine_fn, n_frames=18,
     _log(f"[roi] kalibrasi selesai: {calibrated} (deteksi={len(synth_segs)})")
     return calibrated, saved_preview
 
+
+def suggest_calibration_timestamps(dur, n=8):
+    d = max(0.0, float(dur or 0.0))
+    if d <= 1.0:
+        return [round(d * 0.5, 2)]
+    cnt = max(2, int(n or 8))
+    t0 = d * 0.08
+    t1 = d * 0.92
+    step = (t1 - t0) / max(1, cnt - 1)
+    return [round(t0 + i * step, 2) for i in range(cnt)]
+
+
+def render_roi_preview_bytes(vid_path, ts, vw, vh, roi, max_w=420, cached_rgb=None):
+    import io
+    from PIL import Image, ImageDraw
+
+    frame = cached_rgb
+    if frame is None:
+        frame = _extract_frame_rgb(vid_path, ts, crop_rect=None, vw=vw, vh=vh)
+    if frame is None:
+        return None, None
+
+    h_f, w_f = frame.shape[:2]
+    r = _valid_roi_vals(roi) or WIDE_ROI
+    img = Image.fromarray(frame)
+    draw = ImageDraw.Draw(img)
+    x0 = int(round(r[0] * w_f))
+    y0 = int(round(r[1] * h_f))
+    x1 = int(round(r[2] * w_f))
+    y1 = int(round(r[3] * h_f))
+    line_w = max(3, int(round(min(w_f, h_f) * 0.004)))
+    draw.line([(0, y0), (w_f, y0)], fill=(255, 80, 80), width=max(1, line_w // 2))
+    draw.line([(0, y1), (w_f, y1)], fill=(255, 80, 80), width=max(1, line_w // 2))
+    draw.rectangle([x0, y0, x1, y1], outline=(255, 0, 0), width=line_w)
+
+    if max_w and w_f > int(max_w):
+        nw = int(max_w)
+        nh = max(2, int(round(h_f * (nw / float(w_f)))))
+        img = img.resize((nw, nh), Image.BILINEAR)
+
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=85)
+    return buf.getvalue(), frame
+
+
+def save_roi_to_context(base_out_dir, roi, roi_locked=True, preview_jpg_bytes=None, log_fn=None):
+    _log = log_fn or globals().get("dlog") or (lambda _m: None)
+    valid = _valid_roi_vals(roi)
+    if valid is None:
+        raise ValueError(f"ROI tidak valid: {roi}")
+
+    if base_out_dir:
+        ctx_path = os.path.join(base_out_dir, "drama_context.yaml")
+        import yaml
+        existing = {}
+        if os.path.exists(ctx_path):
+            try:
+                with open(ctx_path, encoding="utf-8") as f:
+                    existing = yaml.safe_load(f) or {}
+            except Exception:
+                existing = {}
+        payload = dict(existing) if isinstance(existing, dict) else {"locked": False}
+        payload["roi"] = list(valid)
+        payload["roi_locked"] = bool(roi_locked)
+        os.makedirs(os.path.dirname(os.path.abspath(ctx_path)), exist_ok=True)
+        tmp = ctx_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            yaml.safe_dump(payload, f, allow_unicode=True, sort_keys=False)
+        os.replace(tmp, ctx_path)
+
+        if preview_jpg_bytes:
+            prev_p = os.path.join(base_out_dir, "roi_preview.jpg")
+            with open(prev_p, "wb") as pf:
+                pf.write(preview_jpg_bytes)
+
+    _log(f"[roi] ROI disimpan: {valid} (roi_locked={bool(roi_locked)})")
+    return valid
+
+
+def unlock_and_reprobe_roi(videos, base_out_dir, engine_fn, n_frames=18,
+                           wide_roi=WIDE_ROI, min_conf=0.55, log_fn=None):
+    if base_out_dir:
+        ctx_path = os.path.join(base_out_dir, "drama_context.yaml")
+        if os.path.exists(ctx_path):
+            try:
+                import yaml
+                with open(ctx_path, encoding="utf-8") as f:
+                    data = yaml.safe_load(f) or {}
+                if isinstance(data, dict) and (data.get("roi_locked") or "roi" in data):
+                    data["roi_locked"] = False
+                    data.pop("roi", None)
+                    tmp = ctx_path + ".tmp"
+                    with open(tmp, "w", encoding="utf-8") as f:
+                        yaml.safe_dump(data, f, allow_unicode=True, sort_keys=False)
+                    os.replace(tmp, ctx_path)
+            except Exception:
+                pass
+    return auto_probe_roi(
+        videos,
+        base_out_dir,
+        engine_fn,
+        n_frames=n_frames,
+        wide_roi=wide_roi,
+        min_conf=min_conf,
+        force=True,
+        log_fn=log_fn,
+    )
+

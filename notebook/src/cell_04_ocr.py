@@ -806,6 +806,9 @@ def _run_ocr_multi_gpu(pending_videos, n_workers):
     return all(rc == 0 for rc in rcs)
 
 
+if MAX_EPISODES != 0 and callable(globals().get("ensure_series_on_progress")):
+    ensure_series_on_progress("ocr")
+
 videos = list_episode_videos(EPISODES_DIR, MAX_EPISODES)
 
 if MAX_EPISODES > 0 and videos and globals().get("AUTO_PROBE_ROI", True):

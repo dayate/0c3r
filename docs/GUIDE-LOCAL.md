@@ -49,7 +49,8 @@ Profil tersedia di `profiles.yaml`: `pc` (default lokal V3.5: `fps=2.5`, `upscal
 | `TRACK_FUZZY_MIN` | `0.85` | Ambang fuzzy tracking + majority voting |
 | `WHISPER_ENABLED` | `False` | Default V3 pure OCR; aktifkan bila butuh alignment ASR |
 | `ENABLE_FUNASR_VERIFY` | `False` | Verifikasi opsional FunASR `paraformer-zh` untuk segmen rapuh |
-| `TRANSLATE_PROVIDER` | `"auto"` | Urutan provider (`auto`: Gemini → Cloudflare; atau `"gemini"` / `"cloudflare"`) |
+| `TRANSLATE_PROVIDER` | `"auto"` | Urutan provider (`auto`: Gemini 3 model multi-key → Cloudflare; atau `"gemini"` / `"cloudflare"`) |
+| `TRANSLATE_WORKERS` | `2` (`1` di VM/Instabox) | Jumlah episode paralel saat translate (`TRANSLATE_TIMEOUT=60`) |
 | `TIPROUTER_ENABLED` | `False` | Aktifkan `True` jika ingin memakai cadangan TipRouter |
 | `TRANSLATE_MODE` | `"episode"` | Terjemahan sekuensial per episode (`chunk=80`, `LLAMA_CHUNK=25`, `bisect_min=10`) |
 | `TRANSLATE_ON_ERR` | `"continue"` | Non-blocking; episode gagal dicatat ke `*_review.json` |

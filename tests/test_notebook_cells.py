@@ -495,11 +495,11 @@ def test_translate_cell_chain_and_overrides(tmp_path, monkeypatch):
     calls_chain = {"llama": [], "gemini": [], "step": []}
     g["gemini_translate"] = lambda lines, model: (
         calls_chain["gemini"].append((model, list(lines))),
-        ["Halo" if x == "你好" else "Sampai jumpa" for x in lines] if model == "gemini-3-flash-preview" else None,
+        ["Halo" if x == "你好" else "Sampai jumpa" for x in lines] if model == "gemini-flash-lite-latest" else None,
     )[1]
     segs_c2, failed_c2 = g["translate_segments"]([{"start": 0.5, "end": 1.5, "text_zh": "你好"}])
     assert failed_c2 == [] and segs_c2[0]["text_id"] == "Halo"
-    assert g["_cache_prov"].get(g["_cache_key"]("你好")) == "gemini-3-flash-preview"
+    assert g["_cache_prov"].get(g["_cache_key"]("你好")) == "gemini-flash-lite-latest"
 
     g["_cache"] = {}
     g["_cache_prov"] = {}

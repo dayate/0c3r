@@ -29,8 +29,11 @@ def preflight(min_free_gb=10, need_one_provider=True, total_durasi_video_detik=0
     tip_on = bool(globals().get("TIPROUTER_ENABLED", False))
     cf_url = globals().get("CF_API_URL", "")
     cf_acc = globals().get("CF_ACCOUNT_ID", "")
-    if tr_prov in ("gemini", "auto") and _secret_present("GEMINI_API_KEY"):
-        provider.append("gemini")
+    if tr_prov in ("gemini", "auto"):
+        _gk_fn = globals().get("_get_gemini_api_keys")
+        _n_gk = len(_gk_fn()) if callable(_gk_fn) else (1 if _secret_present("GEMINI_API_KEY") or _secret_present("GEMINI_API_KEYS") else 0)
+        if _n_gk:
+            provider.append("gemini" if _n_gk == 1 else f"gemini({_n_gk}x)")
     if tr_prov in ("cloudflare", "cf", "llama", "auto") and _secret_present("CF_API_TOKEN") and (cf_url or cf_acc or _secret_present("CF_ACCOUNT_ID")):
         provider.append("cloudflare")
     if tip_on and _secret_present("TIPROUTER_API_KEY"):

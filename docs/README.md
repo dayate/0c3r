@@ -15,6 +15,7 @@ Dokumentasi aktif untuk pipeline **Suba Hardsub V3.5** (pure OCR, auto-ROI, tran
 ## Keputusan Arsitektur Aktif (V3.5)
 
 - **Notebook utama (19 cell):** `notebook/colab-suba-hardsub-v3.ipynb` (1x T4) dan `notebook/kaggle-suba-hardsub-v3.ipynb` (2x T4 paralel), dibangun deterministik dari `notebook/src/` oleh `notebook/build_colab_nb.py` dengan cell inti terpisah (Extract+OCR/Whisper, Translate, Render, Retry Opsional, Merge).
+- **Lifecycle & Pemilih Series (`shared/series_sync.py`):** deteksi otomatis folder series di `input/` (1–2 level di Kaggle), klasifikasi status `WAITING` / `ON-PROGRESS` / `DONE`, dropdown interaktif + filter status + tombol *Sync & Refresh* di Cell 2, serta sinkronisasi bucket folder (`input/{WAITING,ON-PROGRESS,DONE}` & `output/{ON-PROGRESS,DONE}`; khusus `/kaggle/input` yang *read-only*, sync berjalan pada sisi output).
 - **Bahasa:** sumber hardsub Mandarin (`zh`), target subtitle Indonesia (`id`).
 - **Konteks & Metadata:** `drama_context.yaml` mendukung parsing metadata lokal `.json`/`.txt` + screenshot detail drama, cek kelengkapan episode, dan filter anti-Pinyin di Auto-Glossary.
 - **OCR V3.5:** native FFmpeg crop dengan reader thread, `OCR_HWACCEL=True` (Colab/Kaggle/PC), `FPS=2.5`, `UPSCALE=1`, `TEXT_GATE=False`, `Det.limit_type="max"`, `Det.limit_side_len=960`, *frame dedupe* sekuensial (`1.8`), *fuzzy tracking* (`>= 0.85`) + *majority voting*, filter noise V3.4–V3.5, `auto_probe_roi` dengan padding rapat, dan *auto-fallback* `WIDE_ROI`.

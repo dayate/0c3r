@@ -196,15 +196,13 @@ LLAMA_MAX_TOKENS = 4096
 GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
 GEMINI_MODELS = [
     "gemini-3.6-flash",
-    "gemini-3-flash-preview",
-    "gemini-3.5-flash",
     "gemini-flash-lite-latest",
     "gemini-3.1-flash-lite",
 ]
 TIPROUTER_URL = "https://api.ciprouter.com/v1/chat/completions"
 STEP_MODEL = "step-3.7-flash"
 TRANSLATE_CHUNK = 300
-TRANSLATE_TIMEOUT = 120
+TRANSLATE_TIMEOUT = 60
 TRANSLATE_RETRY_DELAY = 8
 GLOSSARY_FILE = os.path.join(BASE_DIR, "glossary", "default.yaml")
 _DEFAULT_ROLE_WORDS = ("总裁", "董事长", "总经理", "副总裁", "集团", "董事", "总裁夫人")
@@ -1192,17 +1190,36 @@ def llama_translate(lines):
     return cf_translate(lines, LLAMA_MODEL)
 
 
+def _get_gemini_keys():
+    keys = []
+    seen = set()
+    for raw in [os.environ.get("GEMINI_API_KEYS"), os.environ.get("GEMINI_API_KEY")] + [
+        os.environ.get(f"GEMINI_API_KEY_{i}") for i in range(1, 11)
+    ]:
+        for part in re.split(r"[,;\r\n]+", str(raw or "").strip()):
+            k = part.strip()
+            if k and k not in seen:
+                seen.add(k)
+                keys.append(k)
+    return keys
+
+
 def gemini_translate(lines, model):
     global _GEMINI_KEY_WARNED
-    key = (os.environ.get("GEMINI_API_KEY") or "").strip()
-    if not key:
+    keys = _get_gemini_keys()
+    if not keys:
         _NO_KEY_PROVIDERS.add(model)
         if not _GEMINI_KEY_WARNED:
             log.warning("[tr] Gemini: GEMINI_API_KEY tidak ada di env")
             _GEMINI_KEY_WARNED = True
         return None
-    return _translate_via_api(GEMINI_API_URL, key, model, lines,
-                              TRANSLATE_TIMEOUT, down_key=model)
+    for idx, key in enumerate(keys, 1):
+        dk = model if len(keys) == 1 else f"{model}#k{idx}"
+        out = _translate_via_api(GEMINI_API_URL, key, model, lines,
+                                 TRANSLATE_TIMEOUT, down_key=dk)
+        if out is not None:
+            return out
+    return None
 
 
 def tiprouter_translate(lines, model):
@@ -1255,6 +1272,7 @@ def is_down(provider):
 
 def _clean_id(text):
     text = (text or "").strip().replace("\u202f", " ").replace("\u00a0", " ")
+    text = re.sub(r"\*{1,2}([^*\n]+?)\*{1,2}", r"\1", text)
     if len(text) >= 2 and text[0] in "\"“”'" and text[-1] in "\"“”'":
         text = text[1:-1].strip()
     return " ".join(text.split())
@@ -1345,7 +1363,7 @@ def translate_segments(segs):
     _cf_acc = (os.environ.get("CF_ACCOUNT_ID") or "").strip()
     if _cf_tok and (CF_API_URL or _cf_acc):
         _cand_provs.extend(CF_MODELS)
-    if (os.environ.get("GEMINI_API_KEY") or "").strip():
+    if _get_gemini_keys():
         _cand_provs.extend(GEMINI_MODELS)
     if (os.environ.get("TIPROUTER_API_KEY") or "").strip():
         _cand_provs.append("step")

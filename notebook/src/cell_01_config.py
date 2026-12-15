@@ -11,11 +11,13 @@ TIPROUTER_ENABLED = False
 DUANJU_ROOT = "/content/drive/MyDrive/duanju"
 EPISODES_DIR = "/content/drive/MyDrive/duanju/input"
 BASE_OUT_DIR = "/content/drive/MyDrive/duanju/output"
+AUTO_SYNC_SERIES = True
 
 import hashlib, json, os, time
 
 # @include srt_utils.py
 # @include drama_context.py
+# @include series_sync.py
 
 STAGE_TIMES = {
     "extract": 0.0, "ocr": 0.0, "whisper": 0.0,
@@ -104,8 +106,6 @@ LLAMA_MAX_TOKENS = 4096
 GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
 GEMINI_MODELS = [
     "gemini-3.6-flash",
-    "gemini-3-flash-preview",
-    "gemini-3.5-flash",
     "gemini-flash-lite-latest",
     "gemini-3.1-flash-lite",
 ]
@@ -113,8 +113,9 @@ TIPROUTER_URL = "https://api.ciprouter.com/v1/chat/completions"
 STEP_MODEL = "step-3.7-flash"
 TRANSLATE_CHUNK = 300
 TRANSLATE_BISECT_MIN = 10
-TRANSLATE_TIMEOUT = 120
+TRANSLATE_TIMEOUT = 60
 TRANSLATE_RETRY_DELAY = 8
+TRANSLATE_WORKERS = 1
 PASSTHROUGH_MIN_LEN = 5
 GLOSSARY_FILE = "glossary/default.yaml"
 _DEFAULT_ROLE_WORDS = ("总裁", "董事长", "总经理", "副总裁", "集团", "董事", "总裁夫人")
@@ -177,10 +178,12 @@ _TEMPLATE_DEFAULTS = {
     "ENABLE_FUNASR_VERIFY": False,
     "AUTO_PROBE_ROI": True,
     "AUTO_GLOSSARY": True,
+    "AUTO_SYNC_SERIES": True,
     "TRANSLATE_MODE": "episode",
     "TRANSLATE_PROVIDER": "auto",
     "TIPROUTER_ENABLED": False,
     "TRANSLATE_ON_ERR": "continue",
+    "TRANSLATE_WORKERS": 1,
     "OCR_WORKERS": 1,
     "OCR_COARSE_STRIDE": 1,
     "OCR_WINDOW_FRAMES": 60,
@@ -241,22 +244,49 @@ def _sync_debug_log_dir():
         globals()["_install_debug_log"]()
 
 
+_MANUAL_EP_OVERRIDE = False
+_MANUAL_OUT_OVERRIDE = False
+_SERIES_ENTRIES = []
+_SERIES_NEEDS_SELECTION = False
+_ACTIVE_SERIES_KEY = ""
+
+
+def _get_series_roots(plat=None):
+    _p = PROFILES.get(PROFILE, {}) if isinstance(PROFILES, dict) else {}
+    _pl = plat or _p.get("platform") or (
+        "colab" if PROFILE == "colab" else ("kaggle" if PROFILE == "kaggle" else "local")
+    )
+    if _pl == "colab":
+        _root = str(globals().get("DUANJU_ROOT") or "/content/drive/MyDrive/duanju").strip()
+        return (
+            resolve_existing_path(os.path.join(_root, "input")),
+            resolve_existing_path(os.path.join(_root, "output")),
+            False,
+        )
+    if _pl == "kaggle":
+        return "/kaggle/input", "/kaggle/working/suba_hardsub", True
+    return resolve_existing_path("input"), resolve_existing_path("output"), False
+
+
 def apply_notebook_profile(name, preserve_overrides=False):
     global PROFILE, EPISODES_DIR, BASE_OUT_DIR, LOCAL_DIR, FPS, OCR_ENGINE, ROI, \
         MIN_CONF, UPSCALE, MAX_WIDTH, BATCH_SIZE, MIN_DUR, TEXT_GATE, \
         FRAME_DEDUPE_THRESHOLD, TRACK_FUZZY_MIN, WHISPER_ENABLED, ENABLE_FUNASR_VERIFY, \
-        AUTO_PROBE_ROI, AUTO_GLOSSARY, TRANSLATE_MODE, TRANSLATE_PROVIDER, TIPROUTER_ENABLED, TRANSLATE_ON_ERR, OCR_WORKERS, \
+        AUTO_PROBE_ROI, AUTO_GLOSSARY, AUTO_SYNC_SERIES, TRANSLATE_MODE, TRANSLATE_PROVIDER, TIPROUTER_ENABLED, TRANSLATE_ON_ERR, TRANSLATE_WORKERS, OCR_WORKERS, \
         OCR_COARSE_STRIDE, OCR_WINDOW_FRAMES, OCR_HWACCEL, OCR_MODEL_VERSION, \
         WHISPER_MODEL, WHISPER_BEAM, BLUR_MODE, BLUR_RADIUS, BLUR_TIME_PAD, ALWAYS_BLUR, \
         CRF, PARALLEL_OCR_WHISPER, VIDEO_CODEC, RENDER_WORKERS, NVENC_PRESET, NVENC_HWACCEL, \
         NVENC_CQ, NVENC_MAXRATE_FACTOR, NVENC_MIN_MAXRATE, \
         BITRATE_FACTOR, OCR_RESIZE_FILTER, \
         MULTI_SUBTITLE, NAMECARD_MODE, SUB_POS_MODE, LLAMA_CHUNK, PER_EP_DIR, \
-        HARDSUB_EP_DIR, MERGED_DIR, WORK_DIR, CACHE_PATH, CACHE_PROV_PATH, _cache, _cache_prov
+        HARDSUB_EP_DIR, MERGED_DIR, WORK_DIR, CACHE_PATH, CACHE_PROV_PATH, _cache, _cache_prov, \
+        _MANUAL_EP_OVERRIDE, _MANUAL_OUT_OVERRIDE
     PROFILE = name
     _p = PROFILES.get(PROFILE, {}) if isinstance(PROFILES, dict) else {}
     _manual_ep = bool(preserve_overrides and EPISODES_DIR != _TEMPLATE_DEFAULTS.get("EPISODES_DIR"))
     _manual_out = bool(preserve_overrides and BASE_OUT_DIR != _TEMPLATE_DEFAULTS.get("BASE_OUT_DIR"))
+    _MANUAL_EP_OVERRIDE = _manual_ep
+    _MANUAL_OUT_OVERRIDE = _manual_out
 
     def _apply_val(var_name, prof_key, cast=None):
         if prof_key not in _p:
@@ -285,10 +315,12 @@ def apply_notebook_profile(name, preserve_overrides=False):
         _apply_val("ENABLE_FUNASR_VERIFY", "enable_funasr_verify", bool)
         _apply_val("AUTO_PROBE_ROI", "auto_probe_roi", bool)
         _apply_val("AUTO_GLOSSARY", "auto_glossary", bool)
+        _apply_val("AUTO_SYNC_SERIES", "auto_sync_series", bool)
         _apply_val("TRANSLATE_MODE", "translate_mode", str)
         _apply_val("TRANSLATE_PROVIDER", "translate_provider", str)
         _apply_val("TIPROUTER_ENABLED", "tiprouter_enabled", bool)
         _apply_val("TRANSLATE_ON_ERR", "translate_on_err", str)
+        _apply_val("TRANSLATE_WORKERS", "translate_workers", int)
         _apply_val("OCR_WORKERS", "ocr_workers", int)
         _apply_val("OCR_COARSE_STRIDE", "ocr_coarse_stride", int)
         _apply_val("OCR_WINDOW_FRAMES", "ocr_window_frames", int)
@@ -321,24 +353,30 @@ def apply_notebook_profile(name, preserve_overrides=False):
     _plat = _p.get("platform") or (
         "colab" if PROFILE == "colab" else ("kaggle" if PROFILE == "kaggle" else "local")
     )
+    _in_root, _out_root, _kag = _get_series_roots(_plat)
     if _dn:
         if _plat == "colab":
             _root = str(globals().get("DUANJU_ROOT") or "/content/drive/MyDrive/duanju").strip()
             if not _manual_ep or not os.path.isdir(resolve_existing_path(EPISODES_DIR)):
-                EPISODES_DIR = resolve_existing_path(os.path.join(_root, "input", _dn))
+                _b_in = find_bucketed_series_dir(_in_root, _dn, INPUT_BUCKETS)
+                EPISODES_DIR = _b_in or resolve_existing_path(os.path.join(_root, "input", _dn))
             if not _manual_out:
-                BASE_OUT_DIR = os.path.join(resolve_existing_path(os.path.join(_root, "output")), _dn)
+                _b_out = find_bucketed_series_dir(_out_root, _dn, OUTPUT_BUCKETS)
+                BASE_OUT_DIR = _b_out or os.path.join(resolve_existing_path(os.path.join(_root, "output")), _dn)
         elif _plat == "kaggle":
             if not _manual_ep or not os.path.isdir(resolve_existing_path(EPISODES_DIR)):
                 EPISODES_DIR = resolve_existing_path(f"/kaggle/input/{_dn}")
             if not _manual_out:
-                BASE_OUT_DIR = f"/kaggle/working/suba_hardsub/{_dn}"
+                _b_out = find_bucketed_series_dir(_out_root, _dn, OUTPUT_BUCKETS)
+                BASE_OUT_DIR = _b_out or f"/kaggle/working/suba_hardsub/{_dn}"
         else:
             if not _manual_ep or not os.path.isdir(resolve_existing_path(EPISODES_DIR)):
+                _b_in = find_bucketed_series_dir(_in_root, _dn, INPUT_BUCKETS)
                 _loc_cand = resolve_existing_path(os.path.join("input", _dn))
-                EPISODES_DIR = _loc_cand if os.path.isdir(_loc_cand) else os.path.join("input", _dn)
+                EPISODES_DIR = _b_in or (_loc_cand if os.path.isdir(_loc_cand) else os.path.join("input", _dn))
             if not _manual_out:
-                BASE_OUT_DIR = os.path.join("output", _dn)
+                _b_out = find_bucketed_series_dir(_out_root, _dn, OUTPUT_BUCKETS)
+                BASE_OUT_DIR = _b_out or os.path.join("output", _dn)
     else:
         EPISODES_DIR = resolve_existing_path(EPISODES_DIR)
         if _plat == "colab" and not os.path.isdir(EPISODES_DIR):
@@ -356,8 +394,10 @@ def apply_notebook_profile(name, preserve_overrides=False):
     _legacy_cache = os.path.join(WORK_DIR, "translate_cache.json")
     CACHE_PROV_PATH = os.path.join(BASE_OUT_DIR, "translation_cache_prov.json")
     _legacy_prov = os.path.join(WORK_DIR, "translate_cache_prov.json")
-    for d in (PER_EP_DIR, HARDSUB_EP_DIR, MERGED_DIR, WORK_DIR):
-        os.makedirs(d, exist_ok=True)
+    _defer_root_dirs = (not _dn and not _manual_ep and not _manual_out and os.path.isdir(_in_root))
+    if not _defer_root_dirs:
+        for d in (PER_EP_DIR, HARDSUB_EP_DIR, MERGED_DIR, WORK_DIR):
+            os.makedirs(d, exist_ok=True)
     _cache = {}
     _load_cpath = CACHE_PATH if os.path.exists(CACHE_PATH) else _legacy_cache
     if os.path.exists(_load_cpath):
@@ -390,6 +430,25 @@ def _get_secret(name, fallback=""):
     except Exception:
         pass
     return (os.environ.get(name) or fallback or "").strip()
+
+
+def _get_gemini_api_keys():
+    import re as _re_gk
+    keys = []
+    seen = set()
+
+    def _add(raw):
+        for part in _re_gk.split(r"[,;\r\n]+", str(raw or "").strip()):
+            k = part.strip()
+            if k and k not in seen:
+                seen.add(k)
+                keys.append(k)
+
+    _add(_get_secret("GEMINI_API_KEYS"))
+    _add(_get_secret("GEMINI_API_KEY"))
+    for idx in range(1, 11):
+        _add(_get_secret(f"GEMINI_API_KEY_{idx}"))
+    return keys
 
 
 TIPROUTER_API_KEY = _get_secret("TIPROUTER_API_KEY", TIPROUTER_API_KEY)
@@ -446,7 +505,8 @@ def _fallback_text_llm(prompt):
 def refresh_drama_context(auto_extract=False):
     global DRAMA_CONTEXT, GLOSSARY_NAMES, NAME_OVERRIDES, ROLE_WORDS, GLOSSARY_HASH, ROI
     gpath = _resolve_glossary_path(GLOSSARY_FILE)
-    gem_key = _get_secret("GEMINI_API_KEY") if auto_extract else ""
+    gem_keys = _get_gemini_api_keys() if auto_extract else []
+    gem_key = gem_keys[0] if gem_keys else ""
     ctx, chash = load_or_build_drama_context(
         EPISODES_DIR,
         BASE_OUT_DIR,
@@ -473,6 +533,339 @@ def refresh_drama_context(auto_extract=False):
 refresh_drama_context(auto_extract=False)
 
 
+def _pause_debug_log():
+    import sys as _sys_p
+    was_active = bool(getattr(_sys_p.stdout, "_suba_debug_tee", False))
+    if was_active and callable(globals().get("stop_debug_log")):
+        try:
+            globals()["stop_debug_log"]()
+        except Exception:
+            pass
+    return was_active
+
+
+def _resume_debug_log(was_active):
+    if was_active and callable(globals().get("_install_debug_log")):
+        try:
+            globals()["_install_debug_log"]()
+        except Exception:
+            pass
+
+
+def _set_active_series_paths(drama_name, ep_dir, out_dir, create_out_dirs=True):
+    global DRAMA_NAME, EPISODES_DIR, BASE_OUT_DIR, PER_EP_DIR, HARDSUB_EP_DIR, MERGED_DIR, \
+        WORK_DIR, CACHE_PATH, CACHE_PROV_PATH, _cache, _cache_prov, ROI, _ACTIVE_SERIES_KEY
+    DRAMA_NAME = str(drama_name or "").strip()
+    _ACTIVE_SERIES_KEY = DRAMA_NAME
+    EPISODES_DIR = resolve_existing_path(ep_dir)
+    BASE_OUT_DIR = out_dir
+    PER_EP_DIR = os.path.join(BASE_OUT_DIR, "per_episode")
+    HARDSUB_EP_DIR = os.path.join(BASE_OUT_DIR, "episodes_hardsub_id")
+    MERGED_DIR = os.path.join(BASE_OUT_DIR, "merged")
+    WORK_DIR = os.path.join(BASE_OUT_DIR, "work")
+    CACHE_PATH = os.path.join(BASE_OUT_DIR, "translation_cache.json")
+    CACHE_PROV_PATH = os.path.join(BASE_OUT_DIR, "translation_cache_prov.json")
+    _sync_debug_log_dir()
+
+    if create_out_dirs:
+        for d in (PER_EP_DIR, HARDSUB_EP_DIR, MERGED_DIR, WORK_DIR):
+            os.makedirs(d, exist_ok=True)
+
+    _legacy_cache = os.path.join(WORK_DIR, "translate_cache.json")
+    _cache = {}
+    _load_cpath = CACHE_PATH if os.path.exists(CACHE_PATH) else _legacy_cache
+    if os.path.exists(_load_cpath):
+        try:
+            with open(_load_cpath, encoding="utf-8") as f:
+                _cache = json.load(f)
+        except Exception:
+            _cache = {}
+
+    _legacy_prov = os.path.join(WORK_DIR, "translate_cache_prov.json")
+    _cache_prov = {}
+    _load_ppath = CACHE_PROV_PATH if os.path.exists(CACHE_PROV_PATH) else _legacy_prov
+    if os.path.exists(_load_ppath):
+        try:
+            with open(_load_ppath, encoding="utf-8") as f:
+                _cache_prov = json.load(f)
+        except Exception:
+            _cache_prov = {}
+
+    _p = PROFILES.get(PROFILE, {}) if isinstance(PROFILES, dict) else {}
+    ROI = tuple(_p.get("roi") or _TEMPLATE_DEFAULTS["ROI"])
+    if create_out_dirs or os.path.isdir(BASE_OUT_DIR):
+        refresh_drama_context(auto_extract=False)
+    else:
+        globals()["DRAMA_CONTEXT"] = {}
+        globals()["GLOSSARY_NAMES"] = {}
+        globals()["NAME_OVERRIDES"] = {}
+        globals()["ROLE_WORDS"] = _DEFAULT_ROLE_WORDS
+        globals()["GLOSSARY_HASH"] = "default"
+
+
+def sync_all_series(quiet=False):
+    global _SERIES_ENTRIES
+    in_root, out_root, kaggle_mode = _get_series_roots()
+    was_log = _pause_debug_log()
+    try:
+        res = sync_series_buckets(
+            in_root,
+            out_root,
+            kaggle_mode=kaggle_mode,
+            move_input=not kaggle_mode,
+            move_output=True,
+            log_fn=globals().get("dlog") if quiet else print,
+        )
+    finally:
+        _SERIES_ENTRIES = res.get("entries", []) if "res" in locals() else []
+        if DRAMA_NAME:
+            _hit = next((e for e in _SERIES_ENTRIES if e["key"].lower() == DRAMA_NAME.lower() or e["name"].lower() == DRAMA_NAME.lower()), None)
+            if _hit:
+                _want_out = _hit["output_dir"] or os.path.join(out_root, "ON-PROGRESS", _hit["name"])
+                _set_active_series_paths(_hit["name"], _hit["input_dir"], _want_out, create_out_dirs=bool(_hit["output_dir"]))
+        _resume_debug_log(was_log)
+    if not quiet:
+        _mi, _mo, _cf = len(res["moved_input"]), len(res["moved_output"]), len(res["conflicts"])
+        print(f"[sync] selesai: {len(_SERIES_ENTRIES)} series | pindah input={_mi}, output={_mo}, konflik={_cf}", flush=True)
+    return res
+
+
+def select_series(key_or_name):
+    global _SERIES_NEEDS_SELECTION, _ACTIVE_SERIES_KEY
+    key = str(key_or_name or "").strip()
+    if not key or key == SERIES_PLACEHOLDER:
+        _SERIES_NEEDS_SELECTION = True
+        _ACTIVE_SERIES_KEY = ""
+        return None
+    in_root, out_root, kaggle_mode = _get_series_roots()
+    if not _SERIES_ENTRIES:
+        globals()["_SERIES_ENTRIES"] = discover_series(in_root, out_root, kaggle_mode=kaggle_mode)
+    hit = next(
+        (e for e in _SERIES_ENTRIES if e["key"].lower() == key.lower() or e["name"].lower() == key.lower()),
+        None,
+    )
+    if not hit:
+        raise RuntimeError(f"Series '{key}' tidak ditemukan di {in_root}")
+    _SERIES_NEEDS_SELECTION = False
+    target_out = hit["output_dir"] or os.path.join(out_root, "ON-PROGRESS", hit["name"])
+    _set_active_series_paths(
+        hit["name"],
+        hit["input_dir"],
+        target_out,
+        create_out_dirs=bool(hit["output_dir"]),
+    )
+    return hit
+
+
+def require_series_selected(stage_name=""):
+    if globals().get("_SERIES_NEEDS_SELECTION"):
+        tag = f" ({stage_name})" if stage_name else ""
+        raise RuntimeError(
+            f"Series belum dipilih{tag}: pilih salah satu series di dropdown Cell 2 (Konfigurasi Drama) "
+            "atau isi DRAMA_NAME secara manual sebelum menjalankan cell ini."
+        )
+    return True
+
+
+def ensure_series_on_progress(stage_name=""):
+    require_series_selected(stage_name)
+    if globals().get("_MANUAL_EP_OVERRIDE") or globals().get("_MANUAL_OUT_OVERRIDE"):
+        return False
+    dn = str(globals().get("DRAMA_NAME") or "").strip()
+    if not dn:
+        return False
+    in_root, out_root, kaggle_mode = _get_series_roots()
+    was_log = _pause_debug_log()
+    moved = False
+    try:
+        new_in, new_out, moved = promote_series_to_on_progress(
+            dn,
+            in_root,
+            out_root,
+            EPISODES_DIR,
+            BASE_OUT_DIR,
+            kaggle_mode=kaggle_mode,
+            log_fn=globals().get("dlog") or print,
+        )
+        if os.path.abspath(new_in) != os.path.abspath(EPISODES_DIR) or os.path.abspath(new_out) != os.path.abspath(BASE_OUT_DIR) or not os.path.isdir(PER_EP_DIR):
+            _set_active_series_paths(dn, new_in, new_out, create_out_dirs=True)
+    finally:
+        _resume_debug_log(was_log)
+    return moved
+
+
+def sync_active_series_done(stage_name=""):
+    if globals().get("_MANUAL_EP_OVERRIDE") or globals().get("_MANUAL_OUT_OVERRIDE"):
+        return None
+    dn = str(globals().get("DRAMA_NAME") or "").strip()
+    if not dn:
+        return None
+    in_root, out_root, kaggle_mode = _get_series_roots()
+    was_log = _pause_debug_log()
+    res = None
+    try:
+        res = sync_series_buckets(
+            in_root,
+            out_root,
+            kaggle_mode=kaggle_mode,
+            move_input=not kaggle_mode,
+            move_output=True,
+            log_fn=globals().get("dlog") or print,
+            target_names=[dn],
+        )
+        globals()["_SERIES_ENTRIES"] = res.get("entries", [])
+        hit = next((e for e in _SERIES_ENTRIES if e["name"].lower() == dn.lower() or e["key"].lower() == dn.lower()), None)
+        if hit:
+            want_out = hit["output_dir"] or os.path.join(out_root, "ON-PROGRESS", hit["name"])
+            _set_active_series_paths(hit["name"], hit["input_dir"], want_out, create_out_dirs=bool(hit["output_dir"]))
+    finally:
+        _resume_debug_log(was_log)
+    return res
+
+
+def _is_interactive_notebook():
+    try:
+        from IPython import get_ipython
+        ip = get_ipython()
+        return ip is not None and "IPKernelApp" in getattr(ip, "config", {})
+    except Exception:
+        return False
+
+
+def build_series_picker_ui():
+    if not _is_interactive_notebook():
+        return None
+    try:
+        import ipywidgets as widgets
+        from IPython.display import display
+    except Exception:
+        return None
+
+    in_root, out_root, kaggle_mode = _get_series_roots()
+    filter_opts = ["Semua", "Aktif (ON-PROGRESS + WAITING)", "ON-PROGRESS", "WAITING", "DONE"]
+    w_header = widgets.HTML()
+    w_filter = widgets.Dropdown(
+        options=filter_opts,
+        value="Semua",
+        description="Filter:",
+        style={"description_width": "52px"},
+        layout=widgets.Layout(flex="1 1 240px", min_width="200px"),
+    )
+    w_series = widgets.Dropdown(
+        options=[("-- Pilih Series --", SERIES_PLACEHOLDER)],
+        value=SERIES_PLACEHOLDER,
+        description="Series:",
+        style={"description_width": "52px"},
+        layout=widgets.Layout(width="100%"),
+    )
+    w_btn = widgets.Button(
+        description="Sync & Refresh",
+        button_style="info",
+        icon="refresh",
+        layout=widgets.Layout(width="145px", flex="0 0 auto"),
+    )
+    w_info = widgets.HTML()
+
+    def _render_header():
+        c_prog = sum(1 for e in _SERIES_ENTRIES if e.get("status") == "ON-PROGRESS")
+        c_wait = sum(1 for e in _SERIES_ENTRIES if e.get("status") == "WAITING")
+        c_done = sum(1 for e in _SERIES_ENTRIES if e.get("status") == "DONE")
+        w_header.value = (
+            "<div style='display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-bottom:2px'>"
+            "<span style='font-size:13.5px;font-weight:600'>Pemilih Series Drama</span>"
+            "<span style='font-size:12px'>"
+            f"<span style='padding:2px 7px;border-radius:4px;background:rgba(243,156,18,0.18);margin-right:4px'>ON-PROGRESS: <b>{c_prog}</b></span>"
+            f"<span style='padding:2px 7px;border-radius:4px;background:rgba(52,152,219,0.18);margin-right:4px'>WAITING: <b>{c_wait}</b></span>"
+            f"<span style='padding:2px 7px;border-radius:4px;background:rgba(39,174,96,0.18)'>DONE: <b>{c_done}</b></span>"
+            "</span></div>"
+        )
+
+    def _render_info(entry=None):
+        _render_header()
+        box_css = (
+            "padding:8px 10px;background:rgba(128,128,128,0.10);"
+            "border-radius:6px;font-size:12.5px;line-height:1.55"
+        )
+        if entry is None:
+            w_info.value = (
+                f"<div style='{box_css}'>"
+                f"<b>Status:</b> Belum ada series dipilih "
+                f"(<code>{len(_SERIES_ENTRIES)}</code> series terdeteksi). "
+                "Pilih salah satu series di dropdown sebelum menjalankan Cell 3–9."
+                "</div>"
+            )
+            return
+        st = entry.get("status", "WAITING")
+        st_bg = (
+            "rgba(39,174,96,0.22)" if st == "DONE"
+            else ("rgba(243,156,18,0.22)" if st == "ON-PROGRESS" else "rgba(52,152,219,0.22)")
+        )
+        conf_note = " <span style='color:#e74c3c;font-weight:600'>[KONFLIK BUCKET — cek folder]</span>" if entry.get("conflict") else ""
+        w_info.value = (
+            f"<div style='{box_css}'>"
+            f"<div><b>Aktif:</b> <code>{entry['name']}</code> "
+            f"<span style='padding:1px 6px;border-radius:4px;background:{st_bg};font-weight:600'>{st}</span>{conf_note}</div>"
+            f"<div style='word-break:break-all'><b>Input:</b> <code>{EPISODES_DIR}</code></div>"
+            f"<div style='word-break:break-all'><b>Output:</b> <code>{BASE_OUT_DIR}</code></div>"
+            f"<div><b>Progres:</b> {entry['total_eps']} ep | OCR {entry['ocr_done']} · TR {entry['tr_done']} · "
+            f"Render {entry['render_done']} · Merge SRT {'Ya' if entry['merged_srt'] else 'Belum'} · "
+            f"Merge Video {'Ya' if entry['merged_video'] else 'Belum'}</div>"
+            "</div>"
+        )
+
+    def _populate(preserve_key=None):
+        filtered = filter_series_entries(_SERIES_ENTRIES, w_filter.value)
+        opts = [("-- Pilih Series --", SERIES_PLACEHOLDER)] + [(e["label"], e["key"]) for e in filtered]
+        valid_keys = {k for _, k in opts}
+        cur_val = preserve_key if preserve_key in valid_keys else SERIES_PLACEHOLDER
+        w_series.options = opts
+        w_series.value = cur_val
+        hit = next((e for e in _SERIES_ENTRIES if e["key"] == cur_val), None) if cur_val != SERIES_PLACEHOLDER else None
+        _render_info(hit)
+
+    def _on_filter_change(change):
+        if change.get("name") == "value":
+            _populate(preserve_key=w_series.value)
+
+    def _on_series_change(change):
+        if change.get("name") != "value":
+            return
+        val = change.get("new")
+        hit = select_series(val)
+        _render_info(hit)
+
+    def _on_sync_click(_btn):
+        w_btn.disabled = True
+        try:
+            sync_all_series(quiet=True)
+            _populate(preserve_key=DRAMA_NAME or w_series.value)
+        finally:
+            w_btn.disabled = False
+
+    w_filter.observe(_on_filter_change, names="value")
+    w_series.observe(_on_series_change, names="value")
+    w_btn.on_click(_on_sync_click)
+
+    _populate(preserve_key=DRAMA_NAME or SERIES_PLACEHOLDER)
+    top_row = widgets.HBox(
+        [w_filter, w_btn],
+        layout=widgets.Layout(width="100%", align_items="center", grid_gap="8px", flex_flow="row wrap"),
+    )
+    box = widgets.VBox(
+        [w_header, top_row, w_series, w_info],
+        layout=widgets.Layout(
+            width="100%",
+            max_width="740px",
+            padding="12px",
+            border="1px solid rgba(128,128,128,0.3)",
+            border_radius="8px",
+            grid_gap="8px",
+        ),
+    )
+    display(box)
+    return box
+
+
 def save_cache():
     tmp = CACHE_PATH + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
@@ -483,13 +876,38 @@ def save_cache():
         json.dump(_cache_prov, f, ensure_ascii=False, indent=2)
     os.replace(tmp, CACHE_PROV_PATH)
 
-_n_vid_cfg = len(list_episode_videos(EPISODES_DIR, MAX_EPISODES)) if MAX_EPISODES != 0 else 0
-_n_img_cfg = len(find_context_images(EPISODES_DIR))
-_n_meta_cfg = len(find_context_metadata_files(EPISODES_DIR)) if "find_context_metadata_files" in globals() else 0
-print("Episodes dir         :", EPISODES_DIR, "| ada:" if os.path.isdir(EPISODES_DIR) else "| TIDAK ADA!")
-print("Video ditemukan      :", _n_vid_cfg, "| metadata:", _n_meta_cfg, "| gambar konteks:", _n_img_cfg)
-print("Per-episode SRT/JSON :", PER_EP_DIR)
-print("Hardsub ID dir       :", HARDSUB_EP_DIR)
-print("Merged dir           :", MERGED_DIR)
-print("Blur mode            :", BLUR_MODE, "| always:", ALWAYS_BLUR)
-print("cache terjemahan dimuat:", len(_cache), "entri")
+_picker_ui_cfg = None
+_in_root_cfg, _out_root_cfg, _kag_cfg = _get_series_roots()
+if not _MANUAL_EP_OVERRIDE and MAX_EPISODES != 0 and os.path.isdir(_in_root_cfg):
+    if globals().get("AUTO_SYNC_SERIES", True):
+        _sync_res_cfg = sync_all_series(quiet=True)
+        for _cn in _sync_res_cfg.get("conflicts", []):
+            print(f"[sync] PERINGATAN konflik bucket pada series '{_cn}' — dilewati", flush=True)
+    else:
+        _SERIES_ENTRIES = discover_series(_in_root_cfg, _out_root_cfg, kaggle_mode=_kag_cfg)
+    _dn_cfg = str(globals().get("DRAMA_NAME") or "").strip()
+    if _dn_cfg:
+        _hit_cfg = next((e for e in _SERIES_ENTRIES if e["key"].lower() == _dn_cfg.lower() or e["name"].lower() == _dn_cfg.lower()), None)
+        if _hit_cfg:
+            _want_out_cfg = _hit_cfg["output_dir"] or os.path.join(_out_root_cfg, "ON-PROGRESS", _hit_cfg["name"])
+            _set_active_series_paths(_hit_cfg["name"], _hit_cfg["input_dir"], _want_out_cfg, create_out_dirs=bool(_hit_cfg["output_dir"]))
+        _SERIES_NEEDS_SELECTION = False
+    elif _SERIES_ENTRIES:
+        _SERIES_NEEDS_SELECTION = True
+    _picker_ui_cfg = build_series_picker_ui()
+
+_n_vid_cfg = len(list_episode_videos(EPISODES_DIR, MAX_EPISODES)) if (MAX_EPISODES != 0 and not _SERIES_NEEDS_SELECTION) else 0
+_n_img_cfg = len(find_context_images(EPISODES_DIR)) if not _SERIES_NEEDS_SELECTION else 0
+_n_meta_cfg = len(find_context_metadata_files(EPISODES_DIR)) if (not _SERIES_NEEDS_SELECTION and "find_context_metadata_files" in globals()) else 0
+if _picker_ui_cfg is None:
+    if _SERIES_NEEDS_SELECTION:
+        print(f"Series terdeteksi    : {len(_SERIES_ENTRIES)} folder di {_in_root_cfg}")
+        print("Status pilihan       : BELUM DIPILIH — pilih series di dropdown di atas sebelum lanjut ke Cell 3–9.")
+    else:
+        print("Episodes dir         :", EPISODES_DIR, "| ada:" if os.path.isdir(EPISODES_DIR) else "| TIDAK ADA!")
+        print("Video ditemukan      :", _n_vid_cfg, "| metadata:", _n_meta_cfg, "| gambar konteks:", _n_img_cfg)
+        print("Per-episode SRT/JSON :", PER_EP_DIR)
+        print("Hardsub ID dir       :", HARDSUB_EP_DIR)
+        print("Merged dir           :", MERGED_DIR)
+        print("Blur mode            :", BLUR_MODE, "| always:", ALWAYS_BLUR)
+        print("cache terjemahan dimuat:", len(_cache), "entri")

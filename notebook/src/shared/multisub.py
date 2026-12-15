@@ -451,7 +451,9 @@ def detect_dialog_band(segs, dialog_band_override=None):
 
 def _is_phone_ui_noise(txt):
     s = str(txt or "").strip()
-    if re.search(r"\b(?:PQRS|PORS|TUV|WXYZ)\b", s):
+    if re.search(r"\b(?:PQRS|PORS|TUV|TUY|WXYZ|WXY2)\b", s):
+        return True
+    if "#" in s and re.search(r"\b\d+\s+[A-Za-z0-9]{2,5}\b", s) and not _CJK_RE.search(s):
         return True
     if "符" in s and re.search(r"\b123\b", s) and len(s) <= 16:
         return True
@@ -676,7 +678,9 @@ def is_latin_ocr_noise(text):
         return True
     if re.search(r"\b(?:[a-z]+\d+[a-z]+\d*|\d+[a-z]+\d+)\b", s):
         return True
-    if re.search(r"\b(?:PQRS|TUV|WXYZ)\b", s):
+    if re.search(r"\b(?:PQRS|PORS|TUV|TUY|WXYZ|WXY2)\b", s):
+        return True
+    if re.search(r"([A-Za-z])\1{3,}", s):
         return True
     if len(s.split()) >= 3 and re.search(r"\b(?:DEPART\w*|EXPIRE\w*|ISSUED)\b", s, re.IGNORECASE):
         return True
@@ -742,7 +746,7 @@ def detect_batch_alignment_shift(zh_lines, id_lines, glossary_names=None):
                         )
                         name_hits.append((zk, i, j, is_benign_split))
                         break
-    if any(not h[3] for h in name_hits) or len(name_hits) >= 2:
+    if any(not h[3] for h in name_hits) or len({h[1] for h in name_hits}) >= 2:
         first_bad = next((h for h in name_hits if not h[3]), name_hits[0])
         return f"name_shift:{first_bad[0]}@{first_bad[1] + 1}->{first_bad[2] + 1}"
     for i in range(n):

@@ -1,6 +1,6 @@
 # ADR-003: Rantai Terjemahan Free-First
 
-> **Status (V3.5):** Rantai default pada `TRANSLATE_PROVIDER="auto"` kini mengutamakan **Gemini** (`gemini-3.6-flash` → `gemini-3-flash-preview` → `gemini-3.5-flash` → `gemini-flash-lite-latest` → `gemini-3.1-flash-lite`) terlebih dulu, lalu fallback ke **Cloudflare Workers AI** (`@cf/mistralai/mistral-small-3.1-24b-instruct` → `@cf/meta/llama-3.3-70b-instruct-fp8-fast`, `LLAMA_CHUNK=25`), sedangkan TipRouter (`step-3.7-flash`) bersifat opt-in (`TIPROUTER_ENABLED=False` default). Lihat [ADR-005](005-v3-pure-ocr-dan-auto-roi.md).
+> **Status (V3.5):** Rantai default pada `TRANSLATE_PROVIDER="auto"` kini mengutamakan **Gemini** (`gemini-3.6-flash` → `gemini-flash-lite-latest` → `gemini-3.1-flash-lite`, mendukung rotasi multi-key `GEMINI_API_KEY` / `GEMINI_API_KEY_2..10` / `GEMINI_API_KEYS` dan fast-skip 429 harian) terlebih dulu, lalu fallback ke **Cloudflare Workers AI** (`@cf/mistralai/mistral-small-3.1-24b-instruct` → `@cf/meta/llama-3.3-70b-instruct-fp8-fast`, `LLAMA_CHUNK=25`), sedangkan TipRouter (`step-3.7-flash`) bersifat opt-in (`TIPROUTER_ENABLED=False` default). Lihat [ADR-005](005-v3-pure-ocr-dan-auto-roi.md).
 
 - **Tanggal:** 2026-11-29 (diperbarui V3.5: 2026-12-15)
 - **Konteks:** Penerjemahan berbayar per baris mahal untuk drama panjang dan translator gratis satu titik rawan rate limit / kegagalan parsing nomor.

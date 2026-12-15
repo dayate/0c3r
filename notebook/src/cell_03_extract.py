@@ -66,6 +66,9 @@ def extract_episode(vid_path, i=None, total=None, bar=None):
     return local_vid, dur, vw, vh
 
 
+if MAX_EPISODES != 0 and callable(globals().get("ensure_series_on_progress")):
+    ensure_series_on_progress("extract")
+
 EPISODES_DIR = resolve_existing_path(EPISODES_DIR)
 videos = list_episode_videos(EPISODES_DIR, MAX_EPISODES)
 _ext_note = ""

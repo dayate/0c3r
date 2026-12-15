@@ -707,7 +707,7 @@ def test_secondary_drop_guard_latin_noise_and_llama_preamble(tmp_path, monkeypat
 
     ns["cf_translate"] = lambda lines, m=None: ["[DROP]" for _ in lines]
     ns["gemini_translate"] = lambda lines, m: [
-        "(Efek El Nino makin parah)" if m == "gemini-3-flash-preview" else None for _ in lines
+        "(Efek El Nino makin parah)" if m == "gemini-flash-lite-latest" else None for _ in lines
     ]
     segs = [
         {"start": 0.0, "end": 1.0, "text_zh": "(随着厄尔尼诺气候效应加深)", "track": "secondary"},
@@ -831,7 +831,7 @@ def test_strict_llm_batch_parser_and_meta_comment_rejection(tmp_path, monkeypatc
             else ("(Tidak dapat diterjemahkan karena kalimat rusak)" if ln == "22 C" else "Halo")
             for ln in lines
         ] if m == "gemini-3.6-flash" else [
-            "Tidak berkelas" if (m == "gemini-3-flash-preview" and ln == "没品") else None
+            "Tidak berkelas" if (m == "gemini-flash-lite-latest" and ln == "没品") else None
             for ln in lines
         ]
     )
@@ -953,7 +953,7 @@ def test_consensus_drop_on_long_cjk_ocr_gibberish(tmp_path, monkeypatch):
         calls["gem"].append(model)
         if model == "gemini-3.6-flash":
             return ["Halo" if x == "你好" else "[DROP]" for x in lines]
-        if model == "gemini-3-flash-preview":
+        if model == "gemini-flash-lite-latest":
             return ["[DROP]" for _ in lines]
         raise AssertionError(f"model {model} should not be called after consensus drop")
 
@@ -971,7 +971,7 @@ def test_consensus_drop_on_long_cjk_ocr_gibberish(tmp_path, monkeypatch):
     assert failed == []
     assert out_segs[0]["text_id"] == "Halo"
     assert all(s.get("drop") is True and s["text_id"] == "" for s in out_segs[1:])
-    assert calls["gem"] == ["gemini-3.6-flash", "gemini-3-flash-preview"]
+    assert calls["gem"] == ["gemini-3.6-flash", "gemini-flash-lite-latest"]
     assert ns["_cache_get"](g1) == "__DROP_CONFIRMED__"
 
     ns["cf_translate"] = lambda *a, **kw: (_ for _ in ()).throw(AssertionError("cache should hit"))

@@ -28,7 +28,7 @@
 [Cell 5: Auto-Glossary & Contextual Translation]
   ├── (1x) Auto-Glossary Pass (Ep 1-10 ZH -> anti-Pinyin & non-name filter -> merge drama_context.yaml)
   ├── Per-Episode Sequential Translate (TRANSLATE_EPISODE_CHUNK=80, context=4, bisect_min=10)
-  ├── Provider Chain (auto): Gemini (5 model) ──► Cloudflare (Mistral/Llama, LLAMA_CHUNK=25) [──► TipRouter opt-in]
+  ├── Provider Chain (auto): Gemini (3 model, multi-key) ──► Cloudflare (Mistral/Llama, LLAMA_CHUNK=25) [──► TipRouter opt-in]
   ├── Alignment Shift Guard (detect_batch_alignment_shift) + Non-Blocking Retry (*_review.json)
   └── Normalization & Validation (0% CJK, <=2 lines balanced wrap, <=42 chars, no overlap)
         │
@@ -79,7 +79,7 @@
   - `zh_norm.py`: normalisasi teks Mandarin & `zh_match_score`.
   - `fingerprints.py`: `ocr_fingerprint()` dan `whisper_fingerprint()` untuk validasi resume.
   - `funasr_verify.py`: `verify_episode_funasr()` (opt-in).
-  - `namecard.py`, `media.py`, `srt_utils.py`, `qa_density.py`, `require.py`, `job_state.py`.
+  - `namecard.py`, `media.py`, `series_sync.py`, `srt_utils.py`, `qa_density.py`, `require.py`, `job_state.py`.
 - **Logging thread-safe (`cell_01c_debug_log.py`):** menulis `log-colab.txt` dengan `_LOG_LOCK` serta auto-rotate (`_sync_debug_log_dir`) saat `BASE_OUT_DIR` berubah antardrama.
 - **Jalur lokal (testing):** `local_pipeline.py` dan `gradio_app.py` (memakai ulang `notebook/src/shared/*` dan `cell_10_gradio.py`).
 
@@ -94,7 +94,11 @@
 * **Dependensi Inti Notebook:** `rapidocr`, `onnxruntime-gpu` (`>= 1.27` di Colab / sesuai versi CUDA di Kaggle), `nvidia-cudnn-cu13` (+ `nvidia-cublas-cu12` di Colab), `tqdm`, `pyyaml`, `Pillow`, `numpy`, `ffmpeg`, `fonts-noto-core`, `fonts-dejavu-core`.
 * **Catatan:** `faster-whisper` dan `ctranslate2` dihapus dari instalasi default V3.
 
-### 3.2. Auto-Kalibrasi Konteks & ROI (`cell_02c_calibrate.py` & `auto_probe_roi`)
+### 3.2. Auto-Sync Series, Dropdown Pemilih & Kalibrasi ROI (`series_sync.py`, `cell_01_config.py`, `cell_02c_calibrate.py`)
+* **Deteksi & Lifecycle 3-Bucket (`series_sync.py`):**
+  * **Status:** dihitung terhadap total seluruh video di folder input (bukan `MAX_EPISODES`): `WAITING` (belum ada artefak kerja/konteks), `DONE` (`N/N` episode punya OCR + SRT ID valid tanpa `*_review.json` + hardsub MP4 `>0` byte + `merged_all_id.srt` + `merged_all_episodes_id_hardsub.mp4`), dan `ON-PROGRESS` (sudah ada artefak kerja tapi belum `DONE`).
+  * **Bucket Folder:** `input/{WAITING,ON-PROGRESS,DONE}/<Series>` (Colab/lokal) dan `output/{ON-PROGRESS,DONE}/<Series>` (tanpa `output/WAITING`). Di Kaggle, `/kaggle/input/*` (*read-only*) tetap di-scan 1–2 level tanpa dipindah, sementara output disinkronkan di `/kaggle/working/suba_hardsub/{ON-PROGRESS,DONE}/<Series>`.
+  * **Dropdown & Guard Cell 2:** `build_series_picker_ui()` menampilkan filter status (`Semua`, `Aktif (ON-PROGRESS + WAITING)`, `ON-PROGRESS`, `WAITING`, `DONE`), tombol **Sync & Refresh**, dan dropdown series (mulai di `-- Pilih Series --` bila `DRAMA_NAME` kosong; memilih series langsung memperbarui path global, cache, `DRAMA_CONTEXT`, `ROI`, dan rotasi `log-colab.txt`). Cell 3–9 memanggil `ensure_series_on_progress()` / `require_series_selected()`, dan Cell 9 memanggil `sync_active_series_done()` setelah merge video selesai.
 * **Konteks Drama:** Menggabungkan metadata lokal `.json`/`.txt` (`find_context_metadata_files`, `collect_local_metadata`) dengan *screenshot* info drama (`find_context_images`), menyimpan `expected_episode_count` & `episode_ids`, dan mencetak status kelengkapan episode saat kalibrasi.
 * **Trigger ROI:** Dijalankan di `cell_02c_calibrate.py` (`AUTO_PROBE_ROI=True`) jika key `roi` belum ada di `drama_context.yaml` (atau saat dipaksa), selama `roi_locked != True`.
 * **Mekanisme:**
@@ -106,6 +110,9 @@
      * Bawah: `pad_bot = 0.55 * med_h_val`, `y_bot = min(1.0, y_max + pad_bot)`.
      * Kiri/Kanan: `x: [0.04, 0.96]`.
   5. Simpan `roi` dan `roi_locked` ke `drama_context.yaml` beserta gambar `roi_preview.jpg` (kotak ROI merah pada frame sampel terbaik).
+* **Interactive ROI & Frame Calibrator (`build_roi_calibrator_ui`, `set_manual_roi`):**
+  * Di output Cell 3 (Colab/Kaggle), menampilkan preview frame live bersama kontrol pilih episode, slider detik (`Prev -5s` / `Next +5s` / `Acak Frame`), input angka & slider 2-arah `x0, y0, x1, y1`, serta tombol **Terapkan & Kunci ROI**, **Auto-Probe Ulang** (`unlock_and_reprobe_roi`), dan **Reset WIDE_ROI**.
+  * Setiap perubahan koordinat ROI yang valid langsung merender ulang kotak merah pada frame (memakai cache RGB agar instan) dan menyimpannya ke `drama_context.yaml` (`roi_locked=True`) + `roi_preview.jpg`, sehingga langsung dipakai oleh `cell_04_ocr.py`.
 
 ### 3.3. Engine OCR Cepat (`ocr_chunk_v3`)
 * **FFmpeg Native Crop, Hardware Decode & Reader Thread:**
@@ -131,9 +138,9 @@
   * Mengumpulkan segmen `*_ocr.json` dari hingga 10 episode pertama (`max_lines=300`, pre-filter membuang segmen 1-frame bernoise/confidence rendah).
   * `merge_auto_glossary` mewajibkan Pinyin berspasi, menyaring Pinyin mentah (`_is_raw_pinyin_term`) dan kata umum non-nama (`_COMMON_NON_NAME_WORDS`), serta tidak menimpa nama yang sudah ada di `drama_context.yaml`.
 * **Per-Episode Sequential Context & Provider Chain:**
-  * Pada `TRANSLATE_MODE="episode"`, terjemahkan seluruh segmen 1 episode secara berurutan (`TRANSLATE_EPISODE_CHUNK=80`, `TRANSLATE_CONTEXT_LINES=4`, `TRANSLATE_BISECT_MIN=10`).
-  * Mode `TRANSLATE_PROVIDER="auto"` (default): **Gemini** (`gemini-3.6-flash` → `gemini-3-flash-preview` → `gemini-3.5-flash` → `gemini-flash-lite-latest` → `gemini-3.1-flash-lite`) → **Cloudflare** (`@cf/mistralai/mistral-small-3.1-24b-instruct` → `@cf/meta/llama-3.3-70b-instruct-fp8-fast`, `LLAMA_CHUNK=25`). Opsi lain: `"gemini"` atau `"cloudflare"`/`"llama"`. TipRouter (`step-3.7-flash`) hanya aktif bila `TIPROUTER_ENABLED=True`.
-  * HTTP `400`/`404` otomatis menonaktifkan model tersebut untuk sisa sesi; `detect_batch_alignment_shift` menolak batch yang bergeser antarbaris (tetap mengizinkan pemisahan frasa D-M yang valid) sehingga memicu bisection otomatis.
+  * Pada `TRANSLATE_MODE="episode"`, terjemahkan segmen per episode secara berurutan (`TRANSLATE_WORKERS=2` paralel antarepisode, `TRANSLATE_EPISODE_CHUNK=80`, `TRANSLATE_CONTEXT_LINES=4`, `TRANSLATE_BISECT_MIN=10`, `TRANSLATE_TIMEOUT=60`).
+  * Mode `TRANSLATE_PROVIDER="auto"` (default): **Gemini** (`gemini-3.6-flash` → `gemini-flash-lite-latest` → `gemini-3.1-flash-lite`, mendukung rotasi multi-key `GEMINI_API_KEY`, `GEMINI_API_KEY_2..10`, `GEMINI_API_KEYS`) → **Cloudflare** (`@cf/mistralai/mistral-small-3.1-24b-instruct` → `@cf/meta/llama-3.3-70b-instruct-fp8-fast`, `LLAMA_CHUNK=25`). Opsi lain: `"gemini"` atau `"cloudflare"`/`"llama"`. TipRouter (`step-3.7-flash`) hanya aktif bila `TIPROUTER_ENABLED=True`.
+  * HTTP `429` dengan pesan limit harian (`PerDay`/`daily`) langsung menonaktifkan pasangan `(key, model)` tersebut untuk sisa sesi; HTTP `400`/`404` menonaktifkan sisa sesi; error `5xx`/timeout berulang memicu cooldown `30` detik. `detect_batch_alignment_shift` menolak batch yang bergeser antarbaris (mengizinkan beberapa nama pada 1 baris D-M split yang sama) dan `_clean_id` membersihkan format markdown `*...*`.
 * **Non-Blocking Error Handling & Cleanup:**
   * Pada `TRANSLATE_ON_ERR="continue"`, episode gagal ditulis ke `{stem}_review.json` dan `FAILED_EPISODES`, sementara batch berlanjut. Bila episode berhasil diterjemahkan di run ulang/retry, file `*_review.json` lama dibersihkan otomatis.
   * Validasi akhir (`assert_valid_segments` + penolak Mandarin bocor) memastikan 0 karakter CJK lolos ke `*_id.srt`.

@@ -155,12 +155,12 @@ def test_local_translate_chain_and_overrides(tmp_path, monkeypatch):
         lp.cf_translate = lambda lines, model=None: (calls2.append(model), None)[1]
         lp.gemini_translate = lambda lines, model: (
             calls2.append(model),
-            ["Tes" for _ in lines] if model == "gemini-3-flash-preview" else None,
+            ["Tes" for _ in lines] if model == "gemini-flash-lite-latest" else None,
         )[1]
         segs3, failed3 = lp.translate_segments([{"text_zh": "测试"}])
         assert failed3 == [] and segs3[0]["text_id"] == "Tes"
-        assert calls2 == list(lp.CF_MODELS) + ["gemini-3.6-flash", "gemini-3-flash-preview"]
-        assert lp._cache_prov.get(lp._cache_key("测试")) == "gemini-3-flash-preview"
+        assert calls2 == list(lp.CF_MODELS) + ["gemini-3.6-flash", "gemini-flash-lite-latest"]
+        assert lp._cache_prov.get(lp._cache_key("测试")) == "gemini-flash-lite-latest"
 
         lp._cache.clear()
         lp._cache_prov.clear()

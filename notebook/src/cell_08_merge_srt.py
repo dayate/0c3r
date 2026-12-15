@@ -18,6 +18,9 @@ def fmt_hms(t):
     return f"{h:02d}:{m:02d}:{s:02d}"
 
 
+if globals().get("MAX_EPISODES", 200) != 0 and callable(globals().get("require_series_selected")):
+    require_series_selected("merge_srt")
+
 json_files = list_files_by_suffix(PER_EP_DIR, ("_ocr.json",))[:MAX_EPISODES]
 merged_segs, chapters, ep_density, offset = [], [], [], 0.0
 

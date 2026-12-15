@@ -32,15 +32,15 @@ Kaggle → foto profil → **Settings** → **Phone Verification**. Tanpa ini, G
 - **Add Data → Your Datasets:** pilih `duanju-episodes` sebelum menjalankan cell
 - **Add-ons → Secrets:** pasang API key (`GEMINI_API_KEY`, `CF_ACCOUNT_ID`, `CF_API_TOKEN`, dan/atau `TIPROUTER_API_KEY`)
 
-## 4. Sesuaikan config (Cell Konfigurasi Drama)
+## 4. Sesuaikan config & pilih series (Cell Konfigurasi Drama)
 - `PROFILE` sudah `"kaggle"`.
 - Untuk uji coba cepat, set `MAX_EPISODES = 1` (atau `200` untuk full batch).
-- Pastikan `EPISODES_DIR` sesuai slug dataset, misalnya `/kaggle/input/duanju-episodes` (atau set `DRAMA_NAME` bila memakai subfolder).
+- Jalankan Cell 2: sistem otomatis mendeteksi series di `/kaggle/input/*` (1–2 level) beserta progresnya di `/kaggle/working/suba_hardsub/{ON-PROGRESS,DONE}`, lalu menampilkan dropdown pemilih series (dengan filter status & tombol *Sync & Refresh*). Pilih series dari dropdown sebelum lanjut ke Cell 3 (atau isi `DRAMA_NAME` / `EPISODES_DIR` manual). Karena `/kaggle/input` bersifat *read-only*, sinkronisasi bucket berjalan di sisi output saja.
 
 ## 5. Jalankan berurutan (19 cell)
 1. **Setup Runtime Kaggle** — install `rapidocr`, `onnxruntime-gpu`, `nvidia-cudnn`, font, dan verifikasi `CUDAExecutionProvider` (tanpa Whisper agar setup cepat).
 2. **Konfigurasi Drama** — terapkan profil `kaggle` dan aturan global.
-3. **Kalibrasi Konteks & ROI** — ekstrak `drama_context.yaml` (dari metadata `.json`/`.txt` + screenshot), cek kelengkapan jumlah episode, jalankan `auto_probe_roi` pada sampel episode 1–2, dan tampilkan `roi_preview.jpg`.
+3. **Kalibrasi Konteks & ROI** — ekstrak `drama_context.yaml` (dari metadata `.json`/`.txt` + screenshot), cek kelengkapan jumlah episode, jalankan `auto_probe_roi` pada sampel episode 1–2, lalu cek atau sesuaikan ROI & ganti episode/frame preview langsung di widget interaktif output cell (tanpa edit kode) agar kotak merah mencakup penuh subtitle.
 4. **Extract & OCR Cepat V3 (+ Whisper/FunASR Opsional)** — `log-colab.txt` → Preflight → Extract → OCR Cepat V3.5 (2x T4 paralel, `OCR_HWACCEL=True`, `2.5 fps`, `Det.limit=max:960`).
 5. **Translate per Episode** — Auto-Glossary (anti-Pinyin) → Translate per Episode (*Gemini → Cloudflare/Llama*, dengan shift-alignment guard).
 6. **Render Hardsub Video** — burn `.ass` (`below_zh`, default `BLUR_MODE="none"`) secara paralel (`RENDER_WORKERS=3`) via NVENC GPU (`-preset p3`, `-hwaccel cuda`).

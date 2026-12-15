@@ -13,8 +13,6 @@ DEFAULT_ROLE_WORDS = ("总裁", "董事长", "总经理", "副总裁", "集团",
 _DEFAULT_GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
 _DEFAULT_GEMINI_MODELS = (
     "gemini-3.6-flash",
-    "gemini-3-flash-preview",
-    "gemini-3.5-flash",
     "gemini-flash-lite-latest",
     "gemini-3.1-flash-lite",
 )
@@ -882,6 +880,11 @@ def build_translate_system_prompt(ctx, names_override=None):
         "dan kartu nama/jabatan singkat (mis. Nama — Jabatan). Hanya balas [DROP] jika baris input "
         "benar-benar karakter rusak acak tanpa arti sama sekali (mis. 22 能C正 129); JANGAN PERNAH "
         "balas [DROP] untuk berita, narasi ber-kurung, atau kalimat Mandarin yang utuh."
+    )
+    parts.append(
+        "Gaya bahasa: gunakan bahasa Indonesia percakapan standar yang natural (hindari slang "
+        "berlebihan seperti nggak/doang/banget/dong kecuali diminta), jangan pakai format markdown "
+        "(*teks* atau **teks**), dan lanjutkan huruf kecil jika baris adalah sambungan kalimat sebelumnya."
     )
     parts.append(
         "ATURAN FORMAT KETAT: Jawab HANYA dengan daftar bernomor 1..N yang jumlah dan urutannya "

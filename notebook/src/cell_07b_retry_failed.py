@@ -81,6 +81,8 @@ def find_failed_episodes(videos, per_ep_dir, hardsub_dir,
 
 
 def run_retry_failed(videos=None):
+    if callable(globals().get("ensure_series_on_progress")):
+        ensure_series_on_progress("retry")
     for dname in ("_DOWN_UNTIL", "_COUNT_429"):
         obj = globals().get(dname)
         if isinstance(obj, dict):

@@ -797,8 +797,6 @@ def test_v35_metadata_provider_retry_and_antipinyin(tmp_path, monkeypatch):
     assert ns["TIPROUTER_ENABLED"] is False
     assert ns["GEMINI_MODELS"] == [
         "gemini-3.6-flash",
-        "gemini-3-flash-preview",
-        "gemini-3.5-flash",
         "gemini-flash-lite-latest",
         "gemini-3.1-flash-lite",
     ]
@@ -1018,5 +1016,159 @@ def test_v35_render_parallel_hwaccel_keypad_and_log_rotate(tmp_path, monkeypatch
     assert len(seen_cmds) == 3
     assert all("-hwaccel" in c and "cuda" in c and "-preset" in c and "p3" in c for c in seen_cmds)
     assert all((Path(ns_r["HARDSUB_EP_DIR"]) / f"{ep}_id_hardsub.mp4").exists() for ep in ("ep1", "ep2", "ep3"))
+
+
+def test_v35_interactive_roi_helpers_and_manual_lock(tmp_path, monkeypatch):
+    import io
+    from PIL import Image
+    from shared.roi_probe import (
+        render_roi_preview_bytes,
+        save_roi_to_context,
+        suggest_calibration_timestamps,
+        unlock_and_reprobe_roi,
+    )
+
+    assert suggest_calibration_timestamps(0.8) == [0.4]
+    ts_list = suggest_calibration_timestamps(100.0, n=5)
+    assert ts_list == [8.0, 29.0, 50.0, 71.0, 92.0]
+
+    vid = tmp_path / "ep_calib.mp4"
+    _make_vid(vid, size="360x640", dur="3")
+    out_dir = tmp_path / "out_calib"
+    out_dir.mkdir()
+
+    # 1. Extract and render preview JPEG, then re-render from cached_rgb without ffmpeg
+    jpg1, rgb = render_roi_preview_bytes(str(vid), 1.0, 360, 640, (0.04, 0.58, 0.96, 0.80), max_w=240)
+    assert jpg1 and rgb is not None and rgb.shape == (640, 360, 3)
+    with Image.open(io.BytesIO(jpg1)) as im:
+        assert im.size == (240, 427)
+
+    monkeypatch.setattr("shared.roi_probe._extract_frame_rgb", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should use cached_rgb")))
+    jpg2, rgb2 = render_roi_preview_bytes(str(vid), 1.0, 360, 640, (0.04, 0.60, 0.96, 0.85), max_w=240, cached_rgb=rgb)
+    assert jpg2 and jpg2 != jpg1 and rgb2 is rgb
+    monkeypatch.undo()
+
+    # 2. Validation + save_roi_to_context + lock respected by auto_probe_roi
+    with pytest.raises(ValueError, match="ROI tidak valid"):
+        save_roi_to_context(str(out_dir), (0.8, 0.5, 0.4, 0.9))
+    with pytest.raises(ValueError, match="ROI tidak valid"):
+        save_roi_to_context(str(out_dir), (0.0, 0.5, 1.2, 0.9))
+
+    saved = save_roi_to_context(str(out_dir), (0.04, 0.58, 0.96, 0.84), roi_locked=True, preview_jpg_bytes=jpg2)
+    assert saved == (0.04, 0.58, 0.96, 0.84)
+    assert (out_dir / "roi_preview.jpg").read_bytes() == jpg2
+    ctx_y = yaml.safe_load((out_dir / "drama_context.yaml").read_text(encoding="utf-8"))
+    assert ctx_y["roi"] == [0.04, 0.58, 0.96, 0.84] and ctx_y["roi_locked"] is True
+
+    locked_roi, _ = auto_probe_roi(
+        [str(vid)], str(out_dir),
+        lambda: (_ for _ in ()).throw(AssertionError("locked ROI must skip probe")),
+        force=True,
+    )
+    assert locked_roi == (0.04, 0.58, 0.96, 0.84)
+
+    # 3. unlock_and_reprobe_roi unlocks and runs engine
+    def _reprobe_eng():
+        def _run(arr):
+            h_c, w_c = arr.shape[:2]
+            py0, py1 = int(h_c * 0.40), int(h_c * 0.50)
+            box = [[w_c * 0.2, py0], [w_c * 0.8, py0], [w_c * 0.8, py1], [w_c * 0.2, py1]]
+            return SimpleNamespace(txts=["你好世界"], scores=[0.96], boxes=[box])
+        return _run
+
+    reprobed, _ = unlock_and_reprobe_roi([str(vid)], str(out_dir), _reprobe_eng, n_frames=15)
+    ctx_after = yaml.safe_load((out_dir / "drama_context.yaml").read_text(encoding="utf-8"))
+    assert ctx_after["roi_locked"] is False and list(reprobed) == ctx_after["roi"]
+
+    # 4. set_manual_roi in cell_02c_calibrate.py updates global ROI & drama_context.yaml
+    ns = _load_cfg_ns(tmp_path)
+    ns["MAX_EPISODES"] = 0
+    _exec_cell("cell_02c_calibrate.py", ns)
+    new_r = ns["set_manual_roi"](0.04, 0.56, 0.96, 0.86, lock=True, preview_bytes=jpg2)
+    assert new_r == (0.04, 0.56, 0.96, 0.86)
+    assert ns["ROI"] == (0.04, 0.56, 0.96, 0.86)
+    assert ns["DRAMA_CONTEXT"]["roi"] == [0.04, 0.56, 0.96, 0.86]
+    assert ns["DRAMA_CONTEXT"]["roi_locked"] is True
+    ctx_ns = yaml.safe_load((Path(ns["BASE_OUT_DIR"]) / "drama_context.yaml").read_text(encoding="utf-8"))
+    assert ctx_ns["roi"] == [0.04, 0.56, 0.96, 0.86] and ctx_ns["roi_locked"] is True
+
+
+def test_v35_tuneup_multikey_daily429_shift2names_markdown_and_noise(tmp_path, monkeypatch):
+    import io
+    import urllib.error
+    import urllib.request
+    from shared.drama_context import build_translate_system_prompt
+    from shared.multisub import _is_phone_ui_noise, detect_batch_alignment_shift, is_latin_ocr_noise
+
+    # 1. Config defaults & profiles
+    ns = _load_cfg_ns(tmp_path)
+    assert ns["TRANSLATE_TIMEOUT"] == 60
+    assert ns["TRANSLATE_WORKERS"] == 2
+    assert ns["PROFILES"]["colab"]["translate_workers"] == 2
+    assert ns["PROFILES"]["kaggle"]["translate_workers"] == 2
+
+    # 2. Multi-key Gemini discovery & rotation on HTTP 429
+    ns["MAX_EPISODES"] = 0
+    _exec_cell("cell_01b_validate.py", ns)
+    _exec_cell("cell_06_translate.py", ns)
+    monkeypatch.setenv("GEMINI_API_KEY", "key-one")
+    monkeypatch.setenv("GEMINI_API_KEY_2", "key-two")
+    monkeypatch.setenv("GEMINI_API_KEYS", "key-one, key-three\nkey-two")
+    assert ns["_get_gemini_api_keys"]() == ["key-one", "key-three", "key-two"]
+
+    seen_auths = []
+
+    class _OkResp:
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def read(self):
+            return json.dumps({"choices": [{"message": {"content": "1. Halo *dunia*"}}]}).encode("utf-8")
+
+    def _mock_urlopen(req, timeout=None):
+        auth = req.get_header("Authorization")
+        seen_auths.append(auth)
+        if auth == "Bearer key-one":
+            raise urllib.error.HTTPError(
+                req.full_url, 429, "Too Many Requests", {},
+                io.BytesIO(b'{"error":{"message":"Quota exceeded for GenerateRequestsPerDayPerProjectPerModel"}}'),
+            )
+        return _OkResp()
+
+    monkeypatch.setattr(urllib.request, "urlopen", _mock_urlopen)
+    out = ns["gemini_translate"](["你好"], "gemini-3.6-flash")
+    assert out == ["Halo *dunia*"]
+    assert seen_auths == ["Bearer key-one", "Bearer key-three"]
+    # Daily 429 immediately marks key-one#model down for rest of session on 1st hit
+    assert ns["is_down"]("gemini-3.6-flash#k1") is True
+    assert ns["is_down"]("gemini-3.6-flash#k2") is False
+
+    # 3. Markdown stripping in _clean_id & style prompt rules
+    assert ns["_clean_id"]("Begitu *go public* dan **sukses**") == "Begitu go public dan sukses"
+    sp = build_translate_system_prompt({"title_zh": "情深不樾"})
+    assert "markdown" in sp.lower() and "huruf kecil" in sp.lower()
+
+    # 4. Shift-guard allows 2 benign D-M split names in the same line, rejects 2 distinct lines
+    assert detect_batch_alignment_shift(
+        ["发了周子熠和温栀的", "订婚信息", "快去"],
+        ["Mengunggah informasi pertunangan", "Zhou Ziyi dan Wen Zhi", "Cepat pergi"],
+        glossary_names={"周子熠": "Zhou Ziyi", "温栀": "Wen Zhi"},
+    ) is None
+    assert detect_batch_alignment_shift(
+        ["周子熠来了", "温栀走了", "快去"],
+        ["Zhou Ziyi dan Wen Zhi", "Pergi sekarang", "Cepat"],
+        glossary_names={"周子熠": "Zhou Ziyi", "温栀": "Wen Zhi"},
+    ) is not None
+
+    # 5. Real noise filters from Tian Tianyi 2
+    assert _is_phone_ui_noise("8 ruv 0 WXY2 #") is True
+    assert is_latin_ocr_noise("8 ruv 0 WXY2 #") is True
+    assert is_latin_ocr_noise("mmmmmi") is True
+    assert is_latin_ocr_noise("Hello world") is False
+    assert is_latin_ocr_noise("100 USD") is False
+    assert is_latin_ocr_noise("Perfect") is False
+
+
 
 

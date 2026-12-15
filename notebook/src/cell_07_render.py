@@ -395,6 +395,9 @@ def render_episodes(videos):
           f"{_dt_rn / 60:.1f} menit", flush=True)
 
 
+if MAX_EPISODES != 0 and callable(globals().get("ensure_series_on_progress")):
+    ensure_series_on_progress("render")
+
 videos = list_episode_videos(EPISODES_DIR, MAX_EPISODES)
 dlog(f"[render] {len(videos)} episode (maks {MAX_EPISODES})")
 if videos:

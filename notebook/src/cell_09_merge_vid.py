@@ -123,6 +123,9 @@ def _write_concat_list(list_path, paths):
             f.write("file '" + p.replace("'", "'\\''") + "'\n")
 
 
+if globals().get("MAX_EPISODES", 200) != 0 and callable(globals().get("require_series_selected")):
+    require_series_selected("merge_vid")
+
 if MERGE_ALL_VIDEOS:
     hard_vids = list_files_by_suffix(HARDSUB_EP_DIR, ("_id_hardsub.mp4",))[:MAX_EPISODES]
     if hard_vids:
@@ -184,3 +187,5 @@ if MERGE_ALL_VIDEOS:
                         check=True,
                     )
         print("Video maraton hardsub selesai:", out_merged_mp4)
+        if callable(globals().get("sync_active_series_done")):
+            sync_active_series_done("merge_vid")

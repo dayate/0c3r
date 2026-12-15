@@ -1,4 +1,4 @@
-import glob, json, os, re, time, urllib.error, urllib.request
+import concurrent.futures, glob, json, os, re, threading, time, urllib.error, urllib.request
 
 from tqdm.auto import tqdm
 
@@ -29,18 +29,42 @@ _CF_KEY_WARNED = False
 _GEMINI_KEY_WARNED = False
 _DOWN_UNTIL = {}
 _COUNT_429 = {}
+_COUNT_5XX = {}
+_TR_LOCK = threading.Lock()
 
 
-def mark_429(provider):
-    n = _COUNT_429.get(provider, 0) + 1
-    _COUNT_429[provider] = n
-    cooldown = 60 if n < 3 else 10**9
-    _DOWN_UNTIL[provider] = time.time() + cooldown
-    dlog(f"  [tr] {provider} kena 429 ke-{n}, jeda {60 if n < 3 else 'sisa sesi'}")
+def mark_429(provider, daily=False):
+    with _TR_LOCK:
+        n = _COUNT_429.get(provider, 0) + 1
+        _COUNT_429[provider] = n
+        is_lim = bool(daily or n >= 3)
+        cooldown = 10**9 if is_lim else 60
+        _DOWN_UNTIL[provider] = time.time() + cooldown
+    tag = "sisa sesi (limit harian)" if daily else ("sisa sesi" if n >= 3 else "60")
+    dlog(f"  [tr] {provider} kena 429 ke-{n}, jeda {tag}")
+
+
+def _mark_5xx(provider):
+    if not provider:
+        return
+    with _TR_LOCK:
+        n = _COUNT_5XX.get(provider, 0) + 1
+        _COUNT_5XX[provider] = n
+        if n >= 2:
+            _DOWN_UNTIL[provider] = time.time() + 30
+            dlog(f"  [tr] {provider} kena 5xx/timeout ke-{n}, jeda 30 dtk")
+
+
+def _reset_5xx(provider):
+    if not provider:
+        return
+    with _TR_LOCK:
+        _COUNT_5XX.pop(provider, None)
 
 
 def is_down(provider):
-    return time.time() < _DOWN_UNTIL.get(provider, 0)
+    with _TR_LOCK:
+        return time.time() < _DOWN_UNTIL.get(provider, 0)
 
 
 if "_get_secret" not in globals():
@@ -53,6 +77,23 @@ if "_get_secret" not in globals():
         except Exception:
             pass
         return os.environ.get(name) or None
+def _get_gemini_keys():
+    fn = globals().get("_get_gemini_api_keys")
+    if callable(fn):
+        return fn()
+    keys = []
+    seen = set()
+    for raw in [_get_secret("GEMINI_API_KEYS"), _get_secret("GEMINI_API_KEY")] + [
+        _get_secret(f"GEMINI_API_KEY_{i}") for i in range(1, 11)
+    ]:
+        for part in re.split(r"[,;\r\n]+", str(raw or "").strip()):
+            k = part.strip()
+            if k and k not in seen:
+                seen.add(k)
+                keys.append(k)
+    return keys
+
+
 def apply_name_overrides(text):
     for k, v in NAME_OVERRIDES.items():
         if k in text:
@@ -90,21 +131,32 @@ def _translate_via_api(url, key, model, lines, timeout, max_tokens=None, down_ke
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 resp = json.loads(r.read() or b"{}")
             content = resp["choices"][0]["message"]["content"]
+            _reset_5xx(down_key)
             break
         except urllib.error.HTTPError as e:
             if e.code == 429:
+                err_body = ""
+                try:
+                    err_body = (e.read() or b"").decode("utf-8", "ignore").lower()
+                except Exception:
+                    pass
+                is_daily = any(
+                    tok in err_body for tok in ("perday", "per_day", "daily", "requests_per_model_per_day")
+                )
                 if down_key:
-                    mark_429(down_key)
+                    mark_429(down_key, daily=is_daily)
                 return None
             if e.code in (400, 404):
                 if down_key:
-                    _DOWN_UNTIL[down_key] = time.time() + 10**9
+                    with _TR_LOCK:
+                        _DOWN_UNTIL[down_key] = time.time() + 10**9
                 dlog(f"  [tr] {model} tidak tersedia (HTTP {e.code}), dilewati sisa sesi")
                 return None
             if e.code in (500, 502, 503, 504) and attempt == 1:
                 dlog(f"  [tr] {model}: HTTP {e.code}, retry {TRANSLATE_RETRY_DELAY} dtk")
                 time.sleep(TRANSLATE_RETRY_DELAY)
                 continue
+            _mark_5xx(down_key)
             dlog(f"  [tr] {model} gagal: HTTP {e.code}")
             return None
         except Exception as e:
@@ -112,6 +164,7 @@ def _translate_via_api(url, key, model, lines, timeout, max_tokens=None, down_ke
                 dlog(f"  [tr] {model}: {type(e).__name__}, retry {TRANSLATE_RETRY_DELAY} dtk")
                 time.sleep(TRANSLATE_RETRY_DELAY)
                 continue
+            _mark_5xx(down_key)
             dlog(f"  [tr] {model} gagal: {type(e).__name__}: {str(e)[:100]}")
             return None
     if content is None:
@@ -162,15 +215,20 @@ def llama_translate(lines, context_lines=None):
 
 def gemini_translate(lines, model, context_lines=None):
     global _GEMINI_KEY_WARNED
-    key = _get_secret("GEMINI_API_KEY")
-    if not key:
+    keys = _get_gemini_keys()
+    if not keys:
         if not _GEMINI_KEY_WARNED:
             dlog("  [tr] Gemini: GEMINI_API_KEY tidak ada di Colab Secrets "
                  "(tambah di Colab Secrets, lalu jalankan lagi)")
             _GEMINI_KEY_WARNED = True
         return None
-    return _translate_via_api(GEMINI_API_URL, key, model, lines,
-                              TRANSLATE_TIMEOUT, down_key=model, context_lines=context_lines)
+    for idx, key in enumerate(keys, 1):
+        dk = model if len(keys) == 1 else f"{model}#k{idx}"
+        out = _translate_via_api(GEMINI_API_URL, key, model, lines,
+                                 TRANSLATE_TIMEOUT, down_key=dk, context_lines=context_lines)
+        if out is not None:
+            return out
+    return None
 
 
 def tiprouter_translate(lines, model, context_lines=None):
@@ -187,6 +245,7 @@ def tiprouter_translate(lines, model, context_lines=None):
 
 def _clean_id(text):
     text = (text or "").strip().replace("\u202f", " ").replace("\u00a0", " ")
+    text = re.sub(r"\*{1,2}([^*\n]+?)\*{1,2}", r"\1", text)
     if len(text) >= 2 and text[0] in "\"“”'" and text[-1] in "\"“”'":
         text = text[1:-1].strip()
     return " ".join(text.split())
@@ -212,7 +271,7 @@ def _available_translate_providers():
     pending_logs = []
     warn_cf = warn_gem = warn_tip = False
     if tr_prov in ("gemini", "auto"):
-        if _get_secret("GEMINI_API_KEY"):
+        if _get_gemini_keys():
             aktif.extend(GEMINI_MODELS)
         elif not _GEMINI_KEY_WARNED:
             pending_logs.append(f"  [tr] Gemini ({len(GEMINI_MODELS)} varian) dilewati: GEMINI_API_KEY tidak ada")
@@ -246,11 +305,12 @@ def _available_translate_providers():
 
 def _call_raw_llm(prompt):
     cands = []
-    gem_tok = _get_secret("GEMINI_API_KEY")
-    if gem_tok:
+    gem_keys = _get_gemini_keys()
+    for _k_idx, gem_tok in enumerate(gem_keys, 1):
         for m in GEMINI_MODELS:
-            if not is_down(m):
-                cands.append((GEMINI_API_URL, gem_tok, m, m))
+            dk = m if len(gem_keys) == 1 else f"{m}#k{_k_idx}"
+            if not is_down(dk):
+                cands.append((GEMINI_API_URL, gem_tok, m, dk))
     cf_tok = _get_secret("CF_API_TOKEN")
     if cf_tok and CF_API_URL:
         for _cfm in (globals().get("CF_MODELS") or [LLAMA_MODEL]):
@@ -735,9 +795,10 @@ def translate_episode(vid_path, i=None, total=None, bar=None):
         if failed_final:
             review_path = os.path.join(PER_EP_DIR, f"{stem}_review.json")
             write_json_atomic(review_path, {"episode": stem, "failed": failed_final})
-            globals().setdefault("FAILED_EPISODES", []).append(
-                {"episode": stem, "failed": len(failed_final), "review": review_path}
-            )
+            with _TR_LOCK:
+                globals().setdefault("FAILED_EPISODES", []).append(
+                    {"episode": stem, "failed": len(failed_final), "review": review_path}
+                )
             dlog(f"[tr] {tag}{stem}: GAGAL {len(failed_final)} baris, daftar review: {review_path}")
             if str(globals().get("TRANSLATE_ON_ERR", "continue")).lower() == "raise":
                 raise RuntimeError(
@@ -771,9 +832,10 @@ def translate_episode(vid_path, i=None, total=None, bar=None):
     payload["segments"] = segs
     if failed_final:
         write_json_atomic(review_path, {"episode": stem, "failed": failed_final})
-        globals().setdefault("FAILED_EPISODES", []).append(
-            {"episode": stem, "failed": len(failed_final), "review": review_path}
-        )
+        with _TR_LOCK:
+            globals().setdefault("FAILED_EPISODES", []).append(
+                {"episode": stem, "failed": len(failed_final), "review": review_path}
+            )
         dlog(f"[tr] {tag}{stem}: GAGAL {len(failed_final)} baris, "
              f"daftar review: {review_path}")
         if str(globals().get("TRANSLATE_ON_ERR", "continue")).lower() == "raise":
@@ -816,6 +878,9 @@ def translate_episode(vid_path, i=None, total=None, bar=None):
 translate_episode_v3 = translate_episode
 
 
+if MAX_EPISODES != 0 and callable(globals().get("ensure_series_on_progress")):
+    ensure_series_on_progress("translate")
+
 t_tr0 = time.time()
 FAILED_EPISODES = []
 videos = list_episode_videos(EPISODES_DIR, MAX_EPISODES)
@@ -827,13 +892,34 @@ dlog(f"[tr] {len(videos)} episode (maks {MAX_EPISODES}) | mode={globals().get('T
 
 _n_tr_proc = 0
 _n_tr_skip = 0
-_tr_bar = tqdm(videos, desc="[tr]", total=len(videos))
-for i, vid_path in enumerate(_tr_bar, 1):
-    _tr_bar.set_postfix_str(os.path.basename(vid_path))
-    if translate_episode(vid_path, i, len(videos), bar=_tr_bar):
-        _n_tr_proc += 1
-    else:
-        _n_tr_skip += 1
+_n_tr_workers = max(1, int(globals().get("TRANSLATE_WORKERS", 1) or 1))
+_tr_bar = tqdm(total=len(videos), desc="[tr]")
+if _n_tr_workers <= 1 or len(videos) <= 1:
+    for i, vid_path in enumerate(videos, 1):
+        _tr_bar.set_postfix_str(os.path.basename(vid_path))
+        if translate_episode(vid_path, i, len(videos), bar=_tr_bar):
+            _n_tr_proc += 1
+        else:
+            _n_tr_skip += 1
+        _tr_bar.update(1)
+else:
+    dlog(f"[tr] mode paralel {_n_tr_workers} worker")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=_n_tr_workers) as _tr_ex:
+        _tr_futs = {
+            _tr_ex.submit(translate_episode, vp, idx, len(videos), None): os.path.basename(vp)
+            for idx, vp in enumerate(videos, 1)
+        }
+        for _fut in concurrent.futures.as_completed(_tr_futs):
+            _vp_nm = _tr_futs[_fut]
+            _ok = _fut.result()
+            _tr_bar.update(1)
+            if _ok:
+                _n_tr_proc += 1
+                _tr_bar.set_postfix_str(f"{_vp_nm} OK")
+            else:
+                _n_tr_skip += 1
+                _tr_bar.set_postfix_str(f"{_vp_nm} skip")
+_tr_bar.close()
 
 _dt_tr = time.time() - t_tr0
 if "STAGE_TIMES" in globals():
