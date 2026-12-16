@@ -35,7 +35,7 @@ def run_ffmpeg(cmd, dur, tag, bar=None, stem=""):
             _elapsed = time.time() - t0
             dlog(f"  [{tag}] {_pct}% posisi video ({_elapsed:.1f}s berlalu)")
             if bar is not None:
-                bar.set_postfix_str(f"{stem} {_pct}% {sec:.1f}s")
+                bar.set_postfix_str(f"{stem} {_pct}% {sec:.1f}s", refresh=False)
             nxt += step
     err = (p.stderr.read() or "").strip()
     p.wait()
@@ -294,7 +294,7 @@ def render_hardsub(vid_path, out_mp4, segs, vw, vh, mode=None, bar=None, stem=""
         _pr_tag = nv_preset if "nvenc" in enc[1] else "veryfast"
         dlog(f"  [render] enc={enc[1]} hwdec={_hw_tag} preset={_pr_tag}")
         if bar is not None:
-            bar.set_postfix_str(f"{stem} {enc[1]}")
+            bar.set_postfix_str(f"{stem} {enc[1]}", refresh=False)
         rc, err, t_enc = run_ffmpeg(full, dur, "render", bar=bar, stem=stem)
         if rc == 0 and os.path.exists(tmp_mp4) and os.path.getsize(tmp_mp4) > 0:
             if use_local_tmp:
@@ -305,7 +305,7 @@ def render_hardsub(vid_path, out_mp4, segs, vw, vh, mode=None, bar=None, stem=""
             dlog(f"  [render] ukuran output {out_mb:.1f} MB (source {src_mb:.1f} MB, {ratio:.1f}x)")
             dlog(f"  [render] OK {t_enc:.1f}s ({os.path.getsize(out_mp4) / 1048576:.1f} MB)")
             if bar is not None:
-                bar.set_postfix_str(f"{stem} OK {os.path.getsize(out_mp4) / 1048576:.1f} MB {t_enc:.1f}s")
+                bar.set_postfix_str(f"{stem} OK {os.path.getsize(out_mp4) / 1048576:.1f} MB {t_enc:.1f}s", refresh=False)
             return enc[1], t_enc
         dlog(f"  [render] {enc[1]} gagal: {err[-300:]}")
         if os.path.exists(tmp_mp4):
@@ -322,12 +322,12 @@ def render_episode(vid_path, i=None, total=None, bar=None, use_nvenc=None):
     if not os.path.exists(ep_json):
         dlog(f"[render] {tag}{stem}: skip (belum OCR)")
         if bar is not None:
-            bar.set_postfix_str(f"{stem} skip")
+            bar.set_postfix_str(f"{stem} skip", refresh=False)
         return None
     if os.path.exists(out_hard_mp4):
         dlog(f"[render] {tag}{stem}: skip (hardsub ada)")
         if bar is not None:
-            bar.set_postfix_str(f"{stem} skip")
+            bar.set_postfix_str(f"{stem} skip", refresh=False)
         return None
     with open(ep_json, encoding="utf-8") as f:
         payload = json.load(f)
@@ -336,7 +336,7 @@ def render_episode(vid_path, i=None, total=None, bar=None, use_nvenc=None):
     if has_missing_id and not os.path.exists(id_srt):
         dlog(f"[render] {tag}{stem}: skip (belum selesai translate)")
         if bar is not None:
-            bar.set_postfix_str(f"{stem} skip")
+            bar.set_postfix_str(f"{stem} skip", refresh=False)
         return None
     if globals().get("NAMECARD_MODE", "overlay") == "drop":
         segs, _n_cards = drop_name_cards(segs)
@@ -345,12 +345,12 @@ def render_episode(vid_path, i=None, total=None, bar=None, use_nvenc=None):
     dur, vw, vh = probe(vid_path)
     dlog(f"[render] {tag}{stem} | {dur:.1f}s {vw}x{vh} {len(segs)} segmen")
     if bar is not None:
-        bar.set_postfix_str(f"{stem} {dur:.0f}s")
+        bar.set_postfix_str(f"{stem} {dur:.0f}s", refresh=False)
     enc, t_render = render_hardsub(vid_path, out_hard_mp4, segs, vw, vh, bar=bar, stem=stem,
                                  dur=dur, use_nvenc=use_nvenc)
     dlog(f"[render] {tag}{stem}: OK enc={enc} {t_render:.1f}s")
     if bar is not None:
-        bar.set_postfix_str(f"{stem} OK {enc} {t_render:.1f}s")
+        bar.set_postfix_str(f"{stem} OK {enc} {t_render:.1f}s", refresh=False)
     return enc, t_render
 
 
@@ -363,7 +363,7 @@ def render_episodes(videos):
     if _n_rn_workers <= 1 or len(videos) <= 1:
         _rn_bar = tqdm(videos, desc="[render]", total=len(videos), mininterval=1.0)
         for i, vid_path in enumerate(_rn_bar, 1):
-            _rn_bar.set_postfix_str(os.path.basename(vid_path))
+            _rn_bar.set_postfix_str(os.path.basename(vid_path), refresh=False)
             if render_episode(vid_path, i, len(videos), bar=_rn_bar, use_nvenc=_use_nvenc_all) is not None:
                 _n_rn_proc += 1
             else:
@@ -382,10 +382,10 @@ def render_episodes(videos):
                 _rn_bar.update(1)
                 if _res is not None:
                     _n_rn_proc += 1
-                    _rn_bar.set_postfix_str(f"{_vp_name} OK {_res[0]} {_res[1]:.1f}s")
+                    _rn_bar.set_postfix_str(f"{_vp_name} OK {_res[0]} {_res[1]:.1f}s", refresh=False)
                 else:
                     _n_rn_skip += 1
-                    _rn_bar.set_postfix_str(f"{_vp_name} skip")
+                    _rn_bar.set_postfix_str(f"{_vp_name} skip", refresh=False)
         _rn_bar.close()
 
     _dt_rn = time.time() - t_all

@@ -292,3 +292,71 @@ def test_nb_runtime_run_batch_non_interactive():
     nb_runtime.run_batch(ns)
     assert callable(ns["run_batch_pipeline"])
     assert callable(ns["build_batch_ui"])
+
+
+def test_batch_tqdm_proxy_and_postfix_refresh_false(tmp_path):
+    import ast
+    import contextlib
+    import io
+    import tqdm as tqdm_mod
+
+    # 1. Every set_postfix_str(...) call in stage cells uses refresh=False
+    for fname in (
+        "cell_03_extract.py",
+        "cell_04_ocr.py",
+        "cell_05_whisper.py",
+        "cell_06_translate.py",
+        "cell_07_render.py",
+    ):
+        tree = ast.parse(open(os.path.join(SRC, fname), encoding="utf-8").read(), filename=fname)
+        calls = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "set_postfix_str"
+        ]
+        assert calls, f"no set_postfix_str in {fname}"
+        for call in calls:
+            kw_map = {kw.arg: kw.value for kw in call.keywords}
+            assert "refresh" in kw_map and isinstance(kw_map["refresh"], ast.Constant) and kw_map["refresh"].value is False, (
+                f"{fname}:{call.lineno} missing refresh=False"
+            )
+
+    # 2. _BatchTqdm captures events without writing \r to stderr and restores tqdm.tqdm
+    ns, _, _, _ = _setup_mock_series_env(tmp_path, names=("S1",))
+    orig_tqdm = tqdm_mod.tqdm
+    prog_events = []
+    status_events = []
+    err_buf = io.StringIO()
+
+    def runner_tqdm(target_ns, stg):
+        if stg == "ocr":
+            for ep in tqdm_mod.tqdm(["ep1", "ep2", "ep3"], desc="[ocr]", total=3, mininterval=0.0):
+                pass
+            bar = tqdm_mod.tqdm(total=2, desc="[tr]", mininterval=0.0)
+            bar.set_postfix_str("ep1 OK", refresh=False)
+            bar.update(1)
+            bar.set_postfix_str("ep2 OK", refresh=False)
+            bar.update(1)
+            bar.close()
+        if stg == "render":
+            _write_complete_artifacts(target_ns, include_render=True)
+
+    with contextlib.redirect_stderr(err_buf):
+        summary = run_batch_pipeline(
+            ns,
+            selection="ALL_ACTIVE",
+            order="series_first",
+            stages=["ocr", "render"],
+            stage_runner=runner_tqdm,
+            progress_cb=prog_events.append,
+            status_cb=status_events.append,
+        )
+
+    assert tqdm_mod.tqdm is orig_tqdm
+    assert summary["series"][0]["status"] == "DONE"
+    assert err_buf.getvalue() == ""
+    assert any(ev["desc"] == "[ocr]" and ev["n"] == 3 and ev["done"] is True for ev in prog_events)
+    assert any(ev["desc"] == "[tr]" and ev["n"] == 2 and ev["postfix"] == "ep2 OK" and ev["done"] is True for ev in prog_events)
+    assert [s["stage"] for s in status_events] == ["ocr", "render", "done"]
+

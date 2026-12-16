@@ -1,5 +1,7 @@
+import contextlib
 import json
 import os
+import threading
 import time
 
 if "list_episode_videos" not in globals():
@@ -236,6 +238,128 @@ def _print_batch_summary(summary):
         )
 
 
+class _BatchTqdm:
+    """In-place progress proxy replacing tqdm stderr output during Batch UI runs."""
+
+    def __init__(self, iterable=None, desc="", total=None, mininterval=1.0, on_progress=None, **_kw):
+        self._iterable = iterable
+        self.desc = str(desc or "")
+        if total is None and iterable is not None and hasattr(iterable, "__len__"):
+            try:
+                total = len(iterable)
+            except Exception:
+                total = None
+        self.total = int(total) if total is not None else 0
+        self.n = 0
+        self.postfix = ""
+        self._mininterval = max(0.5, float(mininterval or 0.5)) if mininterval is None or float(mininterval) > 0 else 0.0
+        self._on_progress = on_progress
+        self._t0 = time.monotonic()
+        self._last_emit = 0.0
+        self._closed = False
+        self._lock = threading.Lock()
+        self._emit(force=True, done=False)
+
+    def _emit(self, force=False, done=False):
+        cb = self._on_progress
+        if not callable(cb):
+            return
+        now = time.monotonic()
+        if not force and not done and self._mininterval > 0.0 and (now - self._last_emit) < self._mininterval:
+            return
+        self._last_emit = now
+        elapsed = max(0.0, now - self._t0)
+        rate = (self.n / elapsed) if (elapsed > 0.0 and self.n > 0) else 0.0
+        rem = max(0, self.total - self.n) if self.total > 0 else 0
+        eta = (rem / rate) if (rate > 0.0 and rem > 0) else 0.0
+        try:
+            cb({
+                "desc": self.desc,
+                "n": self.n,
+                "total": self.total,
+                "postfix": self.postfix,
+                "elapsed": elapsed,
+                "eta": eta,
+                "rate": rate,
+                "done": bool(done),
+            })
+        except Exception:
+            pass
+
+    def __iter__(self):
+        if self._iterable is None:
+            return iter(())
+        try:
+            for item in self._iterable:
+                yield item
+                self.update(1)
+        finally:
+            self.close()
+
+    def update(self, n=1):
+        with self._lock:
+            self.n += int(n or 0)
+            force = self.total > 0 and self.n >= self.total
+            self._emit(force=force, done=False)
+
+    def set_postfix_str(self, s="", refresh=False):
+        with self._lock:
+            self.postfix = str(s or "")
+            if refresh:
+                self._emit(force=False, done=False)
+
+    def close(self):
+        with self._lock:
+            if not self._closed:
+                self._closed = True
+                self._emit(force=True, done=True)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+
+@contextlib.contextmanager
+def _patch_tqdm_for_batch(ns, progress_cb):
+    if progress_cb is None:
+        yield
+        return
+    try:
+        import tqdm as _tqdm_mod
+    except Exception:
+        yield
+        return
+
+    orig_cls = _tqdm_mod.tqdm
+    had_ns_tqdm = "tqdm" in ns
+    orig_ns_tqdm = ns.get("tqdm")
+
+    def _make_bar(*args, **kwargs):
+        return _BatchTqdm(*args, on_progress=progress_cb, **kwargs)
+
+    _tqdm_mod.tqdm = _make_bar
+    if had_ns_tqdm:
+        ns["tqdm"] = _make_bar
+    try:
+        yield
+    finally:
+        _tqdm_mod.tqdm = orig_cls
+        if had_ns_tqdm:
+            ns["tqdm"] = orig_ns_tqdm
+        else:
+            ns.pop("tqdm", None)
+
+
+def _emit_status(status_cb, payload):
+    if callable(status_cb):
+        try:
+            status_cb(payload)
+        except Exception:
+            pass
+
+
 def run_batch_pipeline(
     ns,
     selection="ALL_ACTIVE",
@@ -247,6 +371,8 @@ def run_batch_pipeline(
     stage_runner=None,
     cleanup_fn=None,
     summary_path=None,
+    progress_cb=None,
+    status_cb=None,
 ):
     """Run selected Suba pipeline stages across multiple series sequentially."""
     if order not in BATCH_VALID_ORDERS:
@@ -344,79 +470,95 @@ def run_batch_pipeline(
     prev_non_interactive = ns.get("_BATCH_NON_INTERACTIVE", False)
     ns["_BATCH_NON_INTERACTIVE"] = True
     try:
-        if order == "series_first":
-            for idx, entry in enumerate(queue, 1):
-                rec = rec_by_key[entry["key"]]
-                t_s0 = time.time()
-                print(f"\n[batch {idx}/{len(queue)}] === Series: {entry['name']} ===", flush=True)
-                try:
-                    _prepare_series(entry)
-                    merge_checked = False
-                    merge_ok = True
-                    for stg in stage_list:
-                        if stg in ("merge_srt", "merge_vid") and not merge_checked:
-                            merge_checked = True
-                            merge_ok = _maybe_retry_and_gate_merge(entry, rec, stage_list)
-                            if "render" in stage_list:
-                                _maybe_clean_local(entry, rec)
-                        if stg == "merge_vid" and not merge_ok:
-                            continue
-                        stage_runner(ns, stg)
-                        rec["stages_done"].append(stg)
-                        if stg == "render" and "merge_srt" not in stage_list and "merge_vid" not in stage_list:
-                            _maybe_clean_local(entry, rec)
-                    if rec["status"] == "PENDING":
-                        rec["status"] = "DONE"
-                except Exception as exc:
-                    rec["status"] = "ERROR"
-                    rec["error"] = f"{type(exc).__name__}: {exc}"
-                    print(f"[batch] ERROR pada series '{entry['name']}': {rec['error']}", flush=True)
-                finally:
-                    rec["elapsed_s"] = round(time.time() - t_s0, 3)
-        else:
-            merge_gate = {}
-            failed_keys = set()
-            for stg in stage_list:
-                print(f"\n[batch] === Stage: {stg} ({len(queue)} series) ===", flush=True)
+        with _patch_tqdm_for_batch(ns, progress_cb):
+            if order == "series_first":
                 for idx, entry in enumerate(queue, 1):
-                    key = entry["key"]
-                    if key in failed_keys:
-                        continue
-                    rec = rec_by_key[key]
+                    rec = rec_by_key[entry["key"]]
                     t_s0 = time.time()
+                    print(f"\n[batch {idx}/{len(queue)}] === Series: {entry['name']} ===", flush=True)
                     try:
                         _prepare_series(entry)
-                        if stg in ("merge_srt", "merge_vid") and key not in merge_gate:
-                            merge_gate[key] = _maybe_retry_and_gate_merge(entry, rec, stage_list)
-                            if "render" in stage_list:
+                        merge_checked = False
+                        merge_ok = True
+                        for stg in stage_list:
+                            if stg in ("merge_srt", "merge_vid") and not merge_checked:
+                                merge_checked = True
+                                merge_ok = _maybe_retry_and_gate_merge(entry, rec, stage_list)
+                                if "render" in stage_list:
+                                    _maybe_clean_local(entry, rec)
+                            if stg == "merge_vid" and not merge_ok:
+                                continue
+                            _emit_status(status_cb, {
+                                "series_idx": idx,
+                                "series_total": len(queue),
+                                "series": entry["name"],
+                                "stage": stg,
+                                "order": order,
+                            })
+                            stage_runner(ns, stg)
+                            rec["stages_done"].append(stg)
+                            if stg == "render" and "merge_srt" not in stage_list and "merge_vid" not in stage_list:
                                 _maybe_clean_local(entry, rec)
-                        if stg == "merge_vid" and not merge_gate.get(key, True):
-                            continue
-                        print(f"[batch] [{stg}] ({idx}/{len(queue)}) {entry['name']}", flush=True)
-                        stage_runner(ns, stg)
-                        rec["stages_done"].append(stg)
-                        if stg == "render":
-                            rn_comp = check_series_completeness(
-                                ns,
-                                require_ocr=False,
-                                require_translate=False,
-                                require_render=True,
-                            )
-                            if rn_comp["ok"]:
-                                _maybe_clean_local(entry, rec)
+                        if rec["status"] == "PENDING":
+                            rec["status"] = "DONE"
                     except Exception as exc:
                         rec["status"] = "ERROR"
                         rec["error"] = f"{type(exc).__name__}: {exc}"
-                        failed_keys.add(key)
-                        print(f"[batch] ERROR pada series '{entry['name']}' ({stg}): {rec['error']}", flush=True)
+                        print(f"[batch] ERROR pada series '{entry['name']}': {rec['error']}", flush=True)
                     finally:
-                        rec["elapsed_s"] = round(rec["elapsed_s"] + (time.time() - t_s0), 3)
+                        rec["elapsed_s"] = round(time.time() - t_s0, 3)
+            else:
+                merge_gate = {}
+                failed_keys = set()
+                for stg in stage_list:
+                    print(f"\n[batch] === Stage: {stg} ({len(queue)} series) ===", flush=True)
+                    for idx, entry in enumerate(queue, 1):
+                        key = entry["key"]
+                        if key in failed_keys:
+                            continue
+                        rec = rec_by_key[key]
+                        t_s0 = time.time()
+                        try:
+                            _prepare_series(entry)
+                            if stg in ("merge_srt", "merge_vid") and key not in merge_gate:
+                                merge_gate[key] = _maybe_retry_and_gate_merge(entry, rec, stage_list)
+                                if "render" in stage_list:
+                                    _maybe_clean_local(entry, rec)
+                            if stg == "merge_vid" and not merge_gate.get(key, True):
+                                continue
+                            _emit_status(status_cb, {
+                                "series_idx": idx,
+                                "series_total": len(queue),
+                                "series": entry["name"],
+                                "stage": stg,
+                                "order": order,
+                            })
+                            print(f"[batch] [{stg}] ({idx}/{len(queue)}) {entry['name']}", flush=True)
+                            stage_runner(ns, stg)
+                            rec["stages_done"].append(stg)
+                            if stg == "render":
+                                rn_comp = check_series_completeness(
+                                    ns,
+                                    require_ocr=False,
+                                    require_translate=False,
+                                    require_render=True,
+                                )
+                                if rn_comp["ok"]:
+                                    _maybe_clean_local(entry, rec)
+                        except Exception as exc:
+                            rec["status"] = "ERROR"
+                            rec["error"] = f"{type(exc).__name__}: {exc}"
+                            failed_keys.add(key)
+                            print(f"[batch] ERROR pada series '{entry['name']}' ({stg}): {rec['error']}", flush=True)
+                        finally:
+                            rec["elapsed_s"] = round(rec["elapsed_s"] + (time.time() - t_s0), 3)
 
-            for rec in records:
-                if rec["status"] == "PENDING":
-                    rec["status"] = "DONE"
+                for rec in records:
+                    if rec["status"] == "PENDING":
+                        rec["status"] = "DONE"
     finally:
         ns["_BATCH_NON_INTERACTIVE"] = prev_non_interactive
+        _emit_status(status_cb, {"series_idx": len(queue), "series_total": len(queue), "series": "", "stage": "done", "order": order})
 
     clean_records = []
     for rec in records:

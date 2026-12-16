@@ -588,7 +588,7 @@ def _translate_segments_episode_mode(segs, bar=None, stem=""):
                 return
             dlog(f"  [tr] {len(still)} baris -> {label} (episode-context)")
             if bar is not None:
-                bar.set_postfix_str(f"{stem} {label} {len(still)} baris")
+                bar.set_postfix_str(f"{stem} {label} {len(still)} baris", refresh=False)
             cs = max(1, int(chunk_lim or ep_chunk_lim))
 
             def _call_slice(slice_items, ctx_lines):
@@ -755,7 +755,7 @@ def translate_segments(segs, bar=None, stem=""):
             return
         dlog(f"  [tr] {len(still)} baris -> {label}")
         if bar is not None:
-            bar.set_postfix_str(f"{stem} {label} {len(still)} baris")
+            bar.set_postfix_str(f"{stem} {label} {len(still)} baris", refresh=False)
         bisect_min = max(1, int(globals().get("TRANSLATE_BISECT_MIN", 25)))
         cs = max(1, int(chunk_size or TRANSLATE_CHUNK))
 
@@ -788,12 +788,12 @@ def translate_segments(segs, bar=None, stem=""):
             n_total += n_saved
             dlog(f"  [tr] {label} tersimpan {n_saved}/{len(chunk)} (sisa {len(_belum())})")
             if bar is not None:
-                bar.set_postfix_str(f"{stem} {label} {n_saved}/{len(chunk)}")
+                bar.set_postfix_str(f"{stem} {label} {n_saved}/{len(chunk)}", refresh=False)
         if n_total > 0:
             save_cache()
         dlog(f"  [tr] {label} total tersimpan {n_total}/{len(still)} (sisa {len(_belum())})")
         if bar is not None:
-            bar.set_postfix_str(f"{stem} {label} {n_total}/{len(still)}")
+            bar.set_postfix_str(f"{stem} {label} {n_total}/{len(still)}", refresh=False)
 
     if _belum():
         aktif = _available_translate_providers()
@@ -848,7 +848,7 @@ def translate_episode(vid_path, i=None, total=None, bar=None):
     if not os.path.exists(ep_json):
         dlog(f"[tr] {tag}{stem}: skip (belum OCR)")
         if bar is not None:
-            bar.set_postfix_str(f"{stem} skip")
+            bar.set_postfix_str(f"{stem} skip", refresh=False)
         return False
     with open(ep_json, encoding="utf-8") as f:
         payload = json.load(f)
@@ -885,7 +885,7 @@ def translate_episode(vid_path, i=None, total=None, bar=None):
             else:
                 dlog(f"[tr] {tag}{stem}: skip ({len(segs)} segmen sudah diterjemah)")
             if bar is not None:
-                bar.set_postfix_str(f"{stem} skip")
+                bar.set_postfix_str(f"{stem} skip", refresh=False)
             return True
         segs, failed_final = translate_segments(segs, bar=bar, stem=stem)
         payload["segments"] = segs
@@ -920,11 +920,11 @@ def translate_episode(vid_path, i=None, total=None, bar=None):
             except OSError:
                 pass
         if bar is not None:
-            bar.set_postfix_str(f"{stem} skip")
+            bar.set_postfix_str(f"{stem} skip", refresh=False)
         return True
     dlog(f"[tr] {tag}{stem}: {len(segs)} segmen, {missing} baru")
     if bar is not None:
-        bar.set_postfix_str(f"{stem} {missing} baru")
+        bar.set_postfix_str(f"{stem} {missing} baru", refresh=False)
     segs, failed_final = translate_segments(segs, bar=bar, stem=stem)
     payload["segments"] = segs
     if failed_final:
@@ -968,7 +968,7 @@ def translate_episode(vid_path, i=None, total=None, bar=None):
         write_json_atomic(os.path.join(PER_EP_DIR, f"{stem}_review_nonzh.json"),
                           {"episode": stem, "non_mandarin": _nonzh})
     if bar is not None:
-        bar.set_postfix_str(f"{stem} {len(segs)} segmen")
+        bar.set_postfix_str(f"{stem} {len(segs)} segmen", refresh=False)
     return True
 
 
@@ -993,7 +993,7 @@ _n_tr_workers = max(1, int(globals().get("TRANSLATE_WORKERS", 1) or 1))
 _tr_bar = tqdm(total=len(videos), desc="[tr]", mininterval=1.0)
 if _n_tr_workers <= 1 or len(videos) <= 1:
     for i, vid_path in enumerate(videos, 1):
-        _tr_bar.set_postfix_str(os.path.basename(vid_path))
+        _tr_bar.set_postfix_str(os.path.basename(vid_path), refresh=False)
         if translate_episode(vid_path, i, len(videos), bar=_tr_bar):
             _n_tr_proc += 1
         else:
@@ -1012,10 +1012,10 @@ else:
             _tr_bar.update(1)
             if _ok:
                 _n_tr_proc += 1
-                _tr_bar.set_postfix_str(f"{_vp_nm} OK")
+                _tr_bar.set_postfix_str(f"{_vp_nm} OK", refresh=False)
             else:
                 _n_tr_skip += 1
-                _tr_bar.set_postfix_str(f"{_vp_nm} skip")
+                _tr_bar.set_postfix_str(f"{_vp_nm} skip", refresh=False)
 _tr_bar.close()
 
 _dt_tr = time.time() - t_tr0

@@ -74,7 +74,30 @@ def build_batch_ui():
     btn_clear = widgets.Button(description="Kosongkan", layout=widgets.Layout(width="auto"))
     btn_sync = widgets.Button(description="Sync & Refresh", icon="refresh", layout=widgets.Layout(width="auto"))
     btn_run = widgets.Button(description="Jalankan Batch", button_style="success", icon="play", layout=widgets.Layout(width="180px"))
-    w_out = widgets.Output()
+    w_batch_status = widgets.HTML()
+    w_stage_bar = widgets.IntProgress(value=0, min=0, max=1, bar_style="info", layout=widgets.Layout(width="100%"))
+    w_stage_text = widgets.HTML()
+    w_prog_box = widgets.VBox(
+        [w_batch_status, w_stage_bar, w_stage_text],
+        layout=widgets.Layout(
+            width="100%",
+            padding="8px 10px",
+            border="1px solid rgba(128,128,128,0.25)",
+            border_radius="6px",
+            grid_gap="4px",
+            display="none",
+        ),
+    )
+    w_out = widgets.Output(
+        layout=widgets.Layout(
+            width="100%",
+            max_height="380px",
+            overflow_y="auto",
+            border="1px solid rgba(128,128,128,0.22)",
+            border_radius="6px",
+            padding="6px",
+        )
+    )
 
     def _valid_entries():
         return [e for e in (globals().get("_SERIES_ENTRIES") or []) if not e.get("conflict")]
@@ -119,6 +142,51 @@ def build_batch_ui():
         finally:
             btn_sync.disabled = False
 
+    def _fmt_eta(sec):
+        s = max(0, int(round(float(sec or 0.0))))
+        m, s = divmod(s, 60)
+        h, m = divmod(m, 60)
+        return f"{h:d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+    def _on_status(info):
+        import html as _html
+        stg = info.get("stage") or ""
+        if stg == "done":
+            w_batch_status.value = "<b>Batch selesai</b>"
+            w_stage_bar.bar_style = "success"
+            return
+        w_prog_box.layout.display = ""
+        w_stage_bar.bar_style = "info"
+        s_name = _html.escape(str(info.get("series") or ""))
+        w_batch_status.value = (
+            f"<b>[{info.get('series_idx', 0)}/{info.get('series_total', 0)}] {s_name}</b> "
+            f"&middot; stage: <code>{_html.escape(str(stg))}</code>"
+        )
+        w_stage_bar.value = 0
+        w_stage_bar.max = 1
+        w_stage_text.value = f"<span style='font-size:12px;opacity:0.85'>Mempersiapkan <code>{_html.escape(str(stg))}</code>...</span>"
+
+    def _on_progress(ev):
+        import html as _html
+        tot = int(ev.get("total") or 0)
+        cur = int(ev.get("n") or 0)
+        w_stage_bar.max = max(1, tot)
+        w_stage_bar.value = min(cur, w_stage_bar.max)
+        pct = int(round((100.0 * cur / tot))) if tot > 0 else 0
+        desc = _html.escape(str(ev.get("desc") or ""))
+        post = _html.escape(str(ev.get("postfix") or ""))
+        rate = float(ev.get("rate") or 0.0)
+        spd = f"{(1.0 / rate):.1f}s/ep" if 0.0 < rate < 1.0 else (f"{rate:.1f} ep/s" if rate >= 1.0 else "")
+        eta = _fmt_eta(ev.get("eta")) if (tot > cur and rate > 0.0) else ""
+        parts = [f"<b>{desc}</b> {cur}/{tot} ({pct}%)"]
+        if post:
+            parts.append(f"<code>{post}</code>")
+        if spd:
+            parts.append(spd)
+        if eta:
+            parts.append(f"ETA {eta}")
+        w_stage_text.value = "<span style='font-size:12px'>" + " &middot; ".join(parts) + "</span>"
+
     def _on_run(_b):
         btn_run.disabled = True
         w_out.clear_output()
@@ -132,6 +200,7 @@ def build_batch_ui():
                 if not picked_stages:
                     print("[batch] Pilih minimal 1 stage terlebih dahulu.", flush=True)
                     return
+                w_prog_box.layout.display = ""
                 run_batch_pipeline(
                     globals(),
                     selection=sel,
@@ -140,6 +209,8 @@ def build_batch_ui():
                     auto_retry=bool(w_retry.value),
                     clean_local=bool(w_clean.value),
                     include_done=True,
+                    progress_cb=_on_progress,
+                    status_cb=_on_status,
                 )
         finally:
             btn_run.disabled = False
@@ -157,6 +228,7 @@ def build_batch_ui():
             widgets.HBox(list(stage_checks.values()), layout=widgets.Layout(flex_flow="row wrap", grid_gap="10px")),
             widgets.HBox([w_retry, w_clean], layout=widgets.Layout(flex_flow="row wrap", grid_gap="12px")),
             btn_run,
+            w_prog_box,
             w_out,
         ],
         layout=widgets.Layout(

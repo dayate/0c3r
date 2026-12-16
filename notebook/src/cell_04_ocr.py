@@ -553,7 +553,7 @@ def ocr_chunk_v3(vid_path, start, dur, out_json, bar=None, stem="", scan_overlay
          f"evals={n_eval} dedupe={n_dedupe} segmen={len(segs)} ocr={t_ocr:.1f}s "
          f"({ms_call:.0f}ms/call det={det_ms:.0f}ms rec={rec_ms:.0f}ms)")
     if bar is not None:
-        bar.set_postfix_str(f"{stem} chunk {start:.0f}s {len(segs)} segmen {t_ocr:.1f}s")
+        bar.set_postfix_str(f"{stem} chunk {start:.0f}s {len(segs)} segmen {t_ocr:.1f}s", refresh=False)
     return segs, t_ocr
 
 
@@ -601,7 +601,7 @@ def ocr_segments(vid_path, dur, bar=None, ep_index=None, roi_override=None, igno
         else:
             dlog(f"  [ocr] chunk {start:.0f} sudah ada, dilewati")
             if bar is not None:
-                bar.set_postfix_str(f"{stem} chunk {start:.0f}s skip")
+                bar.set_postfix_str(f"{stem} chunk {start:.0f}s skip", refresh=False)
             segs.extend(data.get("segments", []))
 
     segs.sort(key=lambda x: x["start"])
@@ -620,7 +620,7 @@ def ocr_episode(vid_path, i=None, total=None, bar=None):
             if _old.get("fingerprint") == fingerprint():
                 dlog(f"[ocr] {tag}{stem}: skip (json ada, config sama)")
                 if bar is not None:
-                    bar.set_postfix_str(f"{stem} skip")
+                    bar.set_postfix_str(f"{stem} skip", refresh=False)
                 return _old.get("segments", []), _old.get("duration", 0.0), \
                     _old.get("width", 0), _old.get("height", 0)
             dlog(f"[ocr] {tag}{stem}: config berubah, ulang OCR")
@@ -632,7 +632,7 @@ def ocr_episode(vid_path, i=None, total=None, bar=None):
     dur, vw, vh = probe(vid_path)
     dlog(f"[ocr] {tag}{stem} | {dur:.1f}s {vw}x{vh}")
     if bar is not None:
-        bar.set_postfix_str(f"{stem} {dur:.0f}s")
+        bar.set_postfix_str(f"{stem} {dur:.0f}s", refresh=False)
     segs, totals = ocr_segments(vid_path, dur, bar=bar, ep_index=i)
     segs, trk_info = classify_episode_tracks(
         segs,
@@ -677,7 +677,7 @@ def ocr_episode(vid_path, i=None, total=None, bar=None):
          f"secondary={_cnt.get('secondary', 0)} namecard={_cnt.get('namecard', 0)} "
          f"bg_drop={trk_info['dropped_bg']}) | ocr={totals['ocr']:.1f}s")
     if bar is not None:
-        bar.set_postfix_str(f"{stem} {len(segs)} segmen {totals['ocr']:.1f}s")
+        bar.set_postfix_str(f"{stem} {len(segs)} segmen {totals['ocr']:.1f}s", refresh=False)
     return segs, dur, vw, vh
 
 
@@ -854,7 +854,7 @@ else:
     dlog(f"[ocr] {len(videos)} episode (maks {MAX_EPISODES})")
     _ocr_bar = tqdm(videos, desc="[ocr]", total=len(videos), mininterval=1.0)
     for i, vid_path in enumerate(_ocr_bar, 1):
-        _ocr_bar.set_postfix_str(os.path.basename(vid_path))
+        _ocr_bar.set_postfix_str(os.path.basename(vid_path), refresh=False)
         _segs, _d, _w, _h = ocr_episode(vid_path, i, len(videos), bar=_ocr_bar)
         _n_ocr_seg += len(_segs)
     _dt_ocr = time.time() - _t_ocr0

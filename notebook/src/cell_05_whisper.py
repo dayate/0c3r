@@ -463,7 +463,7 @@ def _transcribe_episode_asr(vid_path, stem, dur, tag="", bar=None):
             _max_asr = max((float(seg["end"]) - float(seg["start"])
                             for seg in whisper_segs), default=0.0)
             bar.set_postfix_str(f"{stem} chunk {start:.0f}s "
-                                f"{len(whisper_segs)} segmen ASR maks {_max_asr:.1f}s")
+                                f"{len(whisper_segs)} segmen ASR maks {_max_asr:.1f}s", refresh=False)
     whisper_segs.sort(key=lambda x: float(x["start"]))
     whisper_segs, _n_rep = drop_repeat_asr(whisper_segs)
     if _n_rep:
@@ -524,19 +524,19 @@ def whisper_episode(vid_path, i=None, total=None, bar=None):
         if not os.path.exists(ep_json):
             dlog(f"[whisper] {tag}{stem}: skip (belum OCR)")
             if bar is not None:
-                bar.set_postfix_str(f"{stem} skip")
+                bar.set_postfix_str(f"{stem} skip", refresh=False)
             return False
         with open(ep_json, encoding="utf-8") as f:
             payload = json.load(f)
         if payload.get("whisper_applied") and payload.get("whisper_fingerprint") == _whisper_fingerprint():
             dlog(f"[whisper] {tag}{stem}: skip (fusi sudah ada)")
             if bar is not None:
-                bar.set_postfix_str(f"{stem} skip")
+                bar.set_postfix_str(f"{stem} skip", refresh=False)
             return False
         ocr_segs = payload.get("segments", [])
         dlog(f"[whisper] {tag}{stem} | {dur:.1f}s {len(ocr_segs)} segmen OCR")
         if bar is not None:
-            bar.set_postfix_str(f"{stem} {dur:.0f}s {len(ocr_segs)} segmen")
+            bar.set_postfix_str(f"{stem} {dur:.0f}s {len(ocr_segs)} segmen", refresh=False)
         whisper_segs, fp = _transcribe_episode_asr(vid_path, stem, dur, tag, bar=bar)
 
     _t_fusi0 = time.time()
@@ -591,7 +591,7 @@ def whisper_episode(vid_path, i=None, total=None, bar=None):
          f"ocr-only {stats['ocr_only']}, rescan={rstats['rescanned']} kali {_dt_rs:.1f}s")
     if bar is not None:
         bar.set_postfix_str(f"{stem} timing {stats['timing_fixed']} "
-                            f"asr-only {stats['whisper_only']}")
+                            f"asr-only {stats['whisper_only']}", refresh=False)
     return True
 
 
@@ -607,7 +607,7 @@ if globals().get("WHISPER_ENABLED", False):
     _n_wh_skip = 0
     _wh_bar = tqdm(videos, desc="[whisper]", total=len(videos), mininterval=1.0)
     for i, vid_path in enumerate(_wh_bar, 1):
-        _wh_bar.set_postfix_str(os.path.basename(vid_path))
+        _wh_bar.set_postfix_str(os.path.basename(vid_path), refresh=False)
         if whisper_episode(vid_path, i, len(videos), bar=_wh_bar):
             _n_wh_proc += 1
         else:

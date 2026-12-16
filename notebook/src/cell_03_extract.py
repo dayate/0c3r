@@ -57,12 +57,12 @@ def extract_episode(vid_path, i=None, total=None, bar=None):
     if _extract_skip(stem):
         dlog(f"[extract] {tag}{stem}: skip (ocr+whisper ada, config sama)")
         if bar is not None:
-            bar.set_postfix_str(f"{stem} skip")
+            bar.set_postfix_str(f"{stem} skip", refresh=False)
         return vid_path, dur, vw, vh
     local_vid = copy_episode_to_local(vid_path)
     dlog(f"  [extract] {tag}{stem} | {dur:.1f}s {vw}x{vh}")
     if bar is not None:
-        bar.set_postfix_str(f"{stem} {dur:.0f}s {vw}x{vh}")
+        bar.set_postfix_str(f"{stem} {dur:.0f}s {vw}x{vh}", refresh=False)
     return local_vid, dur, vw, vh
 
 
@@ -100,7 +100,7 @@ dlog(f"[extract] {len(videos)} episode (maks {MAX_EPISODES})")
 _t_ext0 = time.time()
 _ext_bar = tqdm(videos, desc="[extract]", total=len(videos), mininterval=1.0)
 for i, vid_path in enumerate(_ext_bar, 1):
-    _ext_bar.set_postfix_str(os.path.basename(vid_path))
+    _ext_bar.set_postfix_str(os.path.basename(vid_path), refresh=False)
     extract_episode(vid_path, i, len(videos), bar=_ext_bar)
 
 _dt_ext = time.time() - _t_ext0
