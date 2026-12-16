@@ -9,7 +9,7 @@ import time
 import wave
 from concurrent.futures import ThreadPoolExecutor
 
-from tqdm.auto import tqdm
+from tqdm import tqdm
 
 if "dlog" not in globals():
     def dlog(msg):
@@ -605,7 +605,7 @@ if globals().get("WHISPER_ENABLED", False):
     _rs0 = float(_st_ref.get("rescan", 0.0)) if _st_ref is not None else 0.0
     _n_wh_proc = 0
     _n_wh_skip = 0
-    _wh_bar = tqdm(videos, desc="[whisper]", total=len(videos))
+    _wh_bar = tqdm(videos, desc="[whisper]", total=len(videos), mininterval=1.0)
     for i, vid_path in enumerate(_wh_bar, 1):
         _wh_bar.set_postfix_str(os.path.basename(vid_path))
         if whisper_episode(vid_path, i, len(videos), bar=_wh_bar):
@@ -623,7 +623,7 @@ elif globals().get("ENABLE_FUNASR_VERIFY", False):
     _n_fa_proc = 0
     _n_fa_skip = 0
     _t_fa0 = time.time()
-    _fa_bar = tqdm(videos, desc="[funasr]", total=len(videos))
+    _fa_bar = tqdm(videos, desc="[funasr]", total=len(videos), mininterval=1.0)
     for vid_path in _fa_bar:
         stem = os.path.splitext(os.path.basename(vid_path))[0]
         ep_json = os.path.join(PER_EP_DIR, f"{stem}_ocr.json")

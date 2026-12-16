@@ -1,6 +1,6 @@
 import concurrent.futures, glob, json, os, re, threading, time, urllib.error, urllib.request
 
-from tqdm.auto import tqdm
+from tqdm import tqdm
 
 if "dlog" not in globals():
     def dlog(msg):
@@ -618,31 +618,35 @@ def translate_segments(segs, bar=None, stem=""):
     def _simpan(chunk, out, prov):
         n = 0
         need_votes = 1 if active_providers <= 1 else 2
-        for zh, id_ in zip(chunk, out):
-            if is_llm_meta_comment(id_):
-                continue
-            if is_drop_translation(id_):
-                if _can_drop_zh(zh):
-                    ck = _cache_key(zh)
-                    _cache[ck] = "__DROP__"
-                    stats[prov] = stats.get(prov, 0) + 1
-                    _cache_prov[ck] = prov
-                    n += 1
-                else:
-                    voters = drop_votes.setdefault(zh, set())
-                    voters.add(prov)
-                    if len(voters) >= need_votes:
+        import contextlib
+        _lock = globals().get("_CACHE_LOCK")
+        _cm = _lock if _lock is not None else contextlib.nullcontext()
+        with _cm:
+            for zh, id_ in zip(chunk, out):
+                if is_llm_meta_comment(id_):
+                    continue
+                if is_drop_translation(id_):
+                    if _can_drop_zh(zh):
                         ck = _cache_key(zh)
-                        _cache[ck] = "__DROP_CONFIRMED__"
+                        _cache[ck] = "__DROP__"
                         stats[prov] = stats.get(prov, 0) + 1
                         _cache_prov[ck] = prov
                         n += 1
-            elif id_ and id_ != zh and not has_mandarin(id_):
-                ck = _cache_key(zh)
-                _cache[ck] = id_
-                stats[prov] = stats.get(prov, 0) + 1
-                _cache_prov[ck] = prov
-                n += 1
+                    else:
+                        voters = drop_votes.setdefault(zh, set())
+                        voters.add(prov)
+                        if len(voters) >= need_votes:
+                            ck = _cache_key(zh)
+                            _cache[ck] = "__DROP_CONFIRMED__"
+                            stats[prov] = stats.get(prov, 0) + 1
+                            _cache_prov[ck] = prov
+                            n += 1
+                elif id_ and id_ != zh and not has_mandarin(id_):
+                    ck = _cache_key(zh)
+                    _cache[ck] = id_
+                    stats[prov] = stats.get(prov, 0) + 1
+                    _cache_prov[ck] = prov
+                    n += 1
         return n
 
     def _belum():
@@ -676,7 +680,6 @@ def translate_segments(segs, bar=None, stem=""):
                          f"tolak batch {len(chunk)} baris")
                 else:
                     n_saved = _simpan(chunk, out, label)
-                    save_cache()
                     return n_saved
             if down_key and is_down(down_key):
                 return 0
@@ -694,6 +697,8 @@ def translate_segments(segs, bar=None, stem=""):
             dlog(f"  [tr] {label} tersimpan {n_saved}/{len(chunk)} (sisa {len(_belum())})")
             if bar is not None:
                 bar.set_postfix_str(f"{stem} {label} {n_saved}/{len(chunk)}")
+        if n_total > 0:
+            save_cache()
         dlog(f"  [tr] {label} total tersimpan {n_total}/{len(still)} (sisa {len(_belum())})")
         if bar is not None:
             bar.set_postfix_str(f"{stem} {label} {n_total}/{len(still)}")
@@ -893,7 +898,7 @@ dlog(f"[tr] {len(videos)} episode (maks {MAX_EPISODES}) | mode={globals().get('T
 _n_tr_proc = 0
 _n_tr_skip = 0
 _n_tr_workers = max(1, int(globals().get("TRANSLATE_WORKERS", 1) or 1))
-_tr_bar = tqdm(total=len(videos), desc="[tr]")
+_tr_bar = tqdm(total=len(videos), desc="[tr]", mininterval=1.0)
 if _n_tr_workers <= 1 or len(videos) <= 1:
     for i, vid_path in enumerate(videos, 1):
         _tr_bar.set_postfix_str(os.path.basename(vid_path))

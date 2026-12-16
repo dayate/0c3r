@@ -1,6 +1,6 @@
 import glob, json, os, time
 
-from tqdm.auto import tqdm
+from tqdm import tqdm
 
 if "dlog" not in globals():
     def dlog(msg):
@@ -103,7 +103,7 @@ def run_retry_failed(videos=None):
         if not callable(ocr_fn):
             raise RuntimeError("Fungsi ocr_episode belum dimuat — jalankan cell OCR dulu")
         dlog(f"[retry] OCR ulang {len(plan['ocr'])} episode gagal/hilang")
-        for idx, vp in enumerate(tqdm(plan["ocr"], desc="[retry-ocr]"), 1):
+        for idx, vp in enumerate(tqdm(plan["ocr"], desc="[retry-ocr]", mininterval=1.0), 1):
             ocr_fn(vp, idx, len(plan["ocr"]))
             done_ocr += 1
         plan = find_failed_episodes(
@@ -118,7 +118,7 @@ def run_retry_failed(videos=None):
         if not callable(tr_fn):
             raise RuntimeError("Fungsi translate_episode belum dimuat — jalankan cell Translate dulu")
         dlog(f"[retry] Translate ulang {len(plan['translate'])} episode gagal/belum lengkap")
-        for idx, vp in enumerate(tqdm(plan["translate"], desc="[retry-tr]"), 1):
+        for idx, vp in enumerate(tqdm(plan["translate"], desc="[retry-tr]", mininterval=1.0), 1):
             if tr_fn(vp, idx, len(plan["translate"])):
                 done_tr += 1
         plan = find_failed_episodes(
@@ -133,7 +133,7 @@ def run_retry_failed(videos=None):
         if not callable(rn_fn):
             raise RuntimeError("Fungsi render_episode belum dimuat — jalankan cell Render dulu")
         dlog(f"[retry] Render ulang {len(plan['render'])} episode belum lengkap")
-        for idx, vp in enumerate(tqdm(plan["render"], desc="[retry-render]"), 1):
+        for idx, vp in enumerate(tqdm(plan["render"], desc="[retry-render]", mininterval=1.0), 1):
             if rn_fn(vp, idx, len(plan["render"])) is not None:
                 done_rn += 1
 

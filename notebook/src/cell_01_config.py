@@ -12,8 +12,9 @@ DUANJU_ROOT = "/content/drive/MyDrive/duanju"
 EPISODES_DIR = "/content/drive/MyDrive/duanju/input"
 BASE_OUT_DIR = "/content/drive/MyDrive/duanju/output"
 AUTO_SYNC_SERIES = True
+# __USER_CONFIG_END__
 
-import hashlib, json, os, time
+import hashlib, json, os, threading, time
 
 # @include srt_utils.py
 # @include drama_context.py
@@ -713,8 +714,20 @@ def sync_active_series_done(stage_name=""):
             log_fn=globals().get("dlog") or print,
             target_names=[dn],
         )
-        globals()["_SERIES_ENTRIES"] = res.get("entries", [])
-        hit = next((e for e in _SERIES_ENTRIES if e["name"].lower() == dn.lower() or e["key"].lower() == dn.lower()), None)
+        _new_entries = res.get("entries", [])
+        if _new_entries:
+            _by_key = {
+                (e.get("key") or e.get("name") or "").lower(): e
+                for e in (globals().get("_SERIES_ENTRIES") or [])
+            }
+            for _ne in _new_entries:
+                _k = (_ne.get("key") or _ne.get("name") or "").lower()
+                if _k:
+                    _by_key[_k] = _ne
+            _merged_entries = list(_by_key.values())
+            _merged_entries.sort(key=lambda e: (STATUS_ORDER.get(e.get("status"), 9), (e.get("name") or "").lower()))
+            globals()["_SERIES_ENTRIES"] = _merged_entries
+        hit = next((e for e in _new_entries if e["name"].lower() == dn.lower() or e["key"].lower() == dn.lower()), None)
         if hit:
             want_out = hit["output_dir"] or os.path.join(out_root, "ON-PROGRESS", hit["name"])
             _set_active_series_paths(hit["name"], hit["input_dir"], want_out, create_out_dirs=bool(hit["output_dir"]))
@@ -866,15 +879,20 @@ def build_series_picker_ui():
     return box
 
 
+_CACHE_LOCK = threading.RLock()
+
+
 def save_cache():
-    tmp = CACHE_PATH + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(_cache, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, CACHE_PATH)
-    tmp = CACHE_PROV_PATH + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(_cache_prov, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, CACHE_PROV_PATH)
+    with _CACHE_LOCK:
+        _tid = f"{os.getpid()}.{threading.get_ident()}"
+        tmp = f"{CACHE_PATH}.{_tid}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(_cache, f, ensure_ascii=False, separators=(",", ":"))
+        os.replace(tmp, CACHE_PATH)
+        tmp = f"{CACHE_PROV_PATH}.{_tid}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(_cache_prov, f, ensure_ascii=False, separators=(",", ":"))
+        os.replace(tmp, CACHE_PROV_PATH)
 
 _picker_ui_cfg = None
 _in_root_cfg, _out_root_cfg, _kag_cfg = _get_series_roots()

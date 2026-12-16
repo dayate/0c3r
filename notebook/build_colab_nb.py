@@ -11,6 +11,9 @@ REPO = os.path.dirname(HERE)
 SRC = os.path.join(HERE, "src")
 SHARED = os.path.join(SRC, "shared")
 INCLUDE_RE = re.compile(r"^# @include (\S+)\s*$", re.MULTILINE)
+DEFAULT_REPO_URL = "https://github.com/dayate/0c3r.git"
+DEFAULT_BRANCH = "main"
+USER_CONFIG_MARKER = "# __USER_CONFIG_END__"
 
 
 def expand_includes(text, shared_dir=SHARED):
@@ -73,6 +76,43 @@ def load_profiles():
     return out
 
 
+def _repo_sync_snippet(repo_dir):
+    return (
+        f'SUBA_REPO_URL = "{DEFAULT_REPO_URL}"\n'
+        f'SUBA_BRANCH = "{DEFAULT_BRANCH}"\n'
+        f'SUBA_REPO_DIR = "{repo_dir}"\n\n'
+        "import os, subprocess, sys\n"
+        'if os.path.isdir(os.path.join(SUBA_REPO_DIR, ".git")):\n'
+        '    subprocess.run(["git", "-C", SUBA_REPO_DIR, "fetch", "--depth", "1", "origin", SUBA_BRANCH], check=True)\n'
+        '    subprocess.run(["git", "-C", SUBA_REPO_DIR, "reset", "--hard", "FETCH_HEAD"], check=True)\n'
+        "else:\n"
+        '    subprocess.run(["git", "clone", "--depth", "1", "--branch", SUBA_BRANCH, SUBA_REPO_URL, SUBA_REPO_DIR], check=True)\n'
+        '_rev = subprocess.check_output(["git", "-C", SUBA_REPO_DIR, "rev-parse", "--short", "HEAD"], text=True).strip()\n'
+        'os.environ["SUBA_REPO_DIR"] = SUBA_REPO_DIR\n'
+        '_suba_src = os.path.join(SUBA_REPO_DIR, "notebook", "src")\n'
+        "if _suba_src not in sys.path:\n"
+        "    sys.path.insert(0, _suba_src)\n"
+        'print(f"[setup] repo Suba siap di {SUBA_REPO_DIR} ({SUBA_BRANCH}@{_rev})", flush=True)'
+    )
+
+
+def _bootstrap_src_lines(default_repo_dir):
+    return (
+        "import os, sys\n"
+        f'_suba_root = os.environ.get("SUBA_REPO_DIR") or ("{default_repo_dir}" if os.path.isdir("{default_repo_dir}/notebook/src") else os.getcwd())\n'
+        '_suba_src = os.path.join(_suba_root, "notebook", "src")\n'
+        "if _suba_src not in sys.path:\n"
+        "    sys.path.insert(0, _suba_src)"
+    )
+
+
+def _thin_stage_cell(stage_name, default_repo_dir):
+    return (
+        _bootstrap_src_lines(default_repo_dir)
+        + f'\nfrom nb_runtime import run_stage\nrun_stage(globals(), "{stage_name}")'
+    )
+
+
 def main():
     ap = argparse.ArgumentParser(description="Build notebook Suba")
     ap.add_argument("--profile", choices=("colab", "kaggle"), default="colab",
@@ -89,14 +129,19 @@ def main():
                 else "kaggle-suba-hardsub-v3.ipynb")
     out = args.out or os.path.join(HERE, out_name)
 
-    profiles_src = (
-        "PROFILES = " + pprint.pformat(profiles, indent=1, width=100, sort_dicts=False)
-    )
+    default_repo_dir = "/content/Suba" if args.profile == "colab" else "/kaggle/working/Suba"
+    raw_cfg = read(os.path.join(SRC, "cell_01_config.py"))
+    if USER_CONFIG_MARKER not in raw_cfg:
+        raise SystemExit(f"Marker {USER_CONFIG_MARKER} tidak ditemukan di cell_01_config.py")
+    user_cfg_block = raw_cfg.split(USER_CONFIG_MARKER, 1)[0].strip()
 
-    config = code("cell_01_config.py")
-    config = config.replace('PROFILE = "colab"  # __PROFILE_NAME__',
-                            f'PROFILE = "{args.profile}"')
-    config = config.replace("PROFILES = {}  # __PROFILES_JSON__", profiles_src)
+    config = (
+        user_cfg_block
+        + "\n\n"
+        + _bootstrap_src_lines(default_repo_dir)
+        + "\nfrom nb_runtime import run_config\n"
+        + f'run_config(globals(), profile="{args.profile}")'
+    )
 
     if prof.get("mount_drive"):
         setup_md = "## 1 — Setup Runtime (Mount Drive & Install Dependensi, 1x per sesi)"
@@ -104,7 +149,9 @@ def main():
             "from google.colab import drive\n"
             "drive.mount('/content/drive')\n"
             "print('Google Drive berhasil di-mount!')\n\n"
-            + code("cell_00a_install.py")
+            + _repo_sync_snippet(default_repo_dir)
+            + "\n\n"
+            + read(os.path.join(SRC, "cell_00a_install.py"))
         )
     else:
         setup_md = (
@@ -117,45 +164,11 @@ def main():
             "- Nyalakan **Internet On** (Settings) supaya API translate/LLM bisa dijangkau\n"
             "  dan 2x T4 bisa memproses OCR cepat V3 secara paralel."
         )
-        setup_code = code("cell_00b_install_kaggle.py")
-
-    ocr_pipeline_code = combine_cells(
-        [
-            "cell_01b_validate.py",
-            "cell_01c_debug_log.py",
-            "cell_02_preflight.py",
-            "cell_03_extract.py",
-            "cell_04_ocr.py",
-            "cell_05_whisper.py",
-        ],
-        after_cell={"cell_02_preflight.py": "preflight(min_free_gb=5)"},
-    )
-    translate_code = combine_cells(
-        [
-            "cell_01b_validate.py",
-            "cell_01c_debug_log.py",
-            "cell_06_translate.py",
-        ]
-    )
-    render_code = combine_cells(
-        [
-            "cell_01b_validate.py",
-            "cell_07_render.py",
-        ]
-    )
-    retry_code = combine_cells(
-        [
-            "cell_01b_validate.py",
-            "cell_01c_debug_log.py",
-            "cell_07b_retry_failed.py",
-        ]
-    )
-    merge_srt_code = combine_cells(
-        [
-            "cell_01b_validate.py",
-            "cell_08_merge_srt.py",
-        ]
-    )
+        setup_code = (
+            _repo_sync_snippet(default_repo_dir)
+            + "\n\n"
+            + read(os.path.join(SRC, "cell_00b_install_kaggle.py"))
+        )
 
     cells = [
         c(code("cell_00_intro.md").replace("(Colab GPU)", "(Kaggle GPU)")
@@ -165,19 +178,19 @@ def main():
         c("## 2 — Konfigurasi Drama (Edit Baris Atas)", "md"),
         c(config),
         c("## 3 — Kalibrasi Konteks & ROI (Cek Preview & Pinyin)", "md"),
-        c(code("cell_02c_calibrate.py")),
+        c(_thin_stage_cell("calibrate", default_repo_dir)),
         c("## 4 — Extract & OCR Cepat V3 (+ Whisper/FunASR Opsional)", "md"),
-        c(ocr_pipeline_code),
+        c(_thin_stage_cell("ocr", default_repo_dir)),
         c("## 5 — Translate per Episode (Auto-Glossary → Gemini → Llama)", "md"),
-        c(translate_code),
+        c(_thin_stage_cell("translate", default_repo_dir)),
         c("## 6 — Render Hardsub Video", "md"),
-        c(render_code),
+        c(_thin_stage_cell("render", default_repo_dir)),
         c("## 7 — Retry Episode Gagal / Belum Lengkap (Opsional)", "md"),
-        c(retry_code),
+        c(_thin_stage_cell("retry", default_repo_dir)),
         c("## 8 — Merge Seluruh Subtitle (.SRT) Lengkap", "md"),
-        c(merge_srt_code),
+        c(_thin_stage_cell("merge_srt", default_repo_dir)),
         c("## 9 — Merge Seluruh Video Hardsub Jadi 1 File Utuh (Opsional)", "md"),
-        c(code("cell_09_merge_vid.py")),
+        c(_thin_stage_cell("merge_vid", default_repo_dir)),
     ]
 
     nb = {

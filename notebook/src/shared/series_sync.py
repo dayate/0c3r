@@ -30,11 +30,8 @@ def _has_direct_video_files(directory):
     return False
 
 
-def _has_incomplete_tr_json(ep_json):
-    try:
-        with open(ep_json, encoding="utf-8") as f:
-            payload = json.load(f)
-    except Exception:
+def _payload_has_incomplete_tr(payload):
+    if not isinstance(payload, dict):
         return True
     for seg in payload.get("segments", []):
         if seg.get("drop"):
@@ -43,6 +40,37 @@ def _has_incomplete_tr_json(ep_json):
         if zh and not (seg.get("text_id") or "").strip():
             return True
     return False
+
+
+def _has_incomplete_tr_json(ep_json):
+    try:
+        with open(ep_json, encoding="utf-8") as f:
+            payload = json.load(f)
+    except Exception:
+        return True
+    return _payload_has_incomplete_tr(payload)
+
+
+def _scan_dir_files(directory):
+    all_names = set()
+    nonempty_names = set()
+    if not directory or not os.path.isdir(directory):
+        return all_names, nonempty_names
+    try:
+        with os.scandir(directory) as it:
+            for entry in it:
+                try:
+                    if not entry.is_file():
+                        continue
+                    name = entry.name
+                    all_names.add(name)
+                    if entry.stat().st_size > 0:
+                        nonempty_names.add(name)
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return all_names, nonempty_names
 
 
 def _nonempty_file(path):
@@ -94,7 +122,7 @@ def _output_has_work_artifacts(out_dir):
     return False
 
 
-def inspect_series_progress(input_dir, output_dir, videos=None):
+def inspect_series_progress(input_dir, output_dir, videos=None, fast_done=False):
     vids = list(videos) if videos is not None else (
         list_episode_videos(input_dir, max_episodes=None) if input_dir and os.path.isdir(input_dir) else []
     )
@@ -118,35 +146,60 @@ def inspect_series_progress(input_dir, output_dir, videos=None):
     hard_dir = os.path.join(output_dir, "episodes_hardsub_id")
     merged_dir = os.path.join(output_dir, "merged")
 
-    ocr_done = tr_done = render_done = review_count = 0
-    for vp in vids:
-        stem = os.path.splitext(os.path.basename(vp))[0]
-        ep_json = os.path.join(per_ep, f"{stem}_ocr.json")
-        id_srt = os.path.join(per_ep, f"{stem}_id.srt")
-        rev_json = os.path.join(per_ep, f"{stem}_review.json")
-        hard_mp4 = os.path.join(hard_dir, f"{stem}_id_hardsub.mp4")
+    per_ep_all, per_ep_nonempty = _scan_dir_files(per_ep)
+    _, hard_nonempty = _scan_dir_files(hard_dir)
+    _, merged_nonempty = _scan_dir_files(merged_dir)
 
-        ocr_ok = _nonempty_file(ep_json)
+    merged_srt = "merged_all_id.srt" in merged_nonempty
+    merged_video = "merged_all_episodes_id_hardsub.mp4" in merged_nonempty
+
+    stems = [os.path.splitext(os.path.basename(vp))[0] for vp in vids]
+    if fast_done and total_eps > 0 and merged_srt and merged_video:
+        if all(
+            f"{stem}_ocr.json" in per_ep_nonempty
+            and f"{stem}_id.srt" in per_ep_nonempty
+            and f"{stem}_id_hardsub.mp4" in hard_nonempty
+            and f"{stem}_review.json" not in per_ep_all
+            for stem in stems
+        ):
+            return {
+                "status": "DONE",
+                "total_eps": total_eps,
+                "ocr_done": total_eps,
+                "tr_done": total_eps,
+                "render_done": total_eps,
+                "review_count": 0,
+                "merged_srt": True,
+                "merged_video": True,
+                "has_artifacts": True,
+            }
+
+    ocr_done = tr_done = render_done = review_count = 0
+    for stem in stems:
+        ep_json_name = f"{stem}_ocr.json"
+        id_srt_name = f"{stem}_id.srt"
+        rev_json_name = f"{stem}_review.json"
+        hard_mp4_name = f"{stem}_id_hardsub.mp4"
+
+        payload = None
+        ocr_ok = ep_json_name in per_ep_nonempty
         if ocr_ok:
             try:
-                with open(ep_json, encoding="utf-8") as f:
-                    json.load(f)
+                with open(os.path.join(per_ep, ep_json_name), encoding="utf-8") as f:
+                    payload = json.load(f)
             except Exception:
                 ocr_ok = False
         if ocr_ok:
             ocr_done += 1
 
-        has_rev = os.path.exists(rev_json)
+        has_rev = rev_json_name in per_ep_all
         if has_rev:
             review_count += 1
-        if ocr_ok and not has_rev and _nonempty_file(id_srt) and not _has_incomplete_tr_json(ep_json):
+        if ocr_ok and not has_rev and (id_srt_name in per_ep_nonempty) and not _payload_has_incomplete_tr(payload):
             tr_done += 1
 
-        if _nonempty_file(hard_mp4):
+        if hard_mp4_name in hard_nonempty:
             render_done += 1
-
-    merged_srt = _nonempty_file(os.path.join(merged_dir, "merged_all_id.srt"))
-    merged_video = _nonempty_file(os.path.join(merged_dir, "merged_all_episodes_id_hardsub.mp4"))
 
     is_done = (
         total_eps > 0
@@ -360,8 +413,14 @@ def _find_input_series_entries(input_root, kaggle_mode=False):
     return raw
 
 
-def discover_series(input_root, output_root, kaggle_mode=False):
+def discover_series(input_root, output_root, kaggle_mode=False, target_names=None):
     in_entries = _find_input_series_entries(input_root, kaggle_mode=kaggle_mode)
+    if target_names:
+        targets = {str(t).lower() for t in target_names}
+        in_entries = [
+            e for e in in_entries
+            if e["name"].lower() in targets or e["key"].lower() in targets
+        ]
     out_root = resolve_existing_path(output_root)
     results = []
 
@@ -376,7 +435,10 @@ def discover_series(input_root, output_root, kaggle_mode=False):
             best_b, best_p = sorted(out_cands, key=lambda x: pri_o.get(x[0], 9))[0]
             out_bucket, out_dir = best_b, best_p
 
-        prog = inspect_series_progress(item["input_dir"], out_dir, videos=item["videos"])
+        is_done_bucket = (item.get("input_bucket") == "DONE" and out_bucket == "DONE")
+        prog = inspect_series_progress(
+            item["input_dir"], out_dir, videos=item["videos"], fast_done=is_done_bucket
+        )
         conflict = bool(item.get("input_conflict") or out_conflict)
         entry = {
             "name": name,
@@ -434,7 +496,7 @@ def sync_series_buckets(input_root, output_root, kaggle_mode=False,
         for b in OUTPUT_BUCKETS:
             os.makedirs(os.path.join(out_root, b), exist_ok=True)
 
-    entries = discover_series(in_root, out_root, kaggle_mode=kaggle_mode)
+    entries = discover_series(in_root, out_root, kaggle_mode=kaggle_mode, target_names=target_names)
     targets = {t.lower() for t in target_names} if target_names else None
     moved_input, moved_output, conflicts = [], [], []
 
@@ -473,7 +535,11 @@ def sync_series_buckets(input_root, output_root, kaggle_mode=False,
                         _log(f"[sync] output '{name}' gagal pindah ke {st} (target sudah ada), dilewati")
                         conflicts.append(name)
 
-    refreshed = discover_series(in_root, out_root, kaggle_mode=kaggle_mode)
+    refreshed = (
+        discover_series(in_root, out_root, kaggle_mode=kaggle_mode, target_names=target_names)
+        if (moved_input or moved_output)
+        else entries
+    )
     return {
         "entries": refreshed,
         "moved_input": moved_input,

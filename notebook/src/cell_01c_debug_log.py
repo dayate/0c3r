@@ -1,3 +1,4 @@
+import atexit
 import os
 import re
 import sys
@@ -6,6 +7,7 @@ import time
 
 _LOG_PATH = None
 _LOG_LOCK = threading.Lock()
+_ATEXIT_REGISTERED = False
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
@@ -19,26 +21,55 @@ def dlog(msg):
         _logf = getattr(sys.stdout, "_log", None)
         if _logf is None:
             return
+        clean = _strip_ansi(str(msg)) + "\n"
         with _LOG_LOCK:
-            _logf.write(_strip_ansi(str(msg)) + "\n")
-            _logf.flush()
+            _logf.write(clean)
+            _fi = float(getattr(sys.stdout, "_flush_interval", 0.0) or 0.0)
+            if _fi <= 0.0:
+                _logf.flush()
+            else:
+                _db = int(getattr(sys.stdout, "_dirty_bytes", 0)) + len(clean)
+                _now = time.monotonic()
+                _lf = float(getattr(sys.stdout, "_last_flush", 0.0))
+                if _db >= 8192 or (_now - _lf) >= _fi:
+                    _logf.flush()
+                    object.__setattr__(sys.stdout, "_dirty_bytes", 0)
+                    object.__setattr__(sys.stdout, "_last_flush", _now)
+                else:
+                    object.__setattr__(sys.stdout, "_dirty_bytes", _db)
     except Exception:
         pass
 
 
 class _TeeWriter:
 
-    def __init__(self, stream, log_file):
+    def __init__(self, stream, log_file, flush_interval=0.0):
         object.__setattr__(self, "_stream", stream)
         object.__setattr__(self, "_log", log_file)
         object.__setattr__(self, "_suba_debug_tee", True)
+        object.__setattr__(self, "_flush_interval", float(flush_interval or 0.0))
+        object.__setattr__(self, "_last_flush", time.monotonic())
+        object.__setattr__(self, "_dirty_bytes", 0)
 
     def write(self, s):
         self._stream.write(s)
         try:
+            clean = _strip_ansi(s)
             with _LOG_LOCK:
-                self._log.write(_strip_ansi(s))
-                self._log.flush()
+                self._log.write(clean)
+                fi = object.__getattribute__(self, "_flush_interval")
+                if fi <= 0.0:
+                    self._log.flush()
+                else:
+                    db = object.__getattribute__(self, "_dirty_bytes") + len(clean)
+                    now = time.monotonic()
+                    lf = object.__getattribute__(self, "_last_flush")
+                    if db >= 8192 or (now - lf) >= fi:
+                        self._log.flush()
+                        object.__setattr__(self, "_dirty_bytes", 0)
+                        object.__setattr__(self, "_last_flush", now)
+                    else:
+                        object.__setattr__(self, "_dirty_bytes", db)
         except Exception:
             pass
         return len(s)
@@ -49,7 +80,10 @@ class _TeeWriter:
         except Exception:
             pass
         try:
-            self._log.flush()
+            with _LOG_LOCK:
+                self._log.flush()
+                object.__setattr__(self, "_dirty_bytes", 0)
+                object.__setattr__(self, "_last_flush", time.monotonic())
         except Exception:
             pass
 
@@ -89,8 +123,13 @@ def _install_debug_log():
               "logging dimatikan, pipeline lanjut normal", flush=True)
         return None
     _LOG_PATH = path
-    sys.stdout = _TeeWriter(sys.stdout, logf)
-    sys.stderr = _TeeWriter(sys.stderr, logf)
+    _fi = 2.0 if os.path.abspath(path).replace("\\", "/").startswith("/content/drive/") else 0.0
+    sys.stdout = _TeeWriter(sys.stdout, logf, flush_interval=_fi)
+    sys.stderr = _TeeWriter(sys.stderr, logf, flush_interval=_fi)
+    global _ATEXIT_REGISTERED
+    if not _ATEXIT_REGISTERED:
+        atexit.register(stop_debug_log)
+        _ATEXIT_REGISTERED = True
     print(f"[debug-log] aktif, semua output direkam ke {path}", flush=True)
     return path
 

@@ -14,10 +14,28 @@ if "dlog" not in globals():
 # @include roi_probe.py
 
 _CALIB_ENGINE = None
+_CALIB_ENGINE_KEY = None
+
+
+def _local_sample_video(vp):
+    local_dir = globals().get("LOCAL_DIR")
+    if not local_dir or not vp or not os.path.isfile(vp):
+        return vp
+    try:
+        ep_dir = os.path.join(local_dir, "episodes")
+        os.makedirs(ep_dir, exist_ok=True)
+        dst = os.path.join(ep_dir, os.path.basename(vp))
+        if os.path.exists(dst) and os.path.getsize(dst) == os.path.getsize(vp):
+            return dst
+        import shutil
+        shutil.copyfile(vp, dst)
+        return dst
+    except OSError:
+        return vp
 
 
 def _calib_engine():
-    global _CALIB_ENGINE
+    global _CALIB_ENGINE, _CALIB_ENGINE_KEY
     eng_fn = globals().get("get_engine")
     if callable(eng_fn):
         return eng_fn()
@@ -65,6 +83,7 @@ def _calib_engine():
                 _h.setLevel(logging.ERROR)
             except Exception:
                 pass
+        _CALIB_ENGINE_KEY = (use_cuda, ver, float(globals().get("MIN_CONF", 0.55)))
     return _CALIB_ENGINE
 
 
@@ -77,8 +96,9 @@ if globals().get("AUTO_DRAMA_CONTEXT", True) and callable(globals().get("refresh
 
 _preview_jpg = ""
 if _calib_videos and globals().get("AUTO_PROBE_ROI", True):
+    _probe_vids = [_local_sample_video(v) for v in _calib_videos[:2]] + _calib_videos[2:]
     _cal_roi, _preview_jpg = auto_probe_roi(
-        _calib_videos,
+        _probe_vids,
         BASE_OUT_DIR,
         _calib_engine,
         min_conf=float(globals().get("MIN_CONF", 0.55)),
@@ -147,7 +167,8 @@ def build_roi_calibrator_ui(videos, init_roi, base_out_dir):
 
     def _get_meta(vp):
         if vp not in meta_cache:
-            d, vw, vh = probe_fn(vp)
+            src_vp = _local_sample_video(vp)
+            d, vw, vh = probe_fn(src_vp)
             meta_cache[vp] = (max(0.1, float(d or 0.0)), max(2, int(vw or 360)), max(2, int(vh or 640)))
         return meta_cache[vp]
 
@@ -155,11 +176,18 @@ def build_roi_calibrator_ui(videos, init_roi, base_out_dir):
         key = (vp, round(float(ts), 2))
         if key in frame_cache:
             return frame_cache[key]
-        _, rgb = render_roi_preview_bytes(vp, ts, vw, vh, WIDE_ROI, cached_rgb=None)
+        src_vp = _local_sample_video(vp)
+        _, rgb = render_roi_preview_bytes(src_vp, ts, vw, vh, WIDE_ROI, cached_rgb=None)
         if rgb is not None:
+            h_f, w_f = rgb.shape[:2]
+            if w_f > 420:
+                import numpy as _np_cal
+                from PIL import Image as _Im_cal
+                nh = max(2, int(round(h_f * (420.0 / float(w_f)))))
+                rgb = _np_cal.asarray(_Im_cal.fromarray(rgb).resize((420, nh), _Im_cal.BILINEAR))
             frame_cache[key] = rgb
             frame_order.append(key)
-            if len(frame_order) > 16:
+            if len(frame_order) > 6:
                 old = frame_order.pop(0)
                 frame_cache.pop(old, None)
         return rgb
@@ -288,7 +316,8 @@ def build_roi_calibrator_ui(videos, init_roi, base_out_dir):
             w_yr.value = [r[1], r[3]]
         finally:
             _updating[0] = False
-        _refresh_preview(save_lock=True, write_preview=True, note="ROI diperbarui & dikunci.")
+        globals()["ROI"] = r
+        _refresh_preview(save_lock=False, write_preview=False, note="Preview diperbarui — klik 'Kunci ROI' untuk simpan.")
 
     def _on_range_change(_change):
         if _updating[0]:
@@ -303,7 +332,8 @@ def build_roi_calibrator_ui(videos, init_roi, base_out_dir):
             w_x0.value, w_y0.value, w_x1.value, w_y1.value = r
         finally:
             _updating[0] = False
-        _refresh_preview(save_lock=True, write_preview=True, note="ROI diperbarui & dikunci.")
+        globals()["ROI"] = r
+        _refresh_preview(save_lock=False, write_preview=False, note="Preview diperbarui — klik 'Kunci ROI' untuk simpan.")
 
     def _on_ep_change(_change):
         if _updating[0]:

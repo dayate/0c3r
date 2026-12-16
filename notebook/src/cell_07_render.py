@@ -1,7 +1,7 @@
 import concurrent.futures, glob, json, os, shutil, subprocess, time
 import re as _re
 
-from tqdm.auto import tqdm
+from tqdm import tqdm
 
 if "dlog" not in globals():
     def dlog(msg):
@@ -361,7 +361,7 @@ def render_episodes(videos):
     _use_nvenc_all = has_nvenc()
     _n_rn_workers = max(1, int(globals().get("RENDER_WORKERS", 1) or 1))
     if _n_rn_workers <= 1 or len(videos) <= 1:
-        _rn_bar = tqdm(videos, desc="[render]", total=len(videos))
+        _rn_bar = tqdm(videos, desc="[render]", total=len(videos), mininterval=1.0)
         for i, vid_path in enumerate(_rn_bar, 1):
             _rn_bar.set_postfix_str(os.path.basename(vid_path))
             if render_episode(vid_path, i, len(videos), bar=_rn_bar, use_nvenc=_use_nvenc_all) is not None:
@@ -370,7 +370,7 @@ def render_episodes(videos):
                 _n_rn_skip += 1
     else:
         dlog(f"[render] mode paralel {_n_rn_workers} worker (nvenc={_use_nvenc_all})")
-        _rn_bar = tqdm(total=len(videos), desc=f"[render x{_n_rn_workers}]")
+        _rn_bar = tqdm(total=len(videos), desc=f"[render x{_n_rn_workers}]", mininterval=1.0)
         with concurrent.futures.ThreadPoolExecutor(max_workers=_n_rn_workers) as _rn_ex:
             _rn_futs = {
                 _rn_ex.submit(render_episode, vp, idx, len(videos), None, _use_nvenc_all): os.path.basename(vp)

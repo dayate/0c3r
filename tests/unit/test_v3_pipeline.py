@@ -1170,5 +1170,61 @@ def test_v35_tuneup_multikey_daily429_shift2names_markdown_and_noise(tmp_path, m
     assert is_latin_ocr_noise("Perfect") is False
 
 
+def test_colab_perf_log_throttle_engine_reuse_and_concurrent_save_cache(tmp_path, monkeypatch):
+    import sys
+    import threading
+
+    # 1. _TeeWriter flush_interval buffers writes until flush/stop_debug_log
+    dbg_src = expand_includes((SRC / "cell_01c_debug_log.py").read_text(encoding="utf-8"), SHARED)
+    dbg_dir = tmp_path / "dbg_throttle"
+    dbg_dir.mkdir()
+    ns_dbg = {"__name__": "__main__", "BASE_OUT_DIR": str(dbg_dir)}
+    orig_out, orig_err = sys.stdout, sys.stderr
+    try:
+        exec(compile(dbg_src, "dbg_throttle", "exec"), ns_dbg)
+        tee = ns_dbg["_TeeWriter"](orig_out, open(dbg_dir / "t.log", "w", encoding="utf-8"), flush_interval=60.0)
+        sys.stdout = tee
+        print("buffered line", end="\n")
+        assert tee._dirty_bytes > 0
+        tee.flush()
+        assert tee._dirty_bytes == 0
+        tee._log.close()
+        ns_dbg["stop_debug_log"]()
+    finally:
+        sys.stdout, sys.stderr = orig_out, orig_err
+
+    # 2. cell_04_ocr.py get_engine() reuses _CALIB_ENGINE when _CALIB_ENGINE_KEY matches
+    ns_ocr = _load_cfg_ns(tmp_path / "ocr_reuse")
+    ns_ocr["MAX_EPISODES"] = 0
+    ns_ocr["OCR_ENGINE"] = "rapidocr1-cpu"
+    sentinel_eng = SimpleNamespace()
+    ns_ocr["_CALIB_ENGINE"] = sentinel_eng
+    ns_ocr["_CALIB_ENGINE_KEY"] = (False, "", 0.55)
+    _exec_cell("cell_04_ocr.py", ns_ocr)
+    assert ns_ocr["get_engine"]() is sentinel_eng
+
+    # 3. save_cache() is thread-safe and writes compact JSON
+    ns_tr = _load_cfg_ns(tmp_path / "tr_cache")
+    ns_tr["_cache"]["k1"] = "v1"
+    ns_tr["_cache_prov"]["k1"] = "gemini"
+
+    def _writer(idx):
+        for j in range(10):
+            with ns_tr["_CACHE_LOCK"]:
+                ns_tr["_cache"][f"t{idx}_{j}"] = f"val{j}"
+            ns_tr["save_cache"]()
+
+    threads = [threading.Thread(target=_writer, args=(i,)) for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    raw_cache = Path(ns_tr["CACHE_PATH"]).read_text(encoding="utf-8")
+    assert "\n" not in raw_cache
+    loaded = json.loads(raw_cache)
+    assert loaded["k1"] == "v1" and len(loaded) == 41
+
+
 
 

@@ -14,7 +14,7 @@ Catatan blur (default `BLUR_MODE="none"`):
 
 **Alur jalankan notebook V3.5 (19 cell):**
 
-1. **Setup Runtime** *(1x per sesi)* — mount Google Drive + install dependensi & font (`onnxruntime-gpu`, `rapidocr`, `tqdm`, `pyyaml`, `Pillow`, `numpy`).
+1. **Setup Runtime** *(1x per sesi)* — mount Google Drive + sinkronkan repo GitHub Suba (`notebook/src`) + install dependensi & font (`onnxruntime-gpu`, `rapidocr`, `tqdm`, `pyyaml`, `Pillow`, `numpy`).
 2. **Konfigurasi Drama** — jalankan cell untuk auto-sync folder `WAITING` / `ON-PROGRESS` / `DONE`, lalu pilih series lewat dropdown interaktif (filter status + tombol *Sync & Refresh*, mulai dari `-- Pilih Series --` bila `DRAMA_NAME` kosong) atau isi `DRAMA_NAME` secara manual.
 3. **Kalibrasi Konteks & ROI** — ekstrak `drama_context.yaml`, kalibrasi ROI otomatis, lalu cek atau geser/ketik posisi ROI (`x0, y0, x1, y1`) serta ganti episode/frame preview langsung di widget interaktif sebelum OCR.
 4. **Extract & OCR Cepat V3 (+ Whisper/FunASR Opsional)** — `log-colab.txt` → Preflight → Extract → OCR Cepat V3.5 (+ Whisper/FunASR jika diaktifkan).

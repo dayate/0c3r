@@ -220,3 +220,65 @@ def test_cell_config_dropdown_guard_and_lifecycle_transitions(tmp_path):
     assert ns_m["DRAMA_NAME"] == "BetaDrama"
     assert ns_m["EPISODES_DIR"].endswith(os.path.join("DONE", "BetaDrama"))
 
+
+def test_series_sync_single_json_read_fast_done_and_skip_second_discover(tmp_path, monkeypatch):
+    import shared.series_sync as ss
+
+    in_dir = tmp_path / "in" / "DONE" / "DramaDone"
+    out_dir = tmp_path / "out" / "DONE" / "DramaDone"
+    _touch_vid(in_dir / "ep01.mp4")
+    _touch_vid(in_dir / "ep02.mp4")
+    _make_ep_complete(out_dir, "ep01")
+    _make_ep_complete(out_dir, "ep02")
+    (out_dir / "merged").mkdir(parents=True, exist_ok=True)
+    (out_dir / "merged" / "merged_all_id.srt").write_text("1\n00:00:00,000 --> 00:00:01,000\nHalo\n\n", encoding="utf-8")
+    (out_dir / "merged" / "merged_all_episodes_id_hardsub.mp4").write_bytes(b"mp4")
+
+    load_calls = {"n": 0}
+    orig_load = json.load
+
+    def _counting_load(*a, **kw):
+        load_calls["n"] += 1
+        return orig_load(*a, **kw)
+
+    monkeypatch.setattr(json, "load", _counting_load)
+
+    # 1. Normal inspect_series_progress parses each _ocr.json at most once (2 episodes -> 2 loads, not 4)
+    p_norm = inspect_series_progress(str(in_dir), str(out_dir), fast_done=False)
+    assert p_norm["status"] == "DONE" and load_calls["n"] == 2
+
+    # 2. fast_done=True skips json.load completely when all DONE artifacts exist
+    load_calls["n"] = 0
+    p_fast = inspect_series_progress(str(in_dir), str(out_dir), fast_done=True)
+    assert p_fast["status"] == "DONE" and p_fast["tr_done"] == 2 and load_calls["n"] == 0
+
+    # 3. sync_series_buckets skips 2nd discover_series when nothing moved
+    discover_calls = {"n": 0}
+    orig_discover = ss.discover_series
+
+    def _counting_discover(*a, **kw):
+        discover_calls["n"] += 1
+        return orig_discover(*a, **kw)
+
+    monkeypatch.setattr(ss, "discover_series", _counting_discover)
+    res = ss.sync_series_buckets(str(tmp_path / "in"), str(tmp_path / "out"), kaggle_mode=False)
+    assert not res["moved_input"] and not res["moved_output"]
+    assert discover_calls["n"] == 1
+
+    # 4. sync_active_series_done preserves unrelated entries in _SERIES_ENTRIES
+    cfg, duanju = _load_colab_cfg(tmp_path / "cfg_preserve")
+    _touch_vid(duanju / "input" / "WAITING" / "OtherSeries" / "ep01.mp4")
+    _touch_vid(duanju / "input" / "ON-PROGRESS" / "TargetSeries" / "ep01.mp4")
+    _make_ep_complete(duanju / "output" / "ON-PROGRESS" / "TargetSeries", "ep01")
+    (duanju / "output" / "ON-PROGRESS" / "TargetSeries" / "merged").mkdir(parents=True, exist_ok=True)
+    (duanju / "output" / "ON-PROGRESS" / "TargetSeries" / "merged" / "merged_all_id.srt").write_text("srt", encoding="utf-8")
+    (duanju / "output" / "ON-PROGRESS" / "TargetSeries" / "merged" / "merged_all_episodes_id_hardsub.mp4").write_bytes(b"mp4")
+
+    ns = {"__name__": "__main__"}
+    exec(compile(cfg, "cfg_preserve", "exec"), ns)
+    ns["select_series"]("TargetSeries")
+    assert len(ns["_SERIES_ENTRIES"]) == 2
+    ns["sync_active_series_done"]("merge_vid")
+    names = {e["name"] for e in ns["_SERIES_ENTRIES"]}
+    assert names == {"OtherSeries", "TargetSeries"}
+

@@ -1,6 +1,6 @@
 import glob, json, os, queue, re, shutil, subprocess, threading, time
 
-from tqdm.auto import tqdm
+from tqdm import tqdm
 
 if "dlog" not in globals():
     def dlog(msg):
@@ -42,8 +42,12 @@ def _assert_cuda():
     assert det, "model det RapidOCR tidak ketemu"
     s = InferenceSession(det[0], SessionOptions(),
                          providers=["CUDAExecutionProvider", "CPUExecutionProvider"])
-    assert "CUDAExecutionProvider" in s.get_providers(), \
-        "CUDA EP terdaftar tapi session jatuh ke CPU — cek install cell (ORT vs CUDA)"
+    try:
+        assert "CUDAExecutionProvider" in s.get_providers(), (
+            "CUDA EP terdaftar tapi session jatuh ke CPU — cek install cell (ORT vs CUDA)"
+        )
+    finally:
+        del s
 
 
 def _silence_rapidocr():
@@ -104,12 +108,25 @@ def _inspect_rapidocr_providers(engine):
 def get_engine():
     global _engine
     if _engine is None:
+        import gc
         use_cuda = globals().get("OCR_ENGINE", "rapidocr3-gpu") == "rapidocr3-gpu"
+        ver = str(globals().get("OCR_MODEL_VERSION", "") or "").upper()
+        want_key = (use_cuda, ver, float(globals().get("MIN_CONF", 0.55)))
+        calib_eng = globals().get("_CALIB_ENGINE")
+        if calib_eng is not None and globals().get("_CALIB_ENGINE_KEY") == want_key:
+            _engine = calib_eng
+            _silence_rapidocr()
+            det_p, rec_p = _inspect_rapidocr_providers(_engine)
+            dlog(f"[ocr] reuse calib engine: det={det_p} rec={rec_p} version={ver or 'default'}")
+            return _engine
+        if calib_eng is not None:
+            globals()["_CALIB_ENGINE"] = None
+            globals()["_CALIB_ENGINE_KEY"] = None
+            gc.collect()
         if use_cuda:
             _preload_cuda_libs()
             _assert_cuda()
         from rapidocr import RapidOCR
-        ver = str(globals().get("OCR_MODEL_VERSION", "") or "").upper()
         params = {
             "Global.use_cls": False,
             "Global.text_score": float(globals().get("MIN_CONF", 0.55)),
@@ -834,7 +851,7 @@ else:
         if not _ok_mp:
             dlog("[ocr] fallback ke single-GPU loop setelah worker error")
     dlog(f"[ocr] {len(videos)} episode (maks {MAX_EPISODES})")
-    _ocr_bar = tqdm(videos, desc="[ocr]", total=len(videos))
+    _ocr_bar = tqdm(videos, desc="[ocr]", total=len(videos), mininterval=1.0)
     for i, vid_path in enumerate(_ocr_bar, 1):
         _ocr_bar.set_postfix_str(os.path.basename(vid_path))
         _segs, _d, _w, _h = ocr_episode(vid_path, i, len(videos), bar=_ocr_bar)

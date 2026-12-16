@@ -1,6 +1,6 @@
 import glob, json, os, re, shutil, subprocess, time
 
-from tqdm.auto import tqdm
+from tqdm import tqdm
 
 if "dlog" not in globals():
     def dlog(msg):
@@ -98,7 +98,7 @@ if MAX_EPISODES > 0 and "preflight" in globals():
 dlog(f"[extract] {len(videos)} episode (maks {MAX_EPISODES})")
 
 _t_ext0 = time.time()
-_ext_bar = tqdm(videos, desc="[extract]", total=len(videos))
+_ext_bar = tqdm(videos, desc="[extract]", total=len(videos), mininterval=1.0)
 for i, vid_path in enumerate(_ext_bar, 1):
     _ext_bar.set_postfix_str(os.path.basename(vid_path))
     extract_episode(vid_path, i, len(videos), bar=_ext_bar)

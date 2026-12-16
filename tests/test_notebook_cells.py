@@ -681,7 +681,13 @@ def test_render_cell_and_blur(tmp_path):
     assert g["BLUR_MODE"] == "none"
 
 
-def test_notebook_profiles_and_build(tmp_path):
+def test_notebook_profiles_and_build(tmp_path, monkeypatch):
+    from build_colab_nb import combine_cells
+    src_nb_dir = os.path.join(BASE, "notebook", "src")
+    if src_nb_dir not in sys.path:
+        sys.path.insert(0, src_nb_dir)
+    import nb_runtime
+
     for prof, out_name in (("colab", "colab-suba-hardsub-v3.ipynb"),
                            ("kaggle", "kaggle-suba-hardsub-v3.ipynb")):
         r = subprocess.run(
@@ -689,16 +695,21 @@ def test_notebook_profiles_and_build(tmp_path):
             capture_output=True, text=True, cwd=BASE,
         )
         assert r.returncode == 0, r.stderr + r.stdout
-        nb = json.load(open(os.path.join(BASE, "notebook", out_name), encoding="utf-8"))
+        nb_path = os.path.join(BASE, "notebook", out_name)
+        assert os.path.getsize(nb_path) < 35_000, os.path.getsize(nb_path)
+        nb = json.load(open(nb_path, encoding="utf-8"))
         assert len(nb["cells"]) == 19, len(nb["cells"])
         headers = [c for c in nb["cells"] if "".join(c.get("source", [])).startswith("## ")]
         assert headers and all(c["cell_type"] == "markdown" for c in headers)
+        code_cells = [c for c in nb["cells"] if c["cell_type"] == "code"]
+        assert all(len(c.get("source", [])) < 80 for c in code_cells)
 
         srcs = ["".join(c.get("source", [])) for c in nb["cells"]]
-        cfg_src = next(s for s in srcs if "PROFILES = {" in s)
+        cfg_src = next(s for s in srcs if "run_config(" in s)
         assert cfg_src.lstrip().startswith('DRAMA_NAME = ""')
-        assert cfg_src.index('DRAMA_NAME = ""') < cfg_src.index("PROFILES = {")
+        assert cfg_src.index('DRAMA_NAME = ""') < cfg_src.index("run_config(")
 
+        monkeypatch.setenv("SUBA_REPO_DIR", BASE)
         g2 = {"__name__": "__main__"}
         orig_makedirs = os.makedirs
         try:
@@ -721,57 +732,21 @@ def test_notebook_profiles_and_build(tmp_path):
             assert g2["FPS"] == 2.5 and g2["UPSCALE"] == 1 and g2["TEXT_GATE"] is False
             assert g2["WHISPER_ENABLED"] is False and g2["OCR_WORKERS"] == 1
         assert g2["OCR_ENGINE"] == "rapidocr3-gpu"
+        assert g2["STEP_MODEL"] == "step-3.7-flash"
+        assert "NVENC_PRESET" in g2 and "RENDER_WORKERS" in g2 and "BITRATE_FACTOR" in g2
 
         install_src = next(s for s in srcs if "pip install" in s)
+        assert '"git", "clone"' in install_src and "https://github.com/dayate/0c3r.git" in install_src
         assert "rapidocr" in install_src and "rapidocr-onnxruntime" not in install_src
         assert "onnxruntime-gpu" in install_src
         assert "transformers" not in install_src and "sentencepiece" not in install_src
         assert "gradio" not in install_src
         assert not any("build_gradio_app" in s for s in srcs)
-        assert "step-3.7-flash" in cfg_src
-        assert "NVENC_PRESET" in cfg_src and "RENDER_WORKERS" in cfg_src
-        assert any('"-preset", nv_preset' in s for s in srcs) and not any('"p6"' in s for s in srcs)
-        assert any('"hevc_nvenc"' in s for s in srcs) and any('"h264_nvenc"' in s for s in srcs)
-        assert any("BITRATE_FACTOR" in s for s in srcs)
-
-        ocr_src = next(s for s in srcs if "def extract_episode" in s)
-        for kw in ("log-colab.txt", "def preflight(", "preflight(min_free_gb=5)",
-                   "def extract_episode", "def ocr_episode", "def whisper_episode"):
-            assert kw in ocr_src
-        assert "def translate_episode" not in ocr_src
-        assert (ocr_src.index("def validate_segments")
-                < ocr_src.index("log-colab.txt")
-                < ocr_src.index("preflight(min_free_gb=5)")
-                < ocr_src.index("def extract_episode")
-                < ocr_src.index("def ocr_episode")
-                < ocr_src.index("def whisper_episode"))
         assert "tqdm" in install_src
-        assert any("_strip_ansi" in s for s in srcs)
-        assert any("def _extract_skip" in s for s in srcs)
-        assert any("_silence_rapidocr" in s for s in srcs)
-        assert ocr_src.count("from tqdm.auto import tqdm") == 3
-        assert "dlog(" in ocr_src and "set_postfix_str" in ocr_src and "tqdm.write" not in ocr_src
 
-        tr_src = next(s for s in srcs if "def translate_episode" in s)
-        assert tr_src is not ocr_src
-        assert "def extract_episode" not in tr_src and "def ocr_episode" not in tr_src
-        assert (tr_src.index("def validate_segments")
-                < tr_src.index("log-colab.txt")
-                < tr_src.index("def translate_episode"))
-        assert tr_src.count("from tqdm.auto import tqdm") == 1
-        assert "dlog(" in tr_src and "set_postfix_str" in tr_src and "tqdm.write" not in tr_src
+        for stg in ("calibrate", "ocr", "translate", "render", "retry", "merge_srt", "merge_vid"):
+            assert any(f'run_stage(globals(), "{stg}")' in s for s in srcs), stg
 
-        render_src = next(s for s in srcs if "def render_hardsub" in s)
-        assert render_src is not ocr_src and render_src is not tr_src
-        assert "def validate_segments" in render_src
-        assert "from tqdm.auto import tqdm" in render_src
-        assert len(re.findall(r"(?<![A-Za-z0-9_])print\(", render_src)) == 1
-        assert "RENDER_WORKERS" in render_src and '"-hwaccel", "cuda"' in render_src
-        assert "selesai" in render_src and "dlog(" in render_src
-        assert "set_postfix_str" in render_src and "tqdm.write" not in render_src
-
-        merge_srt_src = next(s for s in srcs if "def fmt_hms" in s)
-        assert "def validate_segments" in merge_srt_src
         if prof == "colab":
             assert "nvidia-cudnn-cu13" in install_src and "nvidia-cublas-cu12" in install_src
             pip_colab = [l for l in install_src.split("\n") if l.startswith("!pip install")]
@@ -780,6 +755,88 @@ def test_notebook_profiles_and_build(tmp_path):
             assert ort_lines and ort_lines[0] == pip_colab[-1]
             assert "--force-reinstall" in ort_lines[0] and "--no-deps" in ort_lines[0]
             assert "CUDAExecutionProvider" in install_src
+
+    assert list(nb_runtime.STAGE_CELLS) == [
+        "calibrate", "ocr", "translate", "render", "retry", "merge_srt", "merge_vid"
+    ]
+    ocr_src = combine_cells(
+        nb_runtime.STAGE_CELLS["ocr"],
+        SHARED,
+        after_cell=nb_runtime.STAGE_AFTER["ocr"],
+    )
+    for kw in ("log-colab.txt", "def preflight(", "preflight(min_free_gb=5)",
+               "def extract_episode", "def ocr_episode", "def whisper_episode",
+               "def _extract_skip", "_silence_rapidocr", "_strip_ansi"):
+        assert kw in ocr_src
+    assert "def translate_episode" not in ocr_src
+    assert (ocr_src.index("def validate_segments")
+            < ocr_src.index("log-colab.txt")
+            < ocr_src.index("preflight(min_free_gb=5)")
+            < ocr_src.index("def extract_episode")
+            < ocr_src.index("def ocr_episode")
+            < ocr_src.index("def whisper_episode"))
+    assert ocr_src.count("from tqdm import tqdm") == 3
+    assert "dlog(" in ocr_src and "set_postfix_str" in ocr_src and "tqdm.write" not in ocr_src
+
+    tr_src = combine_cells(nb_runtime.STAGE_CELLS["translate"], SHARED)
+    assert (tr_src.index("def validate_segments")
+            < tr_src.index("log-colab.txt")
+            < tr_src.index("def translate_episode"))
+    assert tr_src.count("from tqdm import tqdm") == 1
+    assert "dlog(" in tr_src and "set_postfix_str" in tr_src and "tqdm.write" not in tr_src
+
+    render_src = combine_cells(nb_runtime.STAGE_CELLS["render"], SHARED)
+    assert "def validate_segments" in render_src
+    assert "from tqdm import tqdm" in render_src
+    assert len(re.findall(r"(?<![A-Za-z0-9_])print\(", render_src)) == 1
+    assert "RENDER_WORKERS" in render_src and '"-hwaccel", "cuda"' in render_src
+    assert '"-preset", nv_preset' in render_src and '"p6"' not in render_src
+    assert '"hevc_nvenc"' in render_src and '"h264_nvenc"' in render_src
+    assert "selesai" in render_src and "dlog(" in render_src
+    assert "set_postfix_str" in render_src and "tqdm.write" not in render_src
+
+    merge_srt_src = combine_cells(nb_runtime.STAGE_CELLS["merge_srt"], SHARED)
+    assert "def validate_segments" in merge_srt_src and "def fmt_hms" in merge_srt_src
+
+
+def test_nb_runtime_preserves_overrides_and_loads_shared_once(tmp_path, monkeypatch):
+    src_nb_dir = os.path.join(BASE, "notebook", "src")
+    if src_nb_dir not in sys.path:
+        sys.path.insert(0, src_nb_dir)
+    import nb_runtime
+
+    custom_eps_dir = tmp_path / "custom_eps"
+    custom_eps_dir.mkdir()
+    custom_eps = str(custom_eps_dir)
+    custom_out = str(tmp_path / "custom_out")
+    ns = {
+        "__name__": "__main__",
+        "DRAMA_NAME": "OverrideDrama",
+        "BLUR_MODE": "static",
+        "EPISODES_DIR": custom_eps,
+        "BASE_OUT_DIR": custom_out,
+        "MAX_EPISODES": 0,
+    }
+    nb_runtime.run_config(ns, profile="colab", repo_dir=BASE)
+    assert ns["DRAMA_NAME"] == "OverrideDrama"
+    assert ns["BLUR_MODE"] == "static"
+    assert ns["EPISODES_DIR"] == custom_eps
+    assert "srt_utils.py" in ns["_SUBA_LOADED_SHARED"]
+
+    exec_counts = {}
+    orig_exec_shared = nb_runtime._exec_shared_once
+
+    def _counting_exec(target_ns, inc_name, shared_dir=nb_runtime.SHARED_DIR):
+        already = inc_name in target_ns.get("_SUBA_LOADED_SHARED", set())
+        exec_counts[inc_name] = exec_counts.get(inc_name, 0) + (0 if already else 1)
+        return orig_exec_shared(target_ns, inc_name, shared_dir=shared_dir)
+
+    monkeypatch.setattr(nb_runtime, "_exec_shared_once", _counting_exec)
+    nb_runtime.run_stage(ns, "render")
+    nb_runtime.run_stage(ns, "merge_srt")
+    assert exec_counts.get("srt_utils.py", 0) == 0
+    assert exec_counts.get("validate.py", 0) == 1
+    assert exec_counts.get("qa_density.py", 0) == 1
 
 
 def test_gradio_cell(tmp_path):
