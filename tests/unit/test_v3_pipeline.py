@@ -796,12 +796,14 @@ def test_v35_metadata_provider_retry_and_antipinyin(tmp_path, monkeypatch):
     assert ns["TRANSLATE_PROVIDER"] == "auto"
     assert ns["TIPROUTER_ENABLED"] is False
     assert ns["GEMINI_MODELS"] == [
-        "gemini-3.6-flash",
-        "gemini-flash-lite-latest",
         "gemini-3.1-flash-lite",
+        "gemini-flash-lite-latest",
+        "gemini-3.5-flash-lite",
+        "gemini-3-flash-preview",
+        "gemini-3.8-flash",
     ]
     assert ns["CF_MODELS"] == [
-        "@cf/mistralai/mistral-small-3.1-24b-instruct",
+        "@cf/aisingapore/gemma-sea-lion-v4-27b-it",
         "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
     ]
     ns["MAX_EPISODES"] = 0
@@ -816,12 +818,12 @@ def test_v35_metadata_provider_retry_and_antipinyin(tmp_path, monkeypatch):
 
     calls_mode = []
     ns["cf_translate"] = lambda lines, m=None, context_lines=None: (calls_mode.append(m), ["Halo" for _ in lines])[1]
-    ns["gemini_translate"] = lambda lines, m, context_lines=None: (calls_mode.append(m), ["Halo" for _ in lines] if m == "gemini-3.6-flash" else None)[1]
+    ns["gemini_translate"] = lambda lines, m, context_lines=None: (calls_mode.append(m), ["Halo" for _ in lines] if m == ns["GEMINI_MODELS"][0] else None)[1]
     ns["tiprouter_translate"] = lambda lines, m, context_lines=None: (calls_mode.append("step"), ["Halo" for _ in lines])[1]
 
     ns["TRANSLATE_PROVIDER"] = "gemini"
     out_g, fail_g = ns["translate_segments"]([{"start": 0.0, "end": 1.0, "text_zh": "你好", "track": "dialog"}])
-    assert not fail_g and calls_mode == ["gemini-3.6-flash"]
+    assert not fail_g and calls_mode == [ns["GEMINI_MODELS"][0]]
 
     calls_mode.clear()
     ns["TRANSLATE_PROVIDER"] = "cloudflare"
@@ -892,7 +894,7 @@ def test_v35_metadata_provider_retry_and_antipinyin(tmp_path, monkeypatch):
         ("hevc_nvenc", 0.5),
     )[2]
 
-    ns["_DOWN_UNTIL"]["gemini-3.6-flash"] = 10**12
+    ns["_DOWN_UNTIL"]["gemini-3.1-flash-lite"] = 10**12
     ns["TRANSLATE_PROVIDER"] = "cloudflare"
     summary = ns["run_retry_failed"]([str(ep1), str(ep2), str(ep3)])
     assert ns["_DOWN_UNTIL"] == {}
@@ -1224,6 +1226,137 @@ def test_colab_perf_log_throttle_engine_reuse_and_concurrent_save_cache(tmp_path
     assert "\n" not in raw_cache
     loaded = json.loads(raw_cache)
     assert loaded["k1"] == "v1" and len(loaded) == 41
+
+
+def test_multikey_is_down_round_robin_reasoning_cache_and_real_shift_guard(tmp_path, monkeypatch):
+    import io
+    import re
+    import time
+    import types
+    import urllib.error
+    import urllib.request
+    from shared.multisub import detect_batch_alignment_shift
+
+    # 1. Multi-key is_down() stops dead-model bisecting when all keys hit daily 429
+    ns = _load_cfg_ns(tmp_path / "mk_down")
+    ns["MAX_EPISODES"] = 0
+    ns["TRANSLATE_RETRY_DELAY"] = 0
+    _exec_cell("cell_01b_validate.py", ns)
+    _exec_cell("cell_06_translate.py", ns)
+
+    monkeypatch.setenv("GEMINI_API_KEY", "k1")
+    monkeypatch.setenv("GEMINI_API_KEY_2", "k2")
+    monkeypatch.setenv("GEMINI_API_KEY_3", "k3")
+
+    calls = []
+
+    class _MockJsonResp:
+        def __init__(self, obj):
+            self._raw = json.dumps(obj).encode("utf-8")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return self._raw
+
+    def _mock_429_and_ok(req, timeout=None):
+        body = json.loads(req.data.decode("utf-8"))
+        model = body["model"]
+        calls.append((model, req.get_header("Authorization"), body.get("reasoning_effort")))
+        if model == "gemini-3.1-flash-lite":
+            raise urllib.error.HTTPError(
+                req.full_url, 429, "Too Many Requests", {},
+                io.BytesIO(b'{"error":{"message":"Quota exceeded GenerateRequestsPerDayPerProjectPerModel"}}'),
+            )
+        n = len([ln for ln in body["messages"][1]["content"].splitlines() if re.match(r"^\d+\.", ln)])
+        resp_txt = "\n".join(f"{i}. Baris {i}" for i in range(1, n + 1))
+        return _MockJsonResp({"choices": [{"message": {"content": resp_txt}}]})
+
+    monkeypatch.setattr(urllib.request, "urlopen", _mock_429_and_ok)
+    segs1 = [{"start": i * 1.0, "end": i * 1.0 + 0.8, "text_zh": f"你好{i}", "track": "dialog"} for i in range(15)]
+    out1, fail1 = ns["translate_segments"](segs1)
+    assert not fail1
+    assert ns["is_down"]("gemini-3.1-flash-lite") is True
+
+    calls.clear()
+    segs2 = [{"start": i * 1.0, "end": i * 1.0 + 0.8, "text_zh": f"再见{i}", "track": "dialog"} for i in range(25)]
+    out2, fail2 = ns["translate_segments"](segs2)
+    assert not fail2
+    # Dead model must have 0 calls on the next episode (no bisecting!)
+    assert all(m != "gemini-3.1-flash-lite" for m, _, _ in calls)
+
+    # 2. Round-robin key rotation & non-quota fast-exit (format mismatch/timeout don't retry other keys)
+    ns["_DOWN_UNTIL"].clear()
+    ns["_COUNT_429"].clear()
+    ns["_GEMINI_RR_IDX"] = 0
+    seen_auths = []
+
+    def _mock_rr(req, timeout=None):
+        body = json.loads(req.data.decode("utf-8"))
+        seen_auths.append((req.get_header("Authorization"), body.get("reasoning_effort")))
+        if body["model"] == "gemini-3.8-flash":
+            # Format mismatch: only 1 line returned for 2 input lines
+            resp_obj = {"choices": [{"message": {"content": "1. Hanya satu"}}]}
+        else:
+            resp_obj = {"choices": [{"message": {"content": "1. Halo\n2. Dunia"}}]}
+        return _MockJsonResp(resp_obj)
+
+    monkeypatch.setattr(urllib.request, "urlopen", _mock_rr)
+    assert ns["gemini_translate"](["你", "好"], "gemini-3.1-flash-lite") == ["Halo", "Dunia"]
+    assert ns["gemini_translate"](["你", "好"], "gemini-3-flash-preview") == ["Halo", "Dunia"]
+    assert ns["gemini_translate"](["你", "好"], "gemini-3.5-flash-lite") == ["Halo", "Dunia"]
+    assert seen_auths == [
+        ("Bearer k1", None),
+        ("Bearer k2", "none"),
+        ("Bearer k3", None),
+    ]
+
+    seen_auths.clear()
+    assert ns["gemini_translate"](["你", "好"], "gemini-3.8-flash") is None
+    # Format mismatch must exit after 1 key attempt, not try all 3 keys
+    assert len(seen_auths) == 1 and seen_auths[0][1] == "none"
+
+    # 3. Per-minute 429 gives short cooldown (~25s), not rest-of-session (10**9)
+    ns["_DOWN_UNTIL"].clear()
+    ns["_COUNT_429"].clear()
+    is_d, is_pm, ra = ns["_parse_429_info"]('{"error":{"message":"GenerateRequestsPerMinutePerProjectPerModel","details":[{"retryDelay":"25s"}]}}')
+    assert is_d is False and is_pm is True and ra == 25.0
+    ns["mark_429"]("gemini-3.1-flash-lite#k1", daily=is_d, retry_after=ra, per_minute=is_pm)
+    rem = ns["_DOWN_UNTIL"]["gemini-3.1-flash-lite#k1"] - time.time()
+    assert 15 <= rem <= 30
+
+    # 4. Colab userdata.get() is cached per secret name (not called repeatedly)
+    ud_calls = []
+    fake_colab = types.ModuleType("google.colab")
+    fake_ud = types.SimpleNamespace(get=lambda k: (ud_calls.append(k), "ud-key" if k == "GEMINI_API_KEY" else None)[1])
+    fake_colab.userdata = fake_ud
+    monkeypatch.setitem(sys.modules, "google", types.SimpleNamespace(colab=fake_colab))
+    monkeypatch.setitem(sys.modules, "google.colab", fake_colab)
+    monkeypatch.delenv("GEMINI_API_KEY_2", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY_3", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEYS", raising=False)
+
+    ns["_COLAB_SECRET_CACHE"].clear()
+    ns["_COLAB_USERDATA_UNAVAILABLE"] = False
+    for _ in range(5):
+        assert ns["_get_gemini_api_keys"]() == ["ud-key"]
+    assert len(ud_calls) == 12
+
+    # 5. Real split-clause shift-guard cases from Menikah-Lagi Ep7 & Tian Tianyi 2 Ep1
+    assert detect_batch_alignment_shift(
+        ["让人按照", "沈南乔的喜好", "把庄园重新收拾一遍"],
+        ["Suruh orang menata ulang", "kediaman ini sesuai dengan", "selera Shen Nanqiao."],
+        glossary_names={"沈南乔": "Shen Nanqiao"},
+    ) is None
+    assert detect_batch_alignment_shift(
+        ["而且", "温栀除了一张脸好看", "还有什么"],
+        ["Lagipula", "Selain wajahnya yang cantik", "Wen Zhi punya apa lagi?"],
+        glossary_names={"温栀": "Wen Zhi"},
+    ) is None
 
 
 

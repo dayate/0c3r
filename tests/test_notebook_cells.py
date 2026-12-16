@@ -485,7 +485,7 @@ def test_translate_cell_chain_and_overrides(tmp_path, monkeypatch):
         ])
     assert failed_c == [] and "[tr]" not in buf_tr.getvalue()
     assert [s["text_id"] for s in segs_c] == ["Halo", "Sampai jumpa"]
-    assert g["_cache_prov"].get(g["_cache_key"]("你好")) == "gemini-3.6-flash"
+    assert g["_cache_prov"].get(g["_cache_key"]("你好")) == g["GEMINI_MODELS"][0]
     assert calls_chain["llama"] == [] and calls_chain["step"] == []
 
     g["TRANSLATE_PROVIDER"] = "auto"
@@ -540,7 +540,19 @@ def test_translate_cell_chain_and_overrides(tmp_path, monkeypatch):
     segs_big, failed_big = g["translate_segments"]([
         {"start": float(i), "end": float(i) + 0.5, "text_zh": f"你好{i}"} for i in range(305)
     ])
-    assert failed_big == [] and [len(c) for _, c in calls_chain["llama"]] == [25] * 12 + [5]
+    assert failed_big == [] and [len(c) for _, c in calls_chain["llama"]] == [300, 5]
+
+    g["_cache"] = {}
+    g["_cache_prov"] = {}
+    calls_chain = {"llama": [], "gemini": [], "step": []}
+    g["cf_translate"] = lambda lines, m=None: (
+        calls_chain["llama"].append((m, list(lines))),
+        ["OK"] * len(lines) if m == g["CF_MODELS"][1] else None,
+    )[1]
+    segs_big_l, failed_big_l = g["translate_segments"]([
+        {"start": float(i), "end": float(i) + 0.5, "text_zh": f"你好{i}"} for i in range(305)
+    ])
+    assert failed_big_l == [] and [len(c) for m, c in calls_chain["llama"] if m == g["CF_MODELS"][1]] == [25] * 12 + [5]
     assert len(segs_big) == 305 and all(s["text_id"] == "OK" for s in segs_big)
 
     seen_req = {}

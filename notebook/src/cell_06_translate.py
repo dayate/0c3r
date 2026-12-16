@@ -30,17 +30,43 @@ _GEMINI_KEY_WARNED = False
 _DOWN_UNTIL = {}
 _COUNT_429 = {}
 _COUNT_5XX = {}
+_GEMINI_RR_IDX = 0
 _TR_LOCK = threading.Lock()
 
 
-def mark_429(provider, daily=False):
+def _needs_no_reasoning(model):
+    m = str(model or "").lower()
+    return m.startswith("gemini-3") and "flash" in m and "lite" not in m
+
+
+def _parse_429_info(err_body):
+    err_low = str(err_body or "").lower()
+    is_daily = any(tok in err_low for tok in ("perday", "per_day", "daily", "requests_per_model_per_day"))
+    is_pm = any(tok in err_low for tok in ("perminute", "per_minute", "requests_per_minute", "rpm"))
+    retry_after = None
+    m_rd = re.search(r'"retrydelay"\s*:\s*"(\d+(?:\.\d+)?)s"', err_low) or re.search(r'retry in\s+(\d+(?:\.\d+)?)s', err_low)
+    if m_rd:
+        try:
+            retry_after = float(m_rd.group(1))
+        except Exception:
+            retry_after = None
+    if retry_after is not None and retry_after > 120:
+        is_daily = True
+    return is_daily, is_pm, retry_after
+
+
+def mark_429(provider, daily=False, retry_after=None, per_minute=False):
     with _TR_LOCK:
         n = _COUNT_429.get(provider, 0) + 1
         _COUNT_429[provider] = n
-        is_lim = bool(daily or n >= 3)
-        cooldown = 10**9 if is_lim else 60
+        is_lim = bool(daily or (not per_minute and n >= 3))
+        if is_lim:
+            cooldown = 10**9
+            tag = "sisa sesi (limit harian)" if daily else "sisa sesi"
+        else:
+            cooldown = max(15, min(90, int(round(retry_after)))) if retry_after else 60
+            tag = f"{cooldown} dtk (limit/menit)" if per_minute else f"{cooldown}"
         _DOWN_UNTIL[provider] = time.time() + cooldown
-    tag = "sisa sesi (limit harian)" if daily else ("sisa sesi" if n >= 3 else "60")
     dlog(f"  [tr] {provider} kena 429 ke-{n}, jeda {tag}")
 
 
@@ -63,19 +89,48 @@ def _reset_5xx(provider):
 
 
 def is_down(provider):
+    now = time.time()
     with _TR_LOCK:
-        return time.time() < _DOWN_UNTIL.get(provider, 0)
+        if now < _DOWN_UNTIL.get(provider, 0):
+            return True
+    p_str = str(provider or "")
+    if "#k" not in p_str and p_str in set(globals().get("GEMINI_MODELS") or ()):
+        keys = _get_gemini_keys()
+        if len(keys) > 1:
+            with _TR_LOCK:
+                return all(now < _DOWN_UNTIL.get(f"{p_str}#k{idx}", 0) for idx in range(1, len(keys) + 1))
+    return False
 
 
 if "_get_secret" not in globals():
+    _COLAB_SECRET_CACHE = {}
+    _COLAB_USERDATA_UNAVAILABLE = False
+    _SECRET_LOCK = threading.Lock()
+
     def _get_secret(name):
-        try:
-            from google.colab import userdata
-            v = userdata.get(name)
-            if v:
-                return v
-        except Exception:
-            pass
+        global _COLAB_USERDATA_UNAVAILABLE
+        if not _COLAB_USERDATA_UNAVAILABLE:
+            with _SECRET_LOCK:
+                has_cached = name in _COLAB_SECRET_CACHE
+                cached = _COLAB_SECRET_CACHE.get(name) if has_cached else None
+            if has_cached:
+                if cached:
+                    return cached
+            else:
+                try:
+                    from google.colab import userdata
+                except Exception:
+                    _COLAB_USERDATA_UNAVAILABLE = True
+                else:
+                    try:
+                        v = userdata.get(name)
+                        val = str(v).strip() if v else ""
+                    except Exception:
+                        val = ""
+                    with _SECRET_LOCK:
+                        _COLAB_SECRET_CACHE[name] = val
+                    if val:
+                        return val
         return os.environ.get(name) or None
 def _get_gemini_keys():
     fn = globals().get("_get_gemini_api_keys")
@@ -101,11 +156,11 @@ def apply_name_overrides(text):
     return text
 
 
-def _translate_via_api(url, key, model, lines, timeout, max_tokens=None, down_key=None, context_lines=None):
+def _translate_via_api_ex(url, key, model, lines, timeout, max_tokens=None, down_key=None, context_lines=None):
     if down_key and is_down(down_key):
-        return None
+        return None, "down"
     if not key:
-        return None
+        return None, "quota"
     lines = [apply_name_overrides(x) for x in lines]
     ctx_block = ""
     if context_lines:
@@ -118,6 +173,8 @@ def _translate_via_api(url, key, model, lines, timeout, max_tokens=None, down_ke
                "messages": [{"role": "system", "content": _build_translate_system()},
                             {"role": "user", "content": user}],
                "temperature": 0}
+    if _needs_no_reasoning(model):
+        payload["reasoning_effort"] = "none"
     if max_tokens:
         payload["max_tokens"] = max_tokens
     req = urllib.request.Request(
@@ -137,28 +194,32 @@ def _translate_via_api(url, key, model, lines, timeout, max_tokens=None, down_ke
             if e.code == 429:
                 err_body = ""
                 try:
-                    err_body = (e.read() or b"").decode("utf-8", "ignore").lower()
+                    err_body = (e.read() or b"").decode("utf-8", "ignore")
                 except Exception:
                     pass
-                is_daily = any(
-                    tok in err_body for tok in ("perday", "per_day", "daily", "requests_per_model_per_day")
-                )
+                is_daily, is_pm, retry_after = _parse_429_info(err_body)
                 if down_key:
-                    mark_429(down_key, daily=is_daily)
-                return None
+                    mark_429(down_key, daily=is_daily, retry_after=retry_after, per_minute=is_pm)
+                return None, "quota"
+            if e.code in (401, 403):
+                if down_key:
+                    with _TR_LOCK:
+                        _DOWN_UNTIL[down_key] = time.time() + 10**9
+                dlog(f"  [tr] {down_key or model} ditolak (HTTP {e.code}), key dilewati sisa sesi")
+                return None, "quota"
             if e.code in (400, 404):
                 if down_key:
                     with _TR_LOCK:
                         _DOWN_UNTIL[down_key] = time.time() + 10**9
                 dlog(f"  [tr] {model} tidak tersedia (HTTP {e.code}), dilewati sisa sesi")
-                return None
+                return None, "model_unavailable"
             if e.code in (500, 502, 503, 504) and attempt == 1:
                 dlog(f"  [tr] {model}: HTTP {e.code}, retry {TRANSLATE_RETRY_DELAY} dtk")
                 time.sleep(TRANSLATE_RETRY_DELAY)
                 continue
             _mark_5xx(down_key)
             dlog(f"  [tr] {model} gagal: HTTP {e.code}")
-            return None
+            return None, "transient"
         except Exception as e:
             if attempt == 1:
                 dlog(f"  [tr] {model}: {type(e).__name__}, retry {TRANSLATE_RETRY_DELAY} dtk")
@@ -166,9 +227,9 @@ def _translate_via_api(url, key, model, lines, timeout, max_tokens=None, down_ke
                 continue
             _mark_5xx(down_key)
             dlog(f"  [tr] {model} gagal: {type(e).__name__}: {str(e)[:100]}")
-            return None
+            return None, "transient"
     if content is None:
-        return None
+        return None, "transient"
     indexed = {}
     dup_idx = False
     plain = []
@@ -187,12 +248,20 @@ def _translate_via_api(url, key, model, lines, timeout, max_tokens=None, down_ke
     if indexed:
         if dup_idx or len(indexed) != len(lines) or not all(i in indexed for i in range(1, len(lines) + 1)):
             dlog(f"  [tr] {model}: indeks baris tidak cocok ({len(indexed)} vs {len(lines)})")
-            return None
-        return [indexed[i] for i in range(1, len(lines) + 1)]
+            return None, "format"
+        return [indexed[i] for i in range(1, len(lines) + 1)], "ok"
     if len(plain) != len(lines) or any(is_llm_meta_comment(x) for x in plain):
         dlog(f"  [tr] {model}: jumlah baris tidak cocok ({len(plain)} vs {len(lines)})")
-        return None
-    return plain
+        return None, "format"
+    return plain, "ok"
+
+
+def _translate_via_api(url, key, model, lines, timeout, max_tokens=None, down_key=None, context_lines=None):
+    out, _ = _translate_via_api_ex(
+        url, key, model, lines, timeout,
+        max_tokens=max_tokens, down_key=down_key, context_lines=context_lines,
+    )
+    return out
 
 
 def cf_translate(lines, model=None, context_lines=None):
@@ -214,7 +283,7 @@ def llama_translate(lines, context_lines=None):
 
 
 def gemini_translate(lines, model, context_lines=None):
-    global _GEMINI_KEY_WARNED
+    global _GEMINI_KEY_WARNED, _GEMINI_RR_IDX
     keys = _get_gemini_keys()
     if not keys:
         if not _GEMINI_KEY_WARNED:
@@ -222,12 +291,28 @@ def gemini_translate(lines, model, context_lines=None):
                  "(tambah di Colab Secrets, lalu jalankan lagi)")
             _GEMINI_KEY_WARNED = True
         return None
-    for idx, key in enumerate(keys, 1):
+    with _TR_LOCK:
+        start = _GEMINI_RR_IDX % len(keys)
+        _GEMINI_RR_IDX += 1
+    order = [(start + off) % len(keys) for off in range(len(keys))]
+    for k_pos in order:
+        idx = k_pos + 1
+        key = keys[k_pos]
         dk = model if len(keys) == 1 else f"{model}#k{idx}"
-        out = _translate_via_api(GEMINI_API_URL, key, model, lines,
-                                 TRANSLATE_TIMEOUT, down_key=dk, context_lines=context_lines)
-        if out is not None:
+        out, kind = _translate_via_api_ex(
+            GEMINI_API_URL, key, model, lines,
+            TRANSLATE_TIMEOUT, down_key=dk, context_lines=context_lines,
+        )
+        if kind == "ok" and out is not None:
             return out
+        if kind == "model_unavailable":
+            with _TR_LOCK:
+                _DOWN_UNTIL[model] = time.time() + 10**9
+                for j in range(1, len(keys) + 1):
+                    _DOWN_UNTIL[f"{model}#k{j}"] = time.time() + 10**9
+            return None
+        if kind in ("transient", "format"):
+            return None
     return None
 
 
@@ -241,6 +326,13 @@ def tiprouter_translate(lines, model, context_lines=None):
         return None
     return _translate_via_api(TIPROUTER_URL, key, model, lines,
                               TRANSLATE_TIMEOUT, down_key="step", context_lines=context_lines)
+
+
+def _cf_chunk_lim(model, base_lim):
+    m = str(model or "").lower()
+    if "sea-lion" in m or "gemma" in m:
+        return base_lim
+    return min(base_lim, int(globals().get("LLAMA_CHUNK", 25)))
 
 
 def _clean_id(text):
@@ -540,7 +632,7 @@ def _translate_segments_episode_mode(segs, bar=None, stem=""):
                     lambda chunk, context_lines=None, _m=_cf_m: cf_translate(chunk, _m, context_lines=context_lines)
                     if context_lines else cf_translate(chunk, _m),
                     _prov, down_key=_prov,
-                    chunk_lim=min(ep_chunk_lim, int(globals().get("LLAMA_CHUNK", 25))),
+                    chunk_lim=_cf_chunk_lim(_cf_m, ep_chunk_lim),
                 )
             elif _prov == "step":
                 _run_ep_rung(lambda chunk, context_lines=None: tiprouter_translate(chunk, STEP_MODEL, context_lines=context_lines)
@@ -713,7 +805,7 @@ def translate_segments(segs, bar=None, stem=""):
             if _prov == "llama" or _prov in cf_set:
                 _cf_m = LLAMA_MODEL if _prov == "llama" else _prov
                 _run_rung(lambda chunk, _m=_cf_m: cf_translate(chunk, _m), _prov, down_key=_prov,
-                          chunk_size=int(globals().get("LLAMA_CHUNK", 25)))
+                          chunk_size=_cf_chunk_lim(_cf_m, TRANSLATE_CHUNK))
             elif _prov == "step":
                 _run_rung(lambda chunk: tiprouter_translate(chunk, STEP_MODEL), "step", down_key="step")
             else:

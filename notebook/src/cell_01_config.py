@@ -99,16 +99,18 @@ FONT_NAME = "Noto Sans"
 
 CF_API_URL = ""
 CF_MODELS = [
-    "@cf/mistralai/mistral-small-3.1-24b-instruct",
+    "@cf/aisingapore/gemma-sea-lion-v4-27b-it",
     "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
 ]
 LLAMA_MODEL = CF_MODELS[0]
 LLAMA_MAX_TOKENS = 4096
 GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
 GEMINI_MODELS = [
-    "gemini-3.6-flash",
-    "gemini-flash-lite-latest",
     "gemini-3.1-flash-lite",
+    "gemini-flash-lite-latest",
+    "gemini-3.5-flash-lite",
+    "gemini-3-flash-preview",
+    "gemini-3.8-flash",
 ]
 TIPROUTER_URL = "https://api.ciprouter.com/v1/chat/completions"
 STEP_MODEL = "step-3.7-flash"
@@ -422,14 +424,35 @@ def apply_notebook_profile(name, preserve_overrides=False):
 apply_notebook_profile(PROFILE, preserve_overrides=True)
 
 
+_COLAB_SECRET_CACHE = {}
+_COLAB_USERDATA_UNAVAILABLE = False
+_SECRET_LOCK = threading.Lock()
+
+
 def _get_secret(name, fallback=""):
-    try:
-        from google.colab import userdata
-        v = userdata.get(name)
-        if v:
-            return str(v).strip()
-    except Exception:
-        pass
+    global _COLAB_USERDATA_UNAVAILABLE
+    if not _COLAB_USERDATA_UNAVAILABLE:
+        with _SECRET_LOCK:
+            has_cached = name in _COLAB_SECRET_CACHE
+            cached = _COLAB_SECRET_CACHE.get(name) if has_cached else None
+        if has_cached:
+            if cached:
+                return cached
+        else:
+            try:
+                from google.colab import userdata
+            except Exception:
+                _COLAB_USERDATA_UNAVAILABLE = True
+            else:
+                try:
+                    v = userdata.get(name)
+                    val = str(v).strip() if v else ""
+                except Exception:
+                    val = ""
+                with _SECRET_LOCK:
+                    _COLAB_SECRET_CACHE[name] = val
+                if val:
+                    return val
     return (os.environ.get(name) or fallback or "").strip()
 
 

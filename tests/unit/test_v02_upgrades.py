@@ -830,7 +830,7 @@ def test_strict_llm_batch_parser_and_meta_comment_rejection(tmp_path, monkeypatc
             '(Tidak ada terjemahan yang tepat, mungkin "tidak berkelas")' if ln == "没品"
             else ("(Tidak dapat diterjemahkan karena kalimat rusak)" if ln == "22 C" else "Halo")
             for ln in lines
-        ] if m == "gemini-3.6-flash" else [
+        ] if m == ns["GEMINI_MODELS"][0] else [
             "Tidak berkelas" if (m == "gemini-flash-lite-latest" and ln == "没品") else None
             for ln in lines
         ]
@@ -951,7 +951,7 @@ def test_consensus_drop_on_long_cjk_ocr_gibberish(tmp_path, monkeypatch):
 
     def _gem(lines, model):
         calls["gem"].append(model)
-        if model == "gemini-3.6-flash":
+        if model == ns["GEMINI_MODELS"][0]:
             return ["Halo" if x == "你好" else "[DROP]" for x in lines]
         if model == "gemini-flash-lite-latest":
             return ["[DROP]" for _ in lines]
@@ -971,7 +971,7 @@ def test_consensus_drop_on_long_cjk_ocr_gibberish(tmp_path, monkeypatch):
     assert failed == []
     assert out_segs[0]["text_id"] == "Halo"
     assert all(s.get("drop") is True and s["text_id"] == "" for s in out_segs[1:])
-    assert calls["gem"] == ["gemini-3.6-flash", "gemini-flash-lite-latest"]
+    assert calls["gem"] == list(ns["GEMINI_MODELS"][:2])
     assert ns["_cache_get"](g1) == "__DROP_CONFIRMED__"
 
     ns["cf_translate"] = lambda *a, **kw: (_ for _ in ()).throw(AssertionError("cache should hit"))

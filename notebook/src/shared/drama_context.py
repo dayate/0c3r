@@ -12,9 +12,11 @@ META_EXTS = (".json", ".txt")
 DEFAULT_ROLE_WORDS = ("总裁", "董事长", "总经理", "副总裁", "集团", "董事", "总裁夫人")
 _DEFAULT_GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
 _DEFAULT_GEMINI_MODELS = (
-    "gemini-3.6-flash",
-    "gemini-flash-lite-latest",
     "gemini-3.1-flash-lite",
+    "gemini-flash-lite-latest",
+    "gemini-3.5-flash-lite",
+    "gemini-3-flash-preview",
+    "gemini-3.8-flash",
 )
 _CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
 _GENERIC_ROLE_MARKERS = (

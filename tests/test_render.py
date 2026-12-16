@@ -159,7 +159,7 @@ def test_local_translate_chain_and_overrides(tmp_path, monkeypatch):
         )[1]
         segs3, failed3 = lp.translate_segments([{"text_zh": "测试"}])
         assert failed3 == [] and segs3[0]["text_id"] == "Tes"
-        assert calls2 == list(lp.CF_MODELS) + ["gemini-3.6-flash", "gemini-flash-lite-latest"]
+        assert calls2 == list(lp.CF_MODELS) + list(lp.GEMINI_MODELS[:2])
         assert lp._cache_prov.get(lp._cache_key("测试")) == "gemini-flash-lite-latest"
 
         lp._cache.clear()

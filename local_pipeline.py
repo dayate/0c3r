@@ -188,16 +188,18 @@ CF_API_URL = (
     if CF_ACCOUNT_ID else ""
 )
 CF_MODELS = [
-    "@cf/mistralai/mistral-small-3.1-24b-instruct",
+    "@cf/aisingapore/gemma-sea-lion-v4-27b-it",
     "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
 ]
 LLAMA_MODEL = CF_MODELS[0]
 LLAMA_MAX_TOKENS = 4096
 GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
 GEMINI_MODELS = [
-    "gemini-3.6-flash",
-    "gemini-flash-lite-latest",
     "gemini-3.1-flash-lite",
+    "gemini-flash-lite-latest",
+    "gemini-3.5-flash-lite",
+    "gemini-3-flash-preview",
+    "gemini-3.8-flash",
 ]
 TIPROUTER_URL = "https://api.ciprouter.com/v1/chat/completions"
 STEP_MODEL = "step-3.7-flash"
@@ -1087,11 +1089,32 @@ def save_cache():
     write_json_atomic(_prov_path, _cache_prov)
 
 
-def _translate_via_api(url, key, model, lines, timeout, max_tokens=None, down_key=None):
+def _needs_no_reasoning(model):
+    m = str(model or "").lower()
+    return m.startswith("gemini-3") and "flash" in m and "lite" not in m
+
+
+def _parse_429_info(err_body):
+    err_low = str(err_body or "").lower()
+    is_daily = any(tok in err_low for tok in ("perday", "per_day", "daily", "requests_per_model_per_day"))
+    is_pm = any(tok in err_low for tok in ("perminute", "per_minute", "requests_per_minute", "rpm"))
+    retry_after = None
+    m_rd = re.search(r'"retrydelay"\s*:\s*"(\d+(?:\.\d+)?)s"', err_low) or re.search(r'retry in\s+(\d+(?:\.\d+)?)s', err_low)
+    if m_rd:
+        try:
+            retry_after = float(m_rd.group(1))
+        except Exception:
+            retry_after = None
+    if retry_after is not None and retry_after > 120:
+        is_daily = True
+    return is_daily, is_pm, retry_after
+
+
+def _translate_via_api_ex(url, key, model, lines, timeout, max_tokens=None, down_key=None):
     if down_key and is_down(down_key):
-        return None
+        return None, "down"
     if not key:
-        return None
+        return None, "quota"
     lines = [apply_name_overrides(x) for x in lines]
     user = "Terjemahkan baris-baris ini:\n" + "\n".join(
         f"{n}. {s}" for n, s in enumerate(lines, 1))
@@ -1099,6 +1122,8 @@ def _translate_via_api(url, key, model, lines, timeout, max_tokens=None, down_ke
                "messages": [{"role": "system", "content": _build_translate_system()},
                             {"role": "user", "content": user}],
                "temperature": 0}
+    if _needs_no_reasoning(model):
+        payload["reasoning_effort"] = "none"
     if max_tokens:
         payload["max_tokens"] = max_tokens
     req = urllib.request.Request(
@@ -1115,16 +1140,32 @@ def _translate_via_api(url, key, model, lines, timeout, max_tokens=None, down_ke
             break
         except urllib.error.HTTPError as e:
             if e.code == 429:
+                err_body = ""
+                try:
+                    err_body = (e.read() or b"").decode("utf-8", "ignore")
+                except Exception:
+                    pass
+                is_daily, is_pm, retry_after = _parse_429_info(err_body)
                 if down_key:
-                    mark_429(down_key)
-                return None
+                    mark_429(down_key, daily=is_daily, retry_after=retry_after, per_minute=is_pm)
+                return None, "quota"
+            if e.code in (401, 403):
+                if down_key:
+                    _DOWN_UNTIL[down_key] = time.time() + 10**9
+                log.warning("[tr] %s ditolak (HTTP %s), key dilewati sisa sesi", down_key or model, e.code)
+                return None, "quota"
+            if e.code in (400, 404):
+                if down_key:
+                    _DOWN_UNTIL[down_key] = time.time() + 10**9
+                log.warning("[tr] %s tidak tersedia (HTTP %s), dilewati sisa sesi", model, e.code)
+                return None, "model_unavailable"
             if e.code in (500, 502, 503, 504) and attempt == 1:
                 log.warning("[tr] %s: HTTP %s, retry %s dtk",
                             model, e.code, TRANSLATE_RETRY_DELAY)
                 time.sleep(TRANSLATE_RETRY_DELAY)
                 continue
             log.warning("[tr] %s gagal: HTTP %s", model, e.code)
-            return None
+            return None, "transient"
         except Exception as e:
             if attempt == 1:
                 log.warning("[tr] %s: %s, retry %s dtk",
@@ -1132,9 +1173,9 @@ def _translate_via_api(url, key, model, lines, timeout, max_tokens=None, down_ke
                 time.sleep(TRANSLATE_RETRY_DELAY)
                 continue
             log.warning("[tr] %s gagal: %s: %s", model, type(e).__name__, str(e)[:100])
-            return None
+            return None, "transient"
     if content is None:
-        return None
+        return None, "transient"
     indexed = {}
     dup_idx = False
     plain = []
@@ -1154,13 +1195,18 @@ def _translate_via_api(url, key, model, lines, timeout, max_tokens=None, down_ke
         if dup_idx or len(indexed) != len(lines) or not all(i in indexed for i in range(1, len(lines) + 1)):
             log.warning("[tr] %s: indeks baris tidak cocok (%d vs %d)",
                         model, len(indexed), len(lines))
-            return None
-        return [indexed[i] for i in range(1, len(lines) + 1)]
+            return None, "format"
+        return [indexed[i] for i in range(1, len(lines) + 1)], "ok"
     if len(plain) != len(lines) or any(is_llm_meta_comment(x) for x in plain):
         log.warning("[tr] %s: jumlah baris tidak cocok (%d vs %d)",
                     model, len(plain), len(lines))
-        return None
-    return plain
+        return None, "format"
+    return plain, "ok"
+
+
+def _translate_via_api(url, key, model, lines, timeout, max_tokens=None, down_key=None):
+    out, _ = _translate_via_api_ex(url, key, model, lines, timeout, max_tokens=max_tokens, down_key=down_key)
+    return out
 
 
 _NO_KEY_PROVIDERS = set()
@@ -1204,8 +1250,11 @@ def _get_gemini_keys():
     return keys
 
 
+_GEMINI_RR_IDX = 0
+
+
 def gemini_translate(lines, model):
-    global _GEMINI_KEY_WARNED
+    global _GEMINI_KEY_WARNED, _GEMINI_RR_IDX
     keys = _get_gemini_keys()
     if not keys:
         _NO_KEY_PROVIDERS.add(model)
@@ -1213,12 +1262,23 @@ def gemini_translate(lines, model):
             log.warning("[tr] Gemini: GEMINI_API_KEY tidak ada di env")
             _GEMINI_KEY_WARNED = True
         return None
-    for idx, key in enumerate(keys, 1):
+    start = _GEMINI_RR_IDX % len(keys)
+    _GEMINI_RR_IDX += 1
+    for off in range(len(keys)):
+        k_pos = (start + off) % len(keys)
+        idx = k_pos + 1
+        key = keys[k_pos]
         dk = model if len(keys) == 1 else f"{model}#k{idx}"
-        out = _translate_via_api(GEMINI_API_URL, key, model, lines,
-                                 TRANSLATE_TIMEOUT, down_key=dk)
-        if out is not None:
+        out, kind = _translate_via_api_ex(GEMINI_API_URL, key, model, lines, TRANSLATE_TIMEOUT, down_key=dk)
+        if kind == "ok" and out is not None:
             return out
+        if kind == "model_unavailable":
+            _DOWN_UNTIL[model] = time.time() + 10**9
+            for j in range(1, len(keys) + 1):
+                _DOWN_UNTIL[f"{model}#k{j}"] = time.time() + 10**9
+            return None
+        if kind in ("transient", "format"):
+            return None
     return None
 
 
@@ -1257,17 +1317,30 @@ _DOWN_UNTIL = {}
 _COUNT_429 = {}
 
 
-def mark_429(provider):
+def mark_429(provider, daily=False, retry_after=None, per_minute=False):
     n = _COUNT_429.get(provider, 0) + 1
     _COUNT_429[provider] = n
-    cooldown = 60 if n < 3 else 10**9
+    is_lim = bool(daily or (not per_minute and n >= 3))
+    if is_lim:
+        cooldown = 10**9
+        tag = "sisa sesi (limit harian)" if daily else "sisa sesi"
+    else:
+        cooldown = max(15, min(90, int(round(retry_after)))) if retry_after else 60
+        tag = f"{cooldown} dtk (limit/menit)" if per_minute else f"{cooldown} dtk"
     _DOWN_UNTIL[provider] = time.time() + cooldown
-    log.warning("[tr] %s kena 429 ke-%d, jeda %s", provider, n,
-                "60 dtk" if n < 3 else "sisa sesi")
+    log.warning("[tr] %s kena 429 ke-%d, jeda %s", provider, n, tag)
 
 
 def is_down(provider):
-    return time.time() < _DOWN_UNTIL.get(provider, 0)
+    now = time.time()
+    if now < _DOWN_UNTIL.get(provider, 0):
+        return True
+    p_str = str(provider or "")
+    if "#k" not in p_str and p_str in set(GEMINI_MODELS):
+        keys = _get_gemini_keys()
+        if len(keys) > 1:
+            return all(now < _DOWN_UNTIL.get(f"{p_str}#k{idx}", 0) for idx in range(1, len(keys) + 1))
+    return False
 
 
 def _clean_id(text):
@@ -1453,8 +1526,9 @@ def translate_segments(segs):
         log.info("[tr] %s total tersimpan %d/%d (sisa %d)", label, n_total, len(still), len(_belum()))
 
     for _m in CF_MODELS:
+        _cs_cf = TRANSLATE_CHUNK if ("sea-lion" in _m.lower() or "gemma" in _m.lower()) else int(globals().get("LLAMA_CHUNK", 25))
         _run_rung(lambda chunk, _m=_m: cf_translate(chunk, _m), _m, down_key=_m,
-                  chunk_size=int(globals().get("LLAMA_CHUNK", 25)))
+                  chunk_size=_cs_cf)
     for _m in GEMINI_MODELS:
         _run_rung(lambda chunk, _m=_m: gemini_translate(chunk, _m), _m, down_key=_m)
     _run_rung(lambda chunk: tiprouter_translate(chunk, STEP_MODEL), "step", down_key="step")

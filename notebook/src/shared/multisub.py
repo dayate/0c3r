@@ -735,6 +735,8 @@ def detect_batch_alignment_shift(zh_lines, id_lines, glossary_names=None):
                 for d in (-1, -2, 1, 2):
                     j = i + d
                     if 0 <= j < n and zk not in zh_lines[j] and iv in id_lines[j].lower():
+                        zh_j = str(zh_lines[j] or "").strip()
+                        _next_cont_heads = ("把", "被", "让", "给", "还有", "还是", "但是", "可是", "却", "就", "才", "也", "都")
                         is_benign_split = (
                             d == 1
                             and not zh_i.endswith(("。", "！", "？", "!", "?"))
@@ -742,6 +744,9 @@ def detect_batch_alignment_shift(zh_lines, id_lines, glossary_names=None):
                                 zh_i.endswith(_split_tail_chars)
                                 or zh_i.startswith(_split_head_chars)
                                 or zh_i.endswith(zk)
+                                or f"{zk}的" in zh_i
+                                or "除了" in zh_i
+                                or zh_j.startswith(_next_cont_heads)
                             )
                         )
                         name_hits.append((zk, i, j, is_benign_split))
