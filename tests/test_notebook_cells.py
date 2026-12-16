@@ -710,7 +710,7 @@ def test_notebook_profiles_and_build(tmp_path, monkeypatch):
         nb_path = os.path.join(BASE, "notebook", out_name)
         assert os.path.getsize(nb_path) < 35_000, os.path.getsize(nb_path)
         nb = json.load(open(nb_path, encoding="utf-8"))
-        assert len(nb["cells"]) == 19, len(nb["cells"])
+        assert len(nb["cells"]) == 21, len(nb["cells"])
         headers = [c for c in nb["cells"] if "".join(c.get("source", [])).startswith("## ")]
         assert headers and all(c["cell_type"] == "markdown" for c in headers)
         code_cells = [c for c in nb["cells"] if c["cell_type"] == "code"]
@@ -758,6 +758,7 @@ def test_notebook_profiles_and_build(tmp_path, monkeypatch):
 
         for stg in ("calibrate", "ocr", "translate", "render", "retry", "merge_srt", "merge_vid"):
             assert any(f'run_stage(globals(), "{stg}")' in s for s in srcs), stg
+        assert any("run_batch(globals())" in s and 'BATCH_ORDER = "series_first"' in s for s in srcs)
 
         if prof == "colab":
             assert "nvidia-cudnn-cu13" in install_src and "nvidia-cublas-cu12" in install_src

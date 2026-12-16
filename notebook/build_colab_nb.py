@@ -113,6 +113,18 @@ def _thin_stage_cell(stage_name, default_repo_dir):
     )
 
 
+def _thin_batch_cell(default_repo_dir):
+    return (
+        'BATCH_SERIES = []  # contoh: ["Judul A", "Judul B"] atau "ALL_ACTIVE" (kosong = pakai UI)\n'
+        'BATCH_ORDER = "series_first"  # "series_first" (disarankan) atau "stage_first"\n'
+        'BATCH_STAGES = ["calibrate", "ocr", "translate", "render", "merge_srt", "merge_vid"]\n'
+        "BATCH_AUTO_RETRY = True\n"
+        "BATCH_CLEAN_LOCAL = True\n\n"
+        + _bootstrap_src_lines(default_repo_dir)
+        + "\nfrom nb_runtime import run_batch\nrun_batch(globals())"
+    )
+
+
 def main():
     ap = argparse.ArgumentParser(description="Build notebook Suba")
     ap.add_argument("--profile", choices=("colab", "kaggle"), default="colab",
@@ -179,6 +191,8 @@ def main():
         c(config),
         c("## 3 — Kalibrasi Konteks & ROI (Cek Preview & Pinyin)", "md"),
         c(_thin_stage_cell("calibrate", default_repo_dir)),
+        c("## 3B — Batch Mode Auto-Run (Opsional — Multi-Series Otomatis)", "md"),
+        c(_thin_batch_cell(default_repo_dir)),
         c("## 4 — Extract & OCR Cepat V3 (+ Whisper/FunASR Opsional)", "md"),
         c(_thin_stage_cell("ocr", default_repo_dir)),
         c("## 5 — Translate per Episode (Auto-Glossary → Gemini → Llama)", "md"),

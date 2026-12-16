@@ -1,5 +1,7 @@
+import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 
@@ -51,6 +53,46 @@ def _frame_shape(vid_path):
         raise RuntimeError(f"ukuran frame tidak dikenali ({n} bytes): {vid_path}")
     _SHAPE_CACHE[vid_path] = shape
     return shape
+
+
+def series_local_slug(drama_name):
+    """Build deterministic filesystem-safe slug for per-series local disk isolation."""
+    name = str(drama_name or "").strip()
+    if not name:
+        return ""
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._-")[:48] or "series"
+    digest = hashlib.sha1(name.encode("utf-8")).hexdigest()[:8]
+    return f"{safe}_{digest}"
+
+
+def local_episodes_dir(local_dir=None, drama_name=None):
+    """Return isolated local episodes directory per series (flat when DRAMA_NAME is empty)."""
+    ld = local_dir if local_dir is not None else globals().get("LOCAL_DIR", "/content/suba_local")
+    dn = drama_name if drama_name is not None else globals().get("DRAMA_NAME", "")
+    slug = series_local_slug(dn)
+    return os.path.join(ld, "episodes", slug) if slug else os.path.join(ld, "episodes")
+
+
+def cleanup_local_episodes(local_dir=None, drama_name=None):
+    """Remove only the isolated local episode cache for a given series."""
+    ld = local_dir if local_dir is not None else globals().get("LOCAL_DIR", "/content/suba_local")
+    dn = drama_name if drama_name is not None else globals().get("DRAMA_NAME", "")
+    slug = series_local_slug(dn)
+    if not ld or not slug:
+        return False, 0
+    parent = os.path.abspath(os.path.join(ld, "episodes"))
+    target = os.path.abspath(os.path.join(parent, slug))
+    if os.path.dirname(target) != parent or not os.path.isdir(target):
+        return False, 0
+    freed = 0
+    for root, _dirs, files in os.walk(target):
+        for fn in files:
+            try:
+                freed += os.path.getsize(os.path.join(root, fn))
+            except OSError:
+                pass
+    shutil.rmtree(target, ignore_errors=True)
+    return (not os.path.exists(target)), freed
 
 
 def resolve_video_path(vid_path):

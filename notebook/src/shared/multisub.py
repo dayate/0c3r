@@ -451,7 +451,7 @@ def detect_dialog_band(segs, dialog_band_override=None):
 
 def _is_phone_ui_noise(txt):
     s = str(txt or "").strip()
-    if re.search(r"\b(?:PQRS|PORS|TUV|TUY|WXYZ|WXY2)\b", s):
+    if re.search(r"\b(?:PQRS|PQRD|PQR5|PORS|TUV|TUY|WXYZ|WXY2)\b", s):
         return True
     if "#" in s and re.search(r"\b\d+\s+[A-Za-z0-9]{2,5}\b", s) and not _CJK_RE.search(s):
         return True
@@ -678,8 +678,16 @@ def is_latin_ocr_noise(text):
         return True
     if re.search(r"\b(?:[a-z]+\d+[a-z]+\d*|\d+[a-z]+\d+)\b", s):
         return True
-    if re.search(r"\b(?:PQRS|PORS|TUV|TUY|WXYZ|WXY2)\b", s):
+    if re.search(r"\b(?:PQRS|PQRD|PQR5|PORS|TUV|TUY|WXYZ|WXY2)\b", s):
         return True
+    if re.fullmatch(r"\d+\s+[A-Za-z]{2,4}\s+\d+(?:\s+[A-Za-z0-9]{1,5}\s+\d+)*", s):
+        _short_conn = frozenset({"to", "of", "or", "in", "on", "at", "by", "vs", "am", "pm", "and", "per", "for"})
+        alpha_toks = [t for t in s.split() if t.isalpha()]
+        if alpha_toks and all(t.lower() not in _short_conn for t in alpha_toks) and all(t.upper() not in _UNIT_ALLOW for t in alpha_toks):
+            return True
+    if re.fullmatch(r"[A-Za-z]{5,}", s) and not re.search(r"[aeiouyAEIOUY]", s):
+        if s.upper() not in _KEEP_ACRONYMS and s.upper() not in _UNIT_ALLOW:
+            return True
     if re.search(r"([A-Za-z])\1{3,}", s):
         return True
     if len(s.split()) >= 3 and re.search(r"\b(?:DEPART\w*|EXPIRE\w*|ISSUED)\b", s, re.IGNORECASE):

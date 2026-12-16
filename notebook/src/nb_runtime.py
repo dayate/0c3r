@@ -134,3 +134,12 @@ def run_stage(ns, stage_name, src_dir=SRC_DIR, shared_dir=SHARED_DIR):
         src_dir=src_dir,
         shared_dir=shared_dir,
     )
+
+
+def run_batch(ns, src_dir=SRC_DIR, shared_dir=SHARED_DIR):
+    run_cells(
+        ns,
+        ["cell_03b_batch.py"],
+        src_dir=src_dir,
+        shared_dir=shared_dir,
+    )

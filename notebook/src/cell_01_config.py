@@ -218,16 +218,19 @@ _TEMPLATE_DEFAULTS = {
 
 
 def _sync_debug_log_dir():
-    """Rotate active debug-log file when BASE_OUT_DIR changes across drama runs."""
+    """Rotate active debug-log file lazily when BASE_OUT_DIR changes across drama runs."""
     import sys as _sys_cfg
     if not getattr(_sys_cfg.stdout, "_suba_debug_tee", False):
         return
-    _cur = getattr(getattr(_sys_cfg.stdout, "_log", None), "name", None)
+    _cur = getattr(_sys_cfg.stdout, "_log_path", None) or getattr(getattr(_sys_cfg.stdout, "_log", None), "name", None)
     _want = os.path.abspath(os.path.join(BASE_OUT_DIR, "log-colab.txt"))
     if not _cur or os.path.abspath(_cur) == _want:
         return
     if callable(globals().get("stop_debug_log")):
-        globals()["stop_debug_log"]()
+        try:
+            globals()["stop_debug_log"](quiet=True)
+        except TypeError:
+            globals()["stop_debug_log"]()
     else:
         _logf = None
         for _nm in ("stdout", "stderr"):
@@ -243,8 +246,12 @@ def _sync_debug_log_dir():
                 _logf.close()
             except Exception:
                 pass
-    if callable(globals().get("_install_debug_log")):
-        globals()["_install_debug_log"]()
+    _inst = globals().get("_install_debug_log")
+    if callable(_inst):
+        try:
+            _inst(lazy=True, announce=False)
+        except TypeError:
+            _inst()
 
 
 _MANUAL_EP_OVERRIDE = False
@@ -562,7 +569,10 @@ def _pause_debug_log():
     was_active = bool(getattr(_sys_p.stdout, "_suba_debug_tee", False))
     if was_active and callable(globals().get("stop_debug_log")):
         try:
-            globals()["stop_debug_log"]()
+            try:
+                globals()["stop_debug_log"](quiet=True)
+            except TypeError:
+                globals()["stop_debug_log"]()
         except Exception:
             pass
     return was_active
@@ -571,7 +581,10 @@ def _pause_debug_log():
 def _resume_debug_log(was_active):
     if was_active and callable(globals().get("_install_debug_log")):
         try:
-            globals()["_install_debug_log"]()
+            try:
+                globals()["_install_debug_log"](lazy=True, announce=False)
+            except TypeError:
+                globals()["_install_debug_log"]()
         except Exception:
             pass
 

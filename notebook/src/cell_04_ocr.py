@@ -753,6 +753,7 @@ def _run_ocr_multi_gpu(pending_videos, n_workers):
         "PER_EP_DIR": PER_EP_DIR,
         "WORK_DIR": WORK_DIR,
         "LOCAL_DIR": globals().get("LOCAL_DIR", ""),
+        "LOCAL_EPISODES_DIR": local_episodes_dir(),
     }
     cfg_path = os.path.join(mp_dir, "ocr_worker_cfg.json")
     write_json_atomic(cfg_path, cfg_snap)
@@ -782,7 +783,7 @@ def _run_ocr_multi_gpu(pending_videos, n_workers):
         "globals().update(cfg)",
         "ROI = tuple(ROI); WIDE_ROI = tuple(WIDE_ROI); OVERLAY_ROI = tuple(OVERLAY_ROI)",
         "ROLE_WORDS = tuple(ROLE_WORDS)",
-        "def local_episode_path(v): return os.path.join(LOCAL_DIR, 'episodes', os.path.basename(v)) if LOCAL_DIR else v",
+        "def local_episode_path(v): return os.path.join(LOCAL_EPISODES_DIR, os.path.basename(v)) if LOCAL_EPISODES_DIR else (os.path.join(LOCAL_DIR, 'episodes', os.path.basename(v)) if LOCAL_DIR else v)",
         "_SHAPE_CACHE = {}",
         "_engine = None",
         "_OPENCC_CONV = None",

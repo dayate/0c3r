@@ -22,7 +22,7 @@ def _local_sample_video(vp):
     if not local_dir or not vp or not os.path.isfile(vp):
         return vp
     try:
-        ep_dir = os.path.join(local_dir, "episodes")
+        ep_dir = local_episodes_dir(local_dir)
         os.makedirs(ep_dir, exist_ok=True)
         dst = os.path.join(ep_dir, os.path.basename(vp))
         if os.path.exists(dst) and os.path.getsize(dst) == os.path.getsize(vp):
@@ -445,12 +445,13 @@ def build_roi_calibrator_ui(videos, init_roi, base_out_dir):
     return box
 
 
-_roi_ui = build_roi_calibrator_ui(_calib_videos, ROI, BASE_OUT_DIR) if _calib_videos else None
-if _roi_ui is None and _preview_jpg and os.path.exists(_preview_jpg):
-    print(f"[kalibrasi] Preview ROI: {_preview_jpg}", flush=True)
-    try:
-        from IPython.display import Image as _IPyImage, display as _ipy_display
-        _ipy_display(_IPyImage(filename=_preview_jpg, width=360))
-    except Exception:
-        pass
+if not globals().get("_BATCH_NON_INTERACTIVE", False):
+    _roi_ui = build_roi_calibrator_ui(_calib_videos, ROI, BASE_OUT_DIR) if _calib_videos else None
+    if _roi_ui is None and _preview_jpg and os.path.exists(_preview_jpg):
+        print(f"[kalibrasi] Preview ROI: {_preview_jpg}", flush=True)
+        try:
+            from IPython.display import Image as _IPyImage, display as _ipy_display
+            _ipy_display(_IPyImage(filename=_preview_jpg, width=360))
+        except Exception:
+            pass
 

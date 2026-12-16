@@ -1,0 +1,447 @@
+import json
+import os
+import time
+
+if "list_episode_videos" not in globals():
+    from shared.srt_utils import list_episode_videos
+if "cleanup_local_episodes" not in globals():
+    from shared.media import cleanup_local_episodes
+
+BATCH_ALL_STAGES = ("calibrate", "ocr", "translate", "render", "merge_srt", "merge_vid")
+BATCH_DEFAULT_STAGES = BATCH_ALL_STAGES
+BATCH_VALID_ORDERS = ("series_first", "stage_first")
+
+
+def normalize_batch_stages(stages):
+    """Validate and normalize stage selection into canonical pipeline order."""
+    if stages is None:
+        return list(BATCH_DEFAULT_STAGES)
+    if isinstance(stages, str):
+        raw_items = [s.strip().lower() for s in stages.split(",") if s.strip()]
+    else:
+        raw_items = [str(s or "").strip().lower() for s in stages if str(s or "").strip()]
+    if not raw_items:
+        return []
+    invalid = [s for s in raw_items if s not in BATCH_ALL_STAGES]
+    if invalid:
+        raise ValueError(
+            f"Stage batch tidak valid: {', '.join(invalid)} "
+            f"(pilihan: {', '.join(BATCH_ALL_STAGES)})"
+        )
+    wanted = set(raw_items)
+    return [s for s in BATCH_ALL_STAGES if s in wanted]
+
+
+def resolve_batch_queue(entries, selection, include_done=False):
+    """Resolve user batch selection against discovered series entries."""
+    warnings = []
+    valid_entries = [e for e in (entries or ()) if not e.get("conflict")]
+    conflict_warnings = [
+        f"lewati '{e.get('name') or e.get('key')}': konflik bucket"
+        for e in (entries or ())
+        if e.get("conflict")
+    ]
+
+    if selection is None or (isinstance(selection, str) and selection.strip().upper() == "ALL_ACTIVE"):
+        chosen = [
+            e for e in valid_entries
+            if include_done or e.get("status") in ("ON-PROGRESS", "WAITING")
+        ]
+        return chosen, conflict_warnings
+
+    if isinstance(selection, str) and selection.strip().upper() == "ALL":
+        return list(valid_entries), conflict_warnings
+
+    req_list = [selection] if isinstance(selection, str) else list(selection or ())
+    by_lookup = {}
+    for e in valid_entries:
+        for k in (e.get("key"), e.get("name")):
+            if k:
+                by_lookup[str(k).strip().lower()] = e
+    conflicted_lookup = {
+        str(k).strip().lower(): e
+        for e in (entries or ())
+        if e.get("conflict")
+        for k in (e.get("key"), e.get("name"))
+        if k
+    }
+
+    chosen = []
+    seen_keys = set()
+    for raw in req_list:
+        token = str(raw or "").strip()
+        if not token:
+            continue
+        low = token.lower()
+        if low in conflicted_lookup:
+            warnings.append(f"lewati '{token}': konflik bucket")
+            continue
+        hit = by_lookup.get(low)
+        if not hit:
+            warnings.append(f"series '{token}' tidak ditemukan")
+            continue
+        k = (hit.get("key") or hit.get("name") or "").lower()
+        if k not in seen_keys:
+            seen_keys.add(k)
+            chosen.append(hit)
+    return chosen, warnings
+
+
+def reset_series_transient_state(ns):
+    """Reset per-series counters and caches in the notebook namespace."""
+    ns["STAGE_TIMES"] = {
+        "extract": 0.0,
+        "ocr": 0.0,
+        "whisper": 0.0,
+        "rescan": 0.0,
+        "fusi": 0.0,
+        "translate": 0.0,
+        "render": 0.0,
+    }
+    ns["_PIPELINE_T0"] = time.time()
+    ns["DROPPED"] = {}
+    ns["LINES"] = {}
+    ns["FAILED_EPISODES"] = []
+    if isinstance(ns.get("_SHAPE_CACHE"), dict):
+        ns["_SHAPE_CACHE"].clear()
+
+
+def _ep_has_missing_translation(ep_json):
+    try:
+        with open(ep_json, encoding="utf-8") as f:
+            payload = json.load(f)
+    except Exception:
+        return True
+    if not isinstance(payload, dict):
+        return True
+    for seg in payload.get("segments", []):
+        if seg.get("drop"):
+            continue
+        zh = (seg.get("text_zh") or "").strip()
+        if zh and not (seg.get("text_id") or "").strip():
+            return True
+    return False
+
+
+def check_series_completeness(ns, require_ocr=True, require_translate=True, require_render=True):
+    """Verify per-episode artifacts for the currently selected series."""
+    ep_dir = ns.get("EPISODES_DIR") or ""
+    per_ep_dir = ns.get("PER_EP_DIR") or ""
+    hardsub_dir = ns.get("HARDSUB_EP_DIR") or ""
+    max_eps = ns.get("MAX_EPISODES", 200)
+    videos = list_episode_videos(ep_dir, max_eps) if ep_dir else []
+    if not videos:
+        return {
+            "ok": False,
+            "total": 0,
+            "missing_ocr": [],
+            "missing_translate": [],
+            "missing_render": [],
+            "reason": "no_videos",
+        }
+
+    missing_ocr, missing_tr, missing_render = [], [], []
+    for vp in videos:
+        stem = os.path.splitext(os.path.basename(vp))[0]
+        ep_json = os.path.join(per_ep_dir, f"{stem}_ocr.json")
+        id_srt = os.path.join(per_ep_dir, f"{stem}_id.srt")
+        rev_json = os.path.join(per_ep_dir, f"{stem}_review.json")
+        hard_mp4 = os.path.join(hardsub_dir, f"{stem}_id_hardsub.mp4")
+
+        ocr_bad = not os.path.isfile(ep_json)
+        if not ocr_bad:
+            try:
+                with open(ep_json, encoding="utf-8") as f:
+                    json.load(f)
+            except Exception:
+                ocr_bad = True
+        if ocr_bad:
+            if require_ocr:
+                missing_ocr.append(vp)
+            continue
+
+        if require_translate:
+            if os.path.exists(rev_json) or not os.path.isfile(id_srt) or _ep_has_missing_translation(ep_json):
+                missing_tr.append(vp)
+                continue
+
+        if require_render:
+            try:
+                has_hard = os.path.isfile(hard_mp4) and os.path.getsize(hard_mp4) > 0
+            except OSError:
+                has_hard = False
+            if not has_hard:
+                missing_render.append(vp)
+
+    ok = (
+        (not missing_ocr if require_ocr else True)
+        and (not missing_tr if require_translate else True)
+        and (not missing_render if require_render else True)
+    )
+    return {
+        "ok": ok,
+        "total": len(videos),
+        "missing_ocr": missing_ocr,
+        "missing_translate": missing_tr,
+        "missing_render": missing_render,
+        "reason": "" if ok else "incomplete_episodes",
+    }
+
+
+def _write_batch_summary_atomic(path, payload):
+    if not path:
+        return
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
+def _fmt_bytes(num_bytes):
+    b = float(num_bytes or 0)
+    if b <= 0:
+        return "0 B"
+    for unit in ("B", "KB", "MB", "GB"):
+        if b < 1024.0 or unit == "GB":
+            return f"{b:.1f} {unit}" if unit != "B" else f"{int(b)} B"
+        b /= 1024.0
+    return f"{int(num_bytes)} B"
+
+
+def _print_batch_summary(summary):
+    print("\n=== Ringkasan Batch Mode ===", flush=True)
+    print(
+        f"Order: {summary.get('order')} | Stages: {', '.join(summary.get('stages') or ())} | "
+        f"Total waktu: {summary.get('elapsed_s', 0.0):.1f}s",
+        flush=True,
+    )
+    for w in summary.get("warnings") or ():
+        print(f"[batch] PERINGATAN: {w}", flush=True)
+    print("Series | Status | Stages | Waktu | Local Freed | Catatan", flush=True)
+    for rec in summary.get("series") or ():
+        note = rec.get("error") or ""
+        if not note and rec.get("status") == "INCOMPLETE":
+            rem = rec.get("retry_remaining") or {}
+            note = f"sisa ocr={rem.get('ocr', 0)}, tr={rem.get('translate', 0)}, render={rem.get('render', 0)}"
+        elif rec.get("retry_ran") and not note:
+            note = "auto-retry OK"
+        print(
+            f"{rec.get('name')} | {rec.get('status')} | "
+            f"{','.join(rec.get('stages_done') or ()) or '-'} | "
+            f"{rec.get('elapsed_s', 0.0):.1f}s | "
+            f"{_fmt_bytes(rec.get('freed_local_bytes', 0))} | "
+            f"{note or '-'}",
+            flush=True,
+        )
+
+
+def run_batch_pipeline(
+    ns,
+    selection="ALL_ACTIVE",
+    order="series_first",
+    stages=None,
+    auto_retry=True,
+    clean_local=True,
+    include_done=False,
+    stage_runner=None,
+    cleanup_fn=None,
+    summary_path=None,
+):
+    """Run selected Suba pipeline stages across multiple series sequentially."""
+    if order not in BATCH_VALID_ORDERS:
+        raise ValueError(f"BATCH_ORDER tidak valid: '{order}' (pilihan: {', '.join(BATCH_VALID_ORDERS)})")
+    stage_list = normalize_batch_stages(stages)
+
+    if not ns.get("_SERIES_ENTRIES") and callable(ns.get("sync_all_series")):
+        ns["sync_all_series"](quiet=True)
+    entries = ns.get("_SERIES_ENTRIES") or []
+    queue, warnings = resolve_batch_queue(entries, selection, include_done=include_done)
+
+    t_batch0 = time.time()
+    if not queue:
+        print("[batch] Tidak ada series yang dipilih/ditemukan untuk dijalankan.", flush=True)
+        for w in warnings:
+            print(f"[batch] PERINGATAN: {w}", flush=True)
+        return {
+            "order": order,
+            "stages": stage_list,
+            "series": [],
+            "warnings": warnings,
+            "elapsed_s": 0.0,
+        }
+
+    if stage_runner is None:
+        import nb_runtime
+        stage_runner = nb_runtime.run_stage
+    if cleanup_fn is None:
+        cleanup_fn = ns.get("cleanup_local_episodes") or cleanup_local_episodes
+
+    records = []
+    rec_by_key = {}
+    for entry in queue:
+        rec = {
+            "name": entry.get("name") or entry.get("key"),
+            "key": entry.get("key") or entry.get("name"),
+            "status": "PENDING",
+            "stages_done": [],
+            "retry_ran": False,
+            "retry_remaining": {},
+            "freed_local_bytes": 0,
+            "elapsed_s": 0.0,
+            "error": "",
+            "_cleaned_local": False,
+        }
+        records.append(rec)
+        rec_by_key[rec["key"]] = rec
+
+    def _prepare_series(entry):
+        if callable(ns.get("select_series")):
+            ns["select_series"](entry["key"])
+        reset_series_transient_state(ns)
+
+    def _maybe_clean_local(entry, rec):
+        if clean_local and not rec.get("_cleaned_local"):
+            _removed, freed = cleanup_fn(ns.get("LOCAL_DIR"), ns.get("DRAMA_NAME") or entry["name"])
+            rec["freed_local_bytes"] += int(freed or 0)
+            rec["_cleaned_local"] = True
+
+    def _maybe_retry_and_gate_merge(entry, rec, req_stages):
+        need_render = ("render" in req_stages or "merge_vid" in req_stages)
+        need_tr = ("translate" in req_stages or "merge_srt" in req_stages or "merge_vid" in req_stages)
+        need_ocr = ("ocr" in req_stages or need_tr)
+        comp = check_series_completeness(
+            ns,
+            require_ocr=need_ocr,
+            require_translate=need_tr,
+            require_render=need_render,
+        )
+        if not comp["ok"] and auto_retry and comp.get("total", 0) > 0:
+            print(f"[batch] {entry['name']}: ditemukan episode belum lengkap — menjalankan auto-retry 1x", flush=True)
+            rec["retry_ran"] = True
+            stage_runner(ns, "retry")
+            comp = check_series_completeness(
+                ns,
+                require_ocr=need_ocr,
+                require_translate=need_tr,
+                require_render=need_render,
+            )
+        rec["retry_remaining"] = {
+            "ocr": len(comp["missing_ocr"]),
+            "translate": len(comp["missing_translate"]),
+            "render": len(comp["missing_render"]),
+        }
+        if not comp["ok"]:
+            rec["status"] = "INCOMPLETE"
+            print(
+                f"[batch] {entry['name']}: masih belum lengkap setelah retry — "
+                "lewati merge_vid dan pertahankan di ON-PROGRESS",
+                flush=True,
+            )
+            return False
+        return True
+
+    prev_non_interactive = ns.get("_BATCH_NON_INTERACTIVE", False)
+    ns["_BATCH_NON_INTERACTIVE"] = True
+    try:
+        if order == "series_first":
+            for idx, entry in enumerate(queue, 1):
+                rec = rec_by_key[entry["key"]]
+                t_s0 = time.time()
+                print(f"\n[batch {idx}/{len(queue)}] === Series: {entry['name']} ===", flush=True)
+                try:
+                    _prepare_series(entry)
+                    merge_checked = False
+                    merge_ok = True
+                    for stg in stage_list:
+                        if stg in ("merge_srt", "merge_vid") and not merge_checked:
+                            merge_checked = True
+                            merge_ok = _maybe_retry_and_gate_merge(entry, rec, stage_list)
+                            if "render" in stage_list:
+                                _maybe_clean_local(entry, rec)
+                        if stg == "merge_vid" and not merge_ok:
+                            continue
+                        stage_runner(ns, stg)
+                        rec["stages_done"].append(stg)
+                        if stg == "render" and "merge_srt" not in stage_list and "merge_vid" not in stage_list:
+                            _maybe_clean_local(entry, rec)
+                    if rec["status"] == "PENDING":
+                        rec["status"] = "DONE"
+                except Exception as exc:
+                    rec["status"] = "ERROR"
+                    rec["error"] = f"{type(exc).__name__}: {exc}"
+                    print(f"[batch] ERROR pada series '{entry['name']}': {rec['error']}", flush=True)
+                finally:
+                    rec["elapsed_s"] = round(time.time() - t_s0, 3)
+        else:
+            merge_gate = {}
+            failed_keys = set()
+            for stg in stage_list:
+                print(f"\n[batch] === Stage: {stg} ({len(queue)} series) ===", flush=True)
+                for idx, entry in enumerate(queue, 1):
+                    key = entry["key"]
+                    if key in failed_keys:
+                        continue
+                    rec = rec_by_key[key]
+                    t_s0 = time.time()
+                    try:
+                        _prepare_series(entry)
+                        if stg in ("merge_srt", "merge_vid") and key not in merge_gate:
+                            merge_gate[key] = _maybe_retry_and_gate_merge(entry, rec, stage_list)
+                            if "render" in stage_list:
+                                _maybe_clean_local(entry, rec)
+                        if stg == "merge_vid" and not merge_gate.get(key, True):
+                            continue
+                        print(f"[batch] [{stg}] ({idx}/{len(queue)}) {entry['name']}", flush=True)
+                        stage_runner(ns, stg)
+                        rec["stages_done"].append(stg)
+                        if stg == "render":
+                            rn_comp = check_series_completeness(
+                                ns,
+                                require_ocr=False,
+                                require_translate=False,
+                                require_render=True,
+                            )
+                            if rn_comp["ok"]:
+                                _maybe_clean_local(entry, rec)
+                    except Exception as exc:
+                        rec["status"] = "ERROR"
+                        rec["error"] = f"{type(exc).__name__}: {exc}"
+                        failed_keys.add(key)
+                        print(f"[batch] ERROR pada series '{entry['name']}' ({stg}): {rec['error']}", flush=True)
+                    finally:
+                        rec["elapsed_s"] = round(rec["elapsed_s"] + (time.time() - t_s0), 3)
+
+            for rec in records:
+                if rec["status"] == "PENDING":
+                    rec["status"] = "DONE"
+    finally:
+        ns["_BATCH_NON_INTERACTIVE"] = prev_non_interactive
+
+    clean_records = []
+    for rec in records:
+        item = {k: v for k, v in rec.items() if k != "_cleaned_local"}
+        clean_records.append(item)
+
+    if summary_path is None and callable(ns.get("_get_series_roots")):
+        try:
+            _in_r, out_r, _kag = ns["_get_series_roots"]()
+            if out_r and os.path.isdir(out_r):
+                summary_path = os.path.join(out_r, "batch_summary.json")
+        except Exception:
+            summary_path = None
+
+    summary = {
+        "order": order,
+        "stages": stage_list,
+        "series": clean_records,
+        "warnings": warnings,
+        "elapsed_s": round(time.time() - t_batch0, 3),
+    }
+    if summary_path:
+        try:
+            _write_batch_summary_atomic(summary_path, summary)
+        except OSError:
+            pass
+    _print_batch_summary(summary)
+    return summary

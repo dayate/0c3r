@@ -7,23 +7,23 @@ if "dlog" not in globals():
         return None
 
 LOCAL_DIR = globals().get("LOCAL_DIR", "/content/suba_local")
-LOCAL_EPISODES_DIR = os.path.join(LOCAL_DIR, "episodes")
 
 # @include srt_utils.py
 # @include media.py
 # @include fingerprints.py
 
+LOCAL_EPISODES_DIR = local_episodes_dir()
 _ocr_fingerprint = ocr_fingerprint
 _whisper_fingerprint = whisper_fingerprint
 
 
 def local_episode_path(vid_path):
-    return os.path.join(LOCAL_EPISODES_DIR, os.path.basename(vid_path))
+    return os.path.join(local_episodes_dir(), os.path.basename(vid_path))
 
 
 def copy_episode_to_local(vid_path):
-    os.makedirs(LOCAL_EPISODES_DIR, exist_ok=True)
     dst = local_episode_path(vid_path)
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
     try:
         if os.path.exists(dst) and os.path.getsize(dst) == os.path.getsize(vid_path):
             return dst

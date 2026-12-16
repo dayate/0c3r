@@ -6,15 +6,17 @@ Dokumentasi aktif untuk pipeline **Suba Hardsub V3.5** (pure OCR, auto-ROI, tran
 
 | Dokumen | Tujuan |
 |---|---|
+| [GLOSSARY.md](../GLOSSARY.md) | Daftar istilah resmi domain Suba (`Series`, `Stage`, `Batch Queue`, `Batch Order`, `ROI Lock`, dll.) |
 | [PRD.md](PRD.md) | Ringkasan produk, masalah V2 yang diselesaikan, scope, dan target metrik V3.5 |
 | [TECHNICAL-SPEC.md](TECHNICAL-SPEC.md) | Arsitektur sistem, struktur modul, spesifikasi komponen V3.5, dan konfigurasi default |
 | [GUIDE-KAGGLE.md](GUIDE-KAGGLE.md) | Panduan lengkap menjalankan `kaggle-suba-hardsub-v3.ipynb` secara privat di Kaggle 2x T4 |
 | [GUIDE-LOCAL.md](GUIDE-LOCAL.md) | Panduan menjalankan dan menguji pipeline secara lokal (`local_pipeline.py` / `gradio_app.py`) |
-| [adr/](adr/) | Catatan keputusan arsitektur (ADR-001 s.d. ADR-005) |
+| [adr/](adr/) | Catatan keputusan arsitektur (ADR-001 s.d. ADR-006) |
 
 ## Keputusan Arsitektur Aktif (V3.5)
 
-- **Notebook utama (19 cell):** `notebook/colab-suba-hardsub-v3.ipynb` (1x T4) dan `notebook/kaggle-suba-hardsub-v3.ipynb` (2x T4 paralel), dibangun deterministik dari `notebook/src/` oleh `notebook/build_colab_nb.py` dengan cell inti terpisah (Extract+OCR/Whisper, Translate, Render, Retry Opsional, Merge).
+- **Notebook utama (21 cell):** `notebook/colab-suba-hardsub-v3.ipynb` (1x T4) dan `notebook/kaggle-suba-hardsub-v3.ipynb` (2x T4 paralel), dibangun deterministik dari `notebook/src/` oleh `notebook/build_colab_nb.py` dengan cell inti terpisah (Kalibrasi, **Cell 3B Batch Mode Opsional**, Extract+OCR/Whisper, Translate, Render, Retry Opsional, Merge).
+- **Batch Mode & Isolasi Multi-Series (`shared/batch_runner.py`, `cell_03b_batch.py`, `shared/media.py`):** antrean banyak *Series* (`series_first` default atau `stage_first`), auto-kalibrasi non-blocking yang menghormati `roi_locked`, auto-retry 1x sebelum merge, *continue-on-error* per *Series*, isolasi cache video lokal ke `LOCAL_DIR/episodes/<series_slug>/` + pembersihan otomatis pasca-render, serta *lazy debug log* untuk mencegah blok `(rotate/empty)` di `log-colab.txt`.
 - **Lifecycle & Pemilih Series (`shared/series_sync.py`):** deteksi otomatis folder series di `input/` (1–2 level di Kaggle), klasifikasi status `WAITING` / `ON-PROGRESS` / `DONE`, dropdown interaktif + filter status + tombol *Sync & Refresh* di Cell 2, serta sinkronisasi bucket folder (`input/{WAITING,ON-PROGRESS,DONE}` & `output/{ON-PROGRESS,DONE}`; khusus `/kaggle/input` yang *read-only*, sync berjalan pada sisi output).
 - **Bahasa:** sumber hardsub Mandarin (`zh`), target subtitle Indonesia (`id`).
 - **Konteks & Metadata:** `drama_context.yaml` mendukung parsing metadata lokal `.json`/`.txt` + screenshot detail drama, cek kelengkapan episode, dan filter anti-Pinyin di Auto-Glossary.
