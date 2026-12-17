@@ -683,6 +683,20 @@ def select_series(key_or_name):
     )
     if not hit:
         raise RuntimeError(f"Series '{key}' tidak ditemukan di {in_root}")
+    if not kaggle_mode and hit.get("input_dir") and not os.path.isdir(hit["input_dir"]):
+        for _ib in ("DONE", "ON-PROGRESS", "WAITING"):
+            _cand_in = os.path.join(in_root, _ib, hit["name"])
+            if os.path.isdir(_cand_in):
+                hit["input_dir"] = _cand_in
+                break
+    _done_out = os.path.join(out_root, "DONE", hit["name"])
+    if os.path.isdir(_done_out):
+        hit["output_dir"] = _done_out
+        hit["status"] = "DONE"
+    elif hit.get("output_dir") and not os.path.isdir(hit["output_dir"]):
+        _prog_out = os.path.join(out_root, "ON-PROGRESS", hit["name"])
+        if os.path.isdir(_prog_out):
+            hit["output_dir"] = _prog_out
     _SERIES_NEEDS_SELECTION = False
     target_out = hit["output_dir"] or os.path.join(out_root, "ON-PROGRESS", hit["name"])
     _set_active_series_paths(
@@ -724,6 +738,12 @@ def ensure_series_on_progress(stage_name=""):
             kaggle_mode=kaggle_mode,
             log_fn=globals().get("dlog") or print,
         )
+        for _se in (globals().get("_SERIES_ENTRIES") or ()):
+            if (_se.get("name") or "").lower() == dn.lower() or (_se.get("key") or "").lower() == dn.lower():
+                _se["input_dir"] = new_in
+                _se["output_dir"] = new_out
+                if _se.get("status") == "WAITING":
+                    _se["status"] = "ON-PROGRESS"
         if os.path.abspath(new_in) != os.path.abspath(EPISODES_DIR) or os.path.abspath(new_out) != os.path.abspath(BASE_OUT_DIR) or not os.path.isdir(PER_EP_DIR):
             _set_active_series_paths(dn, new_in, new_out, create_out_dirs=True)
     finally:

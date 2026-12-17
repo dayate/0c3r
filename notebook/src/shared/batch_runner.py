@@ -360,6 +360,20 @@ def _emit_status(status_cb, payload):
             pass
 
 
+def _stop_active_debug_log(ns):
+    stop_fn = ns.get("stop_debug_log")
+    if callable(stop_fn):
+        try:
+            stop_fn(quiet=True)
+        except TypeError:
+            try:
+                stop_fn()
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+
 def run_batch_pipeline(
     ns,
     selection="ALL_ACTIVE",
@@ -467,6 +481,34 @@ def run_batch_pipeline(
             return False
         return True
 
+    if summary_path is None and callable(ns.get("_get_series_roots")):
+        try:
+            _in_r, out_r, _kag = ns["_get_series_roots"]()
+            if out_r:
+                summary_path = os.path.join(out_r, "batch_summary.json")
+        except Exception:
+            summary_path = None
+
+    def _build_and_save_summary(in_progress=False):
+        clean_records = [
+            {k: v for k, v in rec.items() if k != "_cleaned_local"}
+            for rec in records
+        ]
+        payload = {
+            "order": order,
+            "stages": stage_list,
+            "series": clean_records,
+            "warnings": warnings,
+            "elapsed_s": round(time.time() - t_batch0, 3),
+            "in_progress": bool(in_progress),
+        }
+        if summary_path:
+            try:
+                _write_batch_summary_atomic(summary_path, payload)
+            except OSError:
+                pass
+        return payload
+
     prev_non_interactive = ns.get("_BATCH_NON_INTERACTIVE", False)
     ns["_BATCH_NON_INTERACTIVE"] = True
     try:
@@ -475,6 +517,7 @@ def run_batch_pipeline(
                 for idx, entry in enumerate(queue, 1):
                     rec = rec_by_key[entry["key"]]
                     t_s0 = time.time()
+                    _stop_active_debug_log(ns)
                     print(f"\n[batch {idx}/{len(queue)}] === Series: {entry['name']} ===", flush=True)
                     try:
                         _prepare_series(entry)
@@ -507,10 +550,12 @@ def run_batch_pipeline(
                         print(f"[batch] ERROR pada series '{entry['name']}': {rec['error']}", flush=True)
                     finally:
                         rec["elapsed_s"] = round(time.time() - t_s0, 3)
+                        _build_and_save_summary(in_progress=True)
             else:
                 merge_gate = {}
                 failed_keys = set()
                 for stg in stage_list:
+                    _stop_active_debug_log(ns)
                     print(f"\n[batch] === Stage: {stg} ({len(queue)} series) ===", flush=True)
                     for idx, entry in enumerate(queue, 1):
                         key = entry["key"]
@@ -552,6 +597,7 @@ def run_batch_pipeline(
                             print(f"[batch] ERROR pada series '{entry['name']}' ({stg}): {rec['error']}", flush=True)
                         finally:
                             rec["elapsed_s"] = round(rec["elapsed_s"] + (time.time() - t_s0), 3)
+                            _build_and_save_summary(in_progress=True)
 
                 for rec in records:
                     if rec["status"] == "PENDING":
@@ -560,30 +606,7 @@ def run_batch_pipeline(
         ns["_BATCH_NON_INTERACTIVE"] = prev_non_interactive
         _emit_status(status_cb, {"series_idx": len(queue), "series_total": len(queue), "series": "", "stage": "done", "order": order})
 
-    clean_records = []
-    for rec in records:
-        item = {k: v for k, v in rec.items() if k != "_cleaned_local"}
-        clean_records.append(item)
-
-    if summary_path is None and callable(ns.get("_get_series_roots")):
-        try:
-            _in_r, out_r, _kag = ns["_get_series_roots"]()
-            if out_r and os.path.isdir(out_r):
-                summary_path = os.path.join(out_r, "batch_summary.json")
-        except Exception:
-            summary_path = None
-
-    summary = {
-        "order": order,
-        "stages": stage_list,
-        "series": clean_records,
-        "warnings": warnings,
-        "elapsed_s": round(time.time() - t_batch0, 3),
-    }
-    if summary_path:
-        try:
-            _write_batch_summary_atomic(summary_path, summary)
-        except OSError:
-            pass
+    _stop_active_debug_log(ns)
+    summary = _build_and_save_summary(in_progress=False)
     _print_batch_summary(summary)
     return summary

@@ -33,32 +33,57 @@ def copy_episode_to_local(vid_path):
     return dst
 
 
-def _extract_skip(stem):
+def _extract_skip_meta(stem):
     ep_json = os.path.join(PER_EP_DIR, f"{stem}_ocr.json")
     if not os.path.exists(ep_json):
-        return False
+        return False, None
     try:
         with open(ep_json, encoding="utf-8") as f:
             payload = json.load(f)
     except Exception:
-        return False
+        return False, None
     if payload.get("fingerprint") != _ocr_fingerprint():
-        return False
+        return False, None
     if globals().get("WHISPER_ENABLED", False):
-        return bool(payload.get("whisper_applied")) and \
-            payload.get("whisper_fingerprint") == _whisper_fingerprint()
-    return True
+        ok = bool(payload.get("whisper_applied")) and payload.get("whisper_fingerprint") == _whisper_fingerprint()
+        return ok, (payload if ok else None)
+    return True, payload
+
+
+def _extract_skip(stem):
+    return _extract_skip_meta(stem)[0]
+
+
+def _quick_video_dur(vid_path):
+    stem = os.path.splitext(os.path.basename(vid_path))[0]
+    ep_json = os.path.join(PER_EP_DIR, f"{stem}_ocr.json")
+    if os.path.exists(ep_json):
+        try:
+            with open(ep_json, encoding="utf-8") as f:
+                payload = json.load(f)
+            dur = float(payload.get("duration") or 0.0)
+            if dur > 0.0:
+                return dur
+        except Exception:
+            pass
+    return probe(vid_path)[0]
 
 
 def extract_episode(vid_path, i=None, total=None, bar=None):
     stem = os.path.splitext(os.path.basename(vid_path))[0]
     tag = f"{i}/{total} " if i is not None else ""
-    dur, vw, vh = probe(vid_path)
-    if _extract_skip(stem):
+    skip, payload = _extract_skip_meta(stem)
+    if skip:
+        dur = float((payload or {}).get("duration") or 0.0)
+        vw = int((payload or {}).get("width") or 0)
+        vh = int((payload or {}).get("height") or 0)
+        if dur <= 0.0 or vw <= 0 or vh <= 0:
+            dur, vw, vh = probe(vid_path)
         dlog(f"[extract] {tag}{stem}: skip (ocr+whisper ada, config sama)")
         if bar is not None:
             bar.set_postfix_str(f"{stem} skip", refresh=False)
         return vid_path, dur, vw, vh
+    dur, vw, vh = probe(vid_path)
     local_vid = copy_episode_to_local(vid_path)
     dlog(f"  [extract] {tag}{stem} | {dur:.1f}s {vw}x{vh}")
     if bar is not None:
@@ -93,7 +118,7 @@ if MAX_EPISODES > 0 and not videos:
 if MAX_EPISODES > 0 and globals().get("AUTO_DRAMA_CONTEXT", True) and callable(globals().get("refresh_drama_context")):
     refresh_drama_context(auto_extract=True)
 if MAX_EPISODES > 0 and "preflight" in globals():
-    _total_dur = sum(probe(v)[0] for v in videos)
+    _total_dur = sum(_quick_video_dur(v) for v in videos)
     preflight(total_durasi_video_detik=_total_dur)
 dlog(f"[extract] {len(videos)} episode (maks {MAX_EPISODES})")
 

@@ -360,3 +360,135 @@ def test_batch_tqdm_proxy_and_postfix_refresh_false(tmp_path):
     assert any(ev["desc"] == "[tr]" and ev["n"] == 2 and ev["postfix"] == "ep2 OK" and ev["done"] is True for ev in prog_events)
     assert [s["stage"] for s in status_events] == ["ocr", "render", "done"]
 
+
+def test_ensure_series_updates_entries_and_select_series_resolves_done(tmp_path):
+    duanju = tmp_path / "duanju"
+    wait_ep = duanju / "input" / "WAITING" / "DramaX"
+    wait_ep.mkdir(parents=True)
+    (wait_ep / "001.mp4").write_bytes(b"mp4")
+    (duanju / "output").mkdir(parents=True)
+
+    cfg_src = _read_expanded("cell_01_config.py")
+    ns = {
+        "__name__": "__main__",
+        "MAX_EPISODES": 0,
+        "DUANJU_ROOT": str(duanju),
+        "EPISODES_DIR": str(wait_ep),
+        "BASE_OUT_DIR": str(duanju / "output" / "ON-PROGRESS" / "DramaX"),
+    }
+    exec(compile(cfg_src, "cfg_sync", "exec"), ns)
+    ns["DUANJU_ROOT"] = str(duanju)
+    ns["_get_series_roots"] = lambda plat=None: (str(duanju / "input"), str(duanju / "output"), False)
+    ns["sync_all_series"](quiet=True)
+    ns["select_series"]("DramaX")
+    assert ns["_SERIES_ENTRIES"][0]["status"] == "WAITING"
+
+    ns["ensure_series_on_progress"]("calibrate")
+    entry = ns["_SERIES_ENTRIES"][0]
+    assert entry["status"] == "ON-PROGRESS"
+    assert entry["input_dir"].endswith(os.path.join("ON-PROGRESS", "DramaX"))
+    assert entry["output_dir"].endswith(os.path.join("ON-PROGRESS", "DramaX"))
+
+    # Simulate another session moving DramaX to DONE while _SERIES_ENTRIES still holds old ON-PROGRESS paths
+    done_in = duanju / "input" / "DONE" / "DramaX"
+    done_out = duanju / "output" / "DONE" / "DramaX"
+    done_in.parent.mkdir(parents=True, exist_ok=True)
+    done_out.parent.mkdir(parents=True, exist_ok=True)
+    os.replace(entry["input_dir"], done_in)
+    os.replace(entry["output_dir"], done_out)
+
+    hit = ns["select_series"]("DramaX")
+    assert hit["status"] == "DONE"
+    assert os.path.abspath(ns["EPISODES_DIR"]) == os.path.abspath(done_in)
+    assert os.path.abspath(ns["BASE_OUT_DIR"]) == os.path.abspath(done_out)
+    assert not (duanju / "output" / "ON-PROGRESS" / "DramaX").exists()
+
+
+def test_merge_vid_skips_when_already_merged(tmp_path, monkeypatch):
+    import subprocess
+    cfg_src = _read_expanded("cell_01_config.py")
+    merge_src = _read_expanded("cell_09_merge_vid.py")
+
+    out_dir = tmp_path / "out"
+    hard_dir = out_dir / "episodes_hardsub_id"
+    merged_dir = out_dir / "merged"
+    work_dir = out_dir / "work"
+    hard_dir.mkdir(parents=True)
+    merged_dir.mkdir(parents=True)
+    work_dir.mkdir(parents=True)
+
+    ep_mp4 = hard_dir / "ep01_id_hardsub.mp4"
+    ep_mp4.write_bytes(b"ep")
+    merged_mp4 = merged_dir / "merged_all_episodes_id_hardsub.mp4"
+    merged_mp4.write_bytes(b"merged-ok")
+    os.utime(ep_mp4, (1000, 1000))
+    os.utime(merged_mp4, (2000, 2000))
+
+    ns = {"__name__": "__main__", "MAX_EPISODES": 0}
+    exec(compile(cfg_src, "cfg_m", "exec"), ns)
+    ns["MAX_EPISODES"] = 200
+    ns["HARDSUB_EP_DIR"] = str(hard_dir)
+    ns["MERGED_DIR"] = str(merged_dir)
+    ns["WORK_DIR"] = str(work_dir)
+    ns["_SERIES_NEEDS_SELECTION"] = False
+
+    ran = []
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: ran.append(a))
+    exec(compile(merge_src, "merge_skip", "exec"), ns)
+    assert ran == []
+    assert not (work_dir / "hardsub_concat.txt").exists()
+
+
+def test_extract_fast_skip_avoids_probe(tmp_path):
+    cfg_src = _read_expanded("cell_01_config.py")
+    ext_src = _read_expanded("cell_03_extract.py")
+
+    eps = tmp_path / "eps"
+    out = tmp_path / "out"
+    eps.mkdir()
+    (out / "per_episode").mkdir(parents=True)
+    vid = eps / "ep01.mp4"
+    vid.write_bytes(b"video")
+
+    ns = {"__name__": "__main__", "MAX_EPISODES": 0, "EPISODES_DIR": str(eps), "BASE_OUT_DIR": str(out)}
+    exec(compile(cfg_src, "cfg_e", "exec"), ns)
+    ns["PER_EP_DIR"] = str(out / "per_episode")
+    exec(compile(ext_src, "ext_skip", "exec"), ns)
+
+    with open(out / "per_episode" / "ep01_ocr.json", "w", encoding="utf-8") as f:
+        json.dump({"fingerprint": ns["ocr_fingerprint"](), "duration": 42.5, "width": 1080, "height": 1920, "segments": []}, f)
+
+    ns["probe"] = lambda _p: (_ for _ in ()).throw(AssertionError("probe should not be called on fast skip"))
+    lv, dur, vw, vh = ns["extract_episode"](str(vid), 1, 1)
+    assert lv == str(vid) and dur == 42.5 and (vw, vh) == (1080, 1920)
+
+
+def test_batch_stops_debug_log_and_writes_incremental_summary(tmp_path):
+    ns, _, out_root, _ = _setup_mock_series_env(tmp_path, names=("S1", "S2"))
+    stop_calls = []
+    mid_snapshots = []
+
+    ns["stop_debug_log"] = lambda quiet=False: stop_calls.append(quiet)
+
+    def runner_inc(target_ns, stg):
+        if target_ns["DRAMA_NAME"] == "S2" and stg == "ocr":
+            snap = json.loads((out_root / "batch_summary.json").read_text(encoding="utf-8"))
+            mid_snapshots.append(snap)
+        if stg == "render":
+            _write_complete_artifacts(target_ns, include_render=True)
+
+    summary = run_batch_pipeline(
+        ns,
+        selection="ALL_ACTIVE",
+        order="series_first",
+        stages=["ocr", "render", "merge_srt", "merge_vid"],
+        stage_runner=runner_inc,
+    )
+    assert len(stop_calls) >= 3
+    assert mid_snapshots and mid_snapshots[0]["in_progress"] is True
+    assert mid_snapshots[0]["series"][0]["status"] == "DONE"
+    final_disk = json.loads((out_root / "batch_summary.json").read_text(encoding="utf-8"))
+    assert final_disk["in_progress"] is False
+    assert summary["in_progress"] is False
+
+
