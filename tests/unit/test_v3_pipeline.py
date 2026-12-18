@@ -366,6 +366,96 @@ def test_funasr_splitting_guards_and_graceful_fallback(tmp_path):
         assert wf.getnframes() == 16000
 
 
+def test_funasr_v4_hotwords_vad_noise_and_asr_translate_tag(tmp_path, monkeypatch):
+    from shared.funasr_verify import (
+        build_funasr_hotwords,
+        _is_valid_asr_segment,
+        _extract_vad_speech_intervals,
+    )
+
+    # 1. Hotwords collect names + terms + characters[].zh, deduped & capped <=10 chars
+    hw = build_funasr_hotwords({
+        "names": {"顾修明": "Gu Xiuming", "沈星辞": "Shen Xingci", "EnglishOnly": "X"},
+        "terms": {"无删减番外": "Uncut", "顾修明": "dup", "这是一段超过十个字的非常长的句子": "long"},
+        "characters": [{"zh": "林薇", "name": "Lin Wei"}, {"zh": "顾修明"}],
+    })
+    assert hw == "顾修明 沈星辞 无删减番外 林薇"
+
+    # 2. Noise & pronoun filter
+    for bad_txt in ("我", "他", "这", "啦啦啦啦啦啦", "嘎嘎嘎之间", "嗯嗯嗯嗯"):
+        assert _is_valid_asr_segment(bad_txt, 1.0) is False, bad_txt
+    for good_txt in ("滚", "好", "哈哈哈真的吗", "顾修明来了"):
+        assert _is_valid_asr_segment(good_txt, 1.0) is True, good_txt
+
+    # 3. Explicit VAD interval parsing, merging <0.25s, padding 0.06s, dropping <0.30s, empty & fallback
+    class _FakeVad:
+        def __init__(self, out):
+            self._out = out
+
+        def generate(self, **_kw):
+            if isinstance(self._out, Exception):
+                raise self._out
+            return self._out
+
+    ivs = _extract_vad_speech_intervals(
+        _FakeVad([{"value": [[1000, 2000], [2150, 3000], [5000, 5100]]}]),
+        "dummy.wav",
+        6.0,
+    )
+    assert ivs == [(0.94, 3.06)]  # first two merged (<0.25s gap) & padded; third <0.30s dropped
+    assert _extract_vad_speech_intervals(_FakeVad([{"value": []}]), "dummy.wav", 6.0) == []
+    assert _extract_vad_speech_intervals(_FakeVad(RuntimeError("vad err")), "dummy.wav", 6.0) == [(0.0, 6.0)]
+
+    # 4. System prompt contains [ASR] rules & costume-drama poetic safeguard
+    from shared.drama_context import build_translate_system_prompt
+    prompt = build_translate_system_prompt({"names": {"顾修明": "Gu Xiuming"}})
+    assert "[ASR]" in prompt
+    assert "kolosal" in prompt.lower()
+    assert "无删减番外" in prompt
+
+    # 5. cell_06_translate prefixes [ASR] only on funasr-gap, strips echoed [ASR], allows 1-vote drop for ASR
+    ns = _load_cfg_ns(tmp_path)
+    ns["MAX_EPISODES"] = 0
+    _exec_cell("cell_01b_validate.py", ns)
+    _exec_cell("cell_06_translate.py", ns)
+
+    monkeypatch.setenv("CF_API_TOKEN", "cf-tok")
+    monkeypatch.setenv("CF_ACCOUNT_ID", "cf-acc")
+    monkeypatch.setenv("GEMINI_API_KEY", "gem-tok")
+    ns["CF_API_URL"] = "https://api.cloudflare.com/client/v4/accounts/cf-acc/ai/v1/chat/completions"
+    ns["TRANSLATE_PROVIDER"] = "auto"
+    ns["CF_MODELS"] = ["cf-test"]
+    ns["GEMINI_MODELS"] = ["gem-test"]
+    ns["TRANSLATE_CONTEXT_LINES"] = 0
+
+    seen_gem = []
+    def _fake_gem(lines, m=None, context_lines=None):
+        seen_gem.append(list(lines))
+        return [
+            "[ASR] Terjemahan ASR bersih",  # echoed tag must be stripped
+            "[ASR] [DROP]",                 # 1-vote drop for funasr-gap
+            "Dialog OCR biasa",             # normal OCR
+            "[DROP]",                       # OCR must NOT drop on 1 vote!
+        ]
+
+    ns["gemini_translate"] = _fake_gem
+    ns["cf_translate"] = lambda lines, m=None, context_lines=None: ["Baris OCR selamat"]
+
+    segs_mix = [
+        {"start": 0.0, "end": 1.0, "text_zh": "语音补全一句", "track": "dialog", "source": "funasr-gap"},
+        {"start": 1.2, "end": 2.2, "text_zh": "情话多说一点", "track": "dialog", "source": "funasr-gap"},
+        {"start": 3.0, "end": 4.0, "text_zh": "正常硬字幕", "track": "dialog"},
+        {"start": 4.2, "end": 5.2, "text_zh": "第二句硬字幕", "track": "dialog"},
+    ]
+    out_mix, failed_mix = ns["translate_segments"](segs_mix)
+    assert not failed_mix
+    assert seen_gem[0] == ["[ASR] 语音补全一句", "[ASR] 情话多说一点", "正常硬字幕", "第二句硬字幕"]
+    assert out_mix[0]["text_id"] == "Terjemahan ASR bersih"
+    assert out_mix[1].get("drop") is True
+    assert out_mix[2]["text_id"] == "Dialog OCR biasa"
+    assert out_mix[3]["text_id"] == "Baris OCR selamat" and not out_mix[3].get("drop")
+
+
 def test_v3_multi_gpu_split_helper(tmp_path):
     ns = _load_cfg_ns(tmp_path, profile="kaggle")
     ns["MAX_EPISODES"] = 0

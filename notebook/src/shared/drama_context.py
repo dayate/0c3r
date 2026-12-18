@@ -875,13 +875,25 @@ def build_translate_system_prompt(ctx, names_override=None):
         "双开门 = bahu bidang/atletis, 流氓 = mesum, 小姐 = Nona bukan Nyonya, "
         "我的姑奶奶 = astaga/ya ampun bukan nenek moyang, 我去 (seruan) = waduh/astaga bukan aku pergi, "
         "不好了 = gawat/celaka, 破地方 = tempat bobrok/terpencil, "
-        "早死早超生/早超生 = cepat mati cepat reinkarnasi bukan melahirkan, 旺子 = subur keturunan bukan nama marga)."
+        "早死早超生/早超生 = cepat mati cepat reinkarnasi bukan melahirkan, 旺子 = subur keturunan bukan nama marga, "
+        "有车 = ada adegan dewasa, 无删减番外 = bab ekstra tanpa sensor, 精神食粮 = asupan jiwa/hiburan favorit, "
+        "老登 = si tua kolot, 建模 = proporsi fisik/visual)."
     )
     parts.append(
         "Terjemahkan SEMUA baris termasuk berita TV, narasi dalam kurung (...), judul tempat/waktu, "
         "dan kartu nama/jabatan singkat (mis. Nama — Jabatan). Hanya balas [DROP] jika baris input "
         "benar-benar karakter rusak acak tanpa arti sama sekali (mis. 22 能C正 129); JANGAN PERNAH "
         "balas [DROP] untuk berita, narasi ber-kurung, atau kalimat Mandarin yang utuh."
+    )
+    parts.append(
+        "ATURAN BARIS [ASR]: Baris berawalan [ASR] berasal dari pengenalan suara (tanpa hardsub) sehingga "
+        "bisa mengandung salah dengar homofon Mandarin atau lirik lagu latar. Untuk baris [ASR]: "
+        "(1) JANGAN pernah sertakan awalan [ASR] di hasil terjemahan; "
+        "(2) Perbaiki secara kontekstual salah dengar homofon Mandarin atau salah bunyi nama tokoh berdasarkan "
+        "dialog sekitar dan daftar nama/istilah drama; "
+        "(3) KHUSUS baris [ASR], balas [DROP] jika baris tersebut jelas merupakan lirik lagu latar/OST atau "
+        "senandung/SFX yang terputus total dari adegan — namun JANGAN drop monolog batin, dialog, maupun "
+        "kalimat puitis yang masih relevan dengan adegan (terutama pada drama kolosal)."
     )
     parts.append(
         "Gaya bahasa: gunakan bahasa Indonesia percakapan standar yang natural (hindari slang "

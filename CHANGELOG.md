@@ -2,6 +2,18 @@
 
 Semua perubahan penting proyek ini, terbaru dulu. Tanggal WIB.
 
+## v3.6 (2026-12-18)
+
+Peningkatan akurasi transkripsi & terjemahan celah suara tanpa hardsub (`paraformer-zh-v4` + `[ASR]` contextual translate):
+- **Explicit VAD Slicing & Noise Filter (`shared/funasr_verify.py`):**
+  - Tambah `_get_vad_model()` dan `_extract_vad_speech_intervals()` (`fsmn-vad` memotong interval bicara presisi per celah OCR: merge jeda `< 0.25s`, padding `0.06s`, min `0.30s`) serta aktifkan `sentence_timestamp=True` di `_generate_funasr()`, menghilangkan cue melar belasan detik dan jeda kosong di tengah kalimat.
+  - Perketat `_COMMON_SINGLE_DIALOG` (hapus pronoun tunggal `我/你/他/她/这/那/谁/哪/啥`) dan tambah filter pengulangan senandung/SFX (`_REPETITIVE_SFX_RE`, `_FILLER_CHARS`), serta perluas `build_funasr_hotwords()` ke `names` + `terms` + `characters[].zh`.
+  - Pertahankan `funasr/paraformer-zh` (`hub="hf"`) sebagai model utama setelah verifikasi bahwa `funasr/SeACo-Paraformer-large` di Hugging Face belum berisi bobot dan mirror ModelScope macet di Colab US.
+- **Koreksi Homofon & Drop Lirik BGM (`shared/drama_context.py`, `cell_06_translate.py`):**
+  - Tambah kamus slang duanju lintas judul (`有车`, `无删减番外`, `精神食粮`, `老登`, `建模`) serta blok instruksi `ATURAN BARIS [ASR]` di `build_translate_system_prompt()` (koreksi homofon kontekstual + `[DROP]` khusus lirik OST/BGM dengan pagar pengaman dialog puitis kolosal).
+  - Tandai segmen `source="funasr-gap"` dengan prefix `[ASR] ` saat dikirim ke LLM (baik mode `episode` maupun legacy), bersihkan tag `[ASR]` di `_clean_id()` dan sebelum `is_drop_translation()`, serta izinkan drop 1-vote khusus baris `funasr-gap`.
+- **Pengujian (`tests/unit/test_v3_pipeline.py`):** tambah `test_funasr_v4_hotwords_vad_noise_and_asr_translate_tag` (`121 passed`) dan verifikasi live 5 episode di Colab T4 (`Menyembunyikan Permen Bintang` ep 001–005).
+
 ## v3.5 (2026-12-15)
 
 Penyempurnaan lanjutan V3.4 dan V3.5 untuk ketahanan metadata, akurasi terjemahan/OCR pada drama nyata, kecepatan render paralel, serta pemulihan episode gagal:

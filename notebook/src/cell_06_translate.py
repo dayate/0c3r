@@ -335,8 +335,19 @@ def _cf_chunk_lim(model, base_lim):
     return min(base_lim, int(globals().get("LLAMA_CHUNK", 25)))
 
 
+_ASR_TAG_RE = re.compile(r"^\s*\[ASR\]\s*:?\s*", re.IGNORECASE)
+
+
+def _is_asr_gap_seg(seg):
+    return str((seg or {}).get("source") or "").strip().lower() == "funasr-gap"
+
+
+def _format_prompt_line(zh, is_asr):
+    return f"[ASR] {zh}" if is_asr else zh
+
+
 def _clean_id(text):
-    text = (text or "").strip().replace("\u202f", " ").replace("\u00a0", " ")
+    text = _ASR_TAG_RE.sub("", str(text or "")).strip().replace("\u202f", " ").replace("\u00a0", " ")
     text = re.sub(r"\*{1,2}([^*\n]+?)\*{1,2}", r"\1", text)
     if len(text) >= 2 and text[0] in "\"“”'" and text[-1] in "\"“”'":
         text = text[1:-1].strip()
@@ -549,11 +560,12 @@ def _translate_segments_episode_mode(segs, bar=None, stem=""):
         def _save_item(seg_idx, zh, id_, prov):
             s = segs[seg_idx]
             tr = s.get("track") or "dialog"
-            if is_llm_meta_comment(id_):
+            id_clean = _ASR_TAG_RE.sub("", str(id_ or "")).strip()
+            if is_llm_meta_comment(id_clean):
                 return False
-            if is_drop_translation(id_):
+            if is_drop_translation(id_clean):
                 need_votes = 1 if active_providers <= 1 else 2
-                if can_drop_source_zh(zh, tr):
+                if _is_asr_gap_seg(s) or can_drop_source_zh(zh, tr):
                     s["drop"] = True
                     s["text_id"] = ""
                     stats[prov] = stats.get(prov, 0) + 1
@@ -566,8 +578,8 @@ def _translate_segments_episode_mode(segs, bar=None, stem=""):
                     stats[prov] = stats.get(prov, 0) + 1
                     return True
                 return False
-            if id_ and id_ != zh and not has_mandarin(id_):
-                s["text_id"] = _clean_id(id_)
+            if id_clean and id_clean != zh and not has_mandarin(id_clean):
+                s["text_id"] = _clean_id(id_clean)
                 stats[prov] = stats.get(prov, 0) + 1
                 return True
             return False
@@ -594,11 +606,12 @@ def _translate_segments_episode_mode(segs, bar=None, stem=""):
             def _call_slice(slice_items, ctx_lines):
                 if down_key and is_down(down_key):
                     return 0
-                lines = [zh for _, zh in slice_items]
-                out = _invoke(fn, lines, ctx_lines)
+                raw_lines = [zh for _, zh in slice_items]
+                prompt_lines = [_format_prompt_line(zh, _is_asr_gap_seg(segs[s_idx])) for s_idx, zh in slice_items]
+                out = _invoke(fn, prompt_lines, ctx_lines)
                 if isinstance(out, list) and len(out) == len(slice_items):
                     shift_reason = detect_batch_alignment_shift(
-                        lines, out, glossary_names=globals().get("GLOSSARY_NAMES") or {}
+                        raw_lines, out, glossary_names=globals().get("GLOSSARY_NAMES") or {}
                     )
                     if shift_reason:
                         dlog(f"  [tr] {label} terdeteksi pergeseran baris ({shift_reason}), "
@@ -663,15 +676,17 @@ def translate_segments(segs, bar=None, stem=""):
     n_noise = 0
     min_pt = int(globals().get("PASSTHROUGH_MIN_LEN", 5))
     zh_tracks = {}
+    zh_sources = {}
     for s in segs:
         zh = (s.get("text_zh") or "").strip()
         tr = s.get("track") or "dialog"
         if zh:
             zh_tracks.setdefault(zh, set()).add(tr)
+            zh_sources.setdefault(zh, set()).add(str(s.get("source") or "").strip().lower())
         cached = _cache_get(zh) if zh else None
         if not zh:
             s["text_id"] = ""
-        elif cached == "__DROP_CONFIRMED__" or (cached == "__DROP__" and can_drop_source_zh(zh, tr)):
+        elif cached == "__DROP_CONFIRMED__" or (cached == "__DROP__" and (_is_asr_gap_seg(s) or can_drop_source_zh(zh, tr))):
             s["text_id"] = ""
             s["drop"] = True
             n_noise += 1
@@ -701,8 +716,12 @@ def translate_segments(segs, bar=None, stem=""):
     drop_votes = {}
     active_providers = 2
 
+    def _is_asr_zh(zh):
+        srcs = zh_sources.get(zh) or set()
+        return bool(srcs) and srcs == {"funasr-gap"}
+
     def _can_drop_zh(zh):
-        return all(can_drop_source_zh(zh, tr) for tr in zh_tracks.get(zh, ("dialog",)))
+        return _is_asr_zh(zh) or all(can_drop_source_zh(zh, tr) for tr in zh_tracks.get(zh, ("dialog",)))
 
     def _batch_ok(chunk, out):
         return isinstance(out, list) and len(out) == len(chunk)
@@ -715,9 +734,10 @@ def translate_segments(segs, bar=None, stem=""):
         _cm = _lock if _lock is not None else contextlib.nullcontext()
         with _cm:
             for zh, id_ in zip(chunk, out):
-                if is_llm_meta_comment(id_):
+                id_clean = _ASR_TAG_RE.sub("", str(id_ or "")).strip()
+                if is_llm_meta_comment(id_clean):
                     continue
-                if is_drop_translation(id_):
+                if is_drop_translation(id_clean):
                     if _can_drop_zh(zh):
                         ck = _cache_key(zh)
                         _cache[ck] = "__DROP__"
@@ -733,9 +753,9 @@ def translate_segments(segs, bar=None, stem=""):
                             stats[prov] = stats.get(prov, 0) + 1
                             _cache_prov[ck] = prov
                             n += 1
-                elif id_ and id_ != zh and not has_mandarin(id_):
+                elif id_clean and id_clean != zh and not has_mandarin(id_clean):
                     ck = _cache_key(zh)
-                    _cache[ck] = id_
+                    _cache[ck] = _clean_id(id_clean)
                     stats[prov] = stats.get(prov, 0) + 1
                     _cache_prov[ck] = prov
                     n += 1
@@ -762,7 +782,8 @@ def translate_segments(segs, bar=None, stem=""):
         def _call_with_bisect(chunk):
             if down_key and is_down(down_key):
                 return 0
-            out = fn(chunk)
+            prompt_chunk = [_format_prompt_line(z, _is_asr_zh(z)) for z in chunk]
+            out = fn(prompt_chunk)
             if _batch_ok(chunk, out):
                 shift_reason = detect_batch_alignment_shift(
                     chunk, out, glossary_names=globals().get("GLOSSARY_NAMES") or {}
@@ -818,7 +839,7 @@ def translate_segments(segs, bar=None, stem=""):
         if zh:
             cand = _cache_get(zh)
             tr = s.get("track") or "dialog"
-            if cand == "__DROP_CONFIRMED__" or ((cand == "__DROP__" or (cand and is_drop_translation(cand))) and can_drop_source_zh(zh, tr)):
+            if cand == "__DROP_CONFIRMED__" or ((cand == "__DROP__" or (cand and is_drop_translation(cand))) and (_is_asr_gap_seg(s) or can_drop_source_zh(zh, tr))):
                 s["drop"] = True
                 s["text_id"] = ""
                 continue

@@ -20,7 +20,7 @@
   ├── Fuzzy Tracking (zh_match_score >= 0.85) + Majority Voting
   ├── Per-Episode Auto-Fallback (dur > 45s & dialog < 3 ──► re-run WIDE_ROI)
   ├── Kaggle 2x T4 Parallelism (OCR_WORKERS=2, round-robin CUDA_VISIBLE_DEVICES=0/1)
-  └── (Opt-in) FunASR paraformer-zh / Whisper (default OFF: WHISPER_ENABLED=False, ENABLE_FUNASR_VERIFY=False)
+  └── FunASR paraformer-zh-v4 + explicit fsmn-vad (default ON di Colab/Kaggle/CLI: ENABLE_FUNASR_VERIFY=True; opt-out --no-asr; WHISPER_ENABLED=False)
         │
         ├──► Output: per_episode/{stem}_ocr.json & {stem}_zh.srt
         │
@@ -129,9 +129,9 @@
 * **Fingerprint OCR (`ocr_fingerprint`):**
   * Mengunci `profile`, `ocr`, `fps`, `roi`, `min_conf`, `upscale`, `max_width`, `gate`, `gate_min`, `dedupe`, `batch`, `multi_subtitle`, `namecard_mode`, `dialog_band`, `overlay_roi`, `dialog_band_strict`, `track_fuzzy_min`, `native_crop_v3: 1`, `coarse_stride`, `ocr_model_version`, `v31_opt: 1`, dan `det_limit: "max:960"`.
 
-* **FunASR Pelengkap & Verifikasi (`shared/funasr_verify.py`, `cell_05_whisper.py`):** aktif default di Colab/Kaggle/CLI (`ENABLE_FUNASR_VERIFY=True`, opt-out via `--no-asr`), memakai `paraformer-zh` + `fsmn-vad` + `ct-punc` + *hotword* nama tokoh (`drama_context.yaml`):
+* **FunASR Pelengkap & Verifikasi (`shared/funasr_verify.py`, `cell_05_whisper.py`):** aktif default di Colab/Kaggle/CLI (`ENABLE_FUNASR_VERIFY=True`, opt-out via `--no-asr`), memakai `paraformer-zh-v4` (`hub="hf"`) + `fsmn-vad` + `ct-punc` + *hotword* (`names`, `terms`, `characters[].zh` dari `drama_context.yaml`):
   * Menjaga segmen OCR `conf >= 0.75` tetap utuh; hanya mengoreksi OCR `conf < 0.75` bila *overlap* `>= 45%` dan rasio panjang CJK `0.4..2.5` (`source="funasr-verify"`).
-  * Mengisi celah kosong OCR `>= 1.0s` yang memiliki dialog Mandarin `>= 0.35s` (`source="funasr-gap"`, `bbox=None`), memecah kalimat panjang menjadi `<= 18` huruf pada tanda baca/jeda `>= 0.6s`, membuang noise `<= 1` karakter non-dialog, serta *graceful fallback* ke OCR murni bila FunASR gagal dimuat.
+  * Mengisi celah kosong OCR `>= 1.0s` lewat *explicit* `fsmn-vad` speech-interval slicing (`_extract_vad_speech_intervals`: merge jeda `< 0.25s`, padding `0.06s`, min `0.30s`) + `sentence_timestamp=True` (`source="funasr-gap"`, `bbox=None`), memecah kalimat panjang menjadi `<= 20` huruf pada tanda baca/jeda `>= 0.6s`, membuang pronoun tunggal (`我/你/他/她/这/那/...`) & pengulangan senandung/SFX (`啦啦啦`, `嘎嘎嘎`), serta *graceful fallback* ke OCR murni bila FunASR gagal dimuat.
 
 ### 3.4. Konteks & Translate (`translate_episode`)
 * **Auto-Glossary (Opsional, 1x per Drama):**
@@ -141,6 +141,7 @@
   * Pada `TRANSLATE_MODE="episode"`, terjemahkan segmen per episode secara berurutan (`TRANSLATE_WORKERS=2` paralel antarepisode, `TRANSLATE_EPISODE_CHUNK=80`, `TRANSLATE_CONTEXT_LINES=4`, `TRANSLATE_BISECT_MIN=10`, `TRANSLATE_TIMEOUT=60`).
   * Mode `TRANSLATE_PROVIDER="auto"` (default): **Gemini** (`gemini-3.1-flash-lite` → `gemini-flash-lite-latest` → `gemini-3.5-flash-lite` → `gemini-3-flash-preview` → `gemini-3.8-flash`, rotasi multi-key round-robin `GEMINI_API_KEY`, `GEMINI_API_KEY_2..10`, `GEMINI_API_KEYS` dengan `_COLAB_SECRET_CACHE` dan bypass `userdata` saat `SUBA_DISABLE_COLAB_USERDATA=1`) → **Cloudflare** (`@cf/aisingapore/gemma-sea-lion-v4-27b-it` → `@cf/meta/llama-3.3-70b-instruct-fp8-fast`, `LLAMA_CHUNK=25`). Opsi lain: `"gemini"` atau `"cloudflare"`/`"llama"`. TipRouter (`step-3.7-flash`) hanya aktif bila `TIPROUTER_ENABLED=True`.
   * HTTP `429` dengan pesan limit harian (`PerDay`/`daily`) langsung menonaktifkan pasangan `(key, model)` tersebut untuk sisa sesi; HTTP `400`/`404` menonaktifkan sisa sesi; error `5xx`/timeout berulang memicu cooldown `30` detik. `detect_batch_alignment_shift` menolak batch yang bergeser antarbaris (mengizinkan beberapa nama pada 1 baris D-M split yang sama) dan `_clean_id` membersihkan format markdown `*...*`.
+  * **Konteks & Filter Segmen ASR (`[ASR]`):** Segmen `source="funasr-gap"` (`_is_asr_gap_seg`) dikirim ke LLM dengan awalan `[ASR] ` agar model dapat mengoreksi salah dengar homofon Mandarin berdasarkan konteks dialog & `drama_context.yaml`, serta membalas `[DROP]` (1-vote) khusus jika jelas lirik lagu latar/OST atau senandung terputus total (dengan pagar pengaman agar dialog puitis drama kolosal tidak ikut terbuang); `_clean_id()` dan pengecekan `is_drop_translation()` membersihkan awalan `[ASR]` yang terpantul.
 * **Non-Blocking Error Handling & Cleanup:**
   * Pada `TRANSLATE_ON_ERR="continue"`, episode gagal ditulis ke `{stem}_review.json` dan `FAILED_EPISODES`, sementara batch berlanjut. Bila episode berhasil diterjemahkan di run ulang/retry, file `*_review.json` lama dibersihkan otomatis.
   * Validasi akhir (`assert_valid_segments` + penolak Mandarin bocor) memastikan 0 karakter CJK lolos ke `*_id.srt`.

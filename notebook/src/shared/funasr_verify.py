@@ -4,55 +4,90 @@ import re
 import subprocess
 import wave
 
-FUNASR_VERSION = "paraformer-zh-v3"
+FUNASR_VERSION = "paraformer-zh-v4"
 
 _CJK_FUNASR_RE = re.compile(r"[\u4e00-\u9fff]")
 _PUNCT_SPLIT_RE = re.compile(r"[。！？；，、…]")
 _EDGE_PUNCT_RE = re.compile(r"^[\s，。！？；：、…,.!?;:\"'“”‘’（）()【】\[\]—\-]+|[\s，。！？；：、…,.!?;:\"'“”‘’（）()【】\[\]—\-]+$")
+_REPETITIVE_SFX_RE = re.compile(r"([啦啊哦呵哈嘎嗯哼呜哒哎呀哇嘿哟])\1{2,}")
+_FILLER_CHARS = frozenset("啦啊哦呵哈嘎嗯哼呜哒哎呀哇嘿哟喂噢呃")
 _COMMON_SINGLE_DIALOG = frozenset({
     "对", "好", "行", "是", "不", "滚", "走", "来", "快", "慢",
     "别", "等", "救", "停", "看", "听", "吃", "喝", "睡", "醒",
     "懂", "会", "能", "要", "敢", "怕", "爱", "恨", "死", "活",
-    "错", "假", "真", "谁", "啥", "哪", "这", "那", "我", "你",
-    "他", "她",
+    "错", "假", "真",
 })
 _FUNASR_MODEL = None
+_FUNASR_VAD_MODEL = None
 
 
 def build_funasr_hotwords(drama_context):
     ctx = drama_context if isinstance(drama_context, dict) else {}
-    names = [str(k).strip() for k in (ctx.get("names") or {}) if str(k).strip()]
-    return " ".join(names)
+    seen = set()
+    words = []
+
+    def _add(raw):
+        w = str(raw or "").strip()
+        if not w or w in seen or len(w) > 10 or not _CJK_FUNASR_RE.search(w):
+            return
+        seen.add(w)
+        words.append(w)
+
+    for k in (ctx.get("names") or {}):
+        _add(k)
+    for k in (ctx.get("terms") or {}):
+        _add(k)
+    for c in (ctx.get("characters") or ()):
+        if isinstance(c, dict):
+            _add(c.get("zh"))
+    return " ".join(words)
+
+
+def _detect_funasr_device():
+    try:
+        import torch
+        if torch.cuda.is_available():
+            return "cuda:0"
+    except Exception:
+        pass
+    return "cpu"
+
+
+def _get_vad_model():
+    global _FUNASR_VAD_MODEL
+    if _FUNASR_VAD_MODEL is None:
+        from funasr import AutoModel
+        device = _detect_funasr_device()
+        for kwargs in (
+            {"model": "funasr/fsmn-vad", "hub": "hf", "device": device, "disable_update": True},
+            {"model": "fsmn-vad", "device": device, "disable_update": True},
+        ):
+            try:
+                _FUNASR_VAD_MODEL = AutoModel(**kwargs)
+                break
+            except Exception:
+                continue
+    return _FUNASR_VAD_MODEL
 
 
 def _get_funasr_model():
     global _FUNASR_MODEL
     if _FUNASR_MODEL is None:
         from funasr import AutoModel
-        device = "cpu"
-        try:
-            import torch
-            if torch.cuda.is_available():
-                device = "cuda:0"
-        except Exception:
-            pass
-        try:
-            _FUNASR_MODEL = AutoModel(
-                model="funasr/paraformer-zh",
-                hub="hf",
-                vad_model="funasr/fsmn-vad",
-                punc_model="funasr/ct-punc",
-                device=device,
-                disable_update=True,
-            )
-        except Exception:
-            _FUNASR_MODEL = AutoModel(
-                model="paraformer-zh",
-                vad_model="fsmn-vad",
-                punc_model="ct-punc",
-                device=device,
-                disable_update=True,
-            )
+        device = _detect_funasr_device()
+        candidates = (
+            {"model": "funasr/paraformer-zh", "hub": "hf", "punc_model": "funasr/ct-punc"},
+            {"model": "paraformer-zh", "punc_model": "ct-punc"},
+        )
+        last_err = None
+        for cfg in candidates:
+            try:
+                _FUNASR_MODEL = AutoModel(**cfg, device=device, disable_update=True)
+                break
+            except Exception as exc:
+                last_err = exc
+        if _FUNASR_MODEL is None and last_err is not None:
+            raise last_err
     return _FUNASR_MODEL
 
 
@@ -94,10 +129,16 @@ def _write_wav_slice(dst_path, pcm_bytes, sr, sw, nc, start_s, end_s):
 
 
 def _generate_funasr(model, wav_path, hotwords):
-    try:
-        return model.generate(input=wav_path, batch_size_s=300, hotword=hotwords, disable_pbar=True)
-    except TypeError:
-        return model.generate(input=wav_path, batch_size_s=300, hotword=hotwords)
+    for extra in (
+        {"sentence_timestamp": True, "disable_pbar": True},
+        {"disable_pbar": True},
+        {},
+    ):
+        try:
+            return model.generate(input=wav_path, batch_size_s=300, hotword=hotwords, **extra)
+        except TypeError:
+            continue
+    return model.generate(input=wav_path, batch_size_s=300, hotword=hotwords)
 
 
 def _clean_asr_text(txt):
@@ -115,12 +156,18 @@ def _is_valid_asr_segment(txt, dur_s):
     cleaned = _clean_asr_text(txt)
     if not cleaned:
         return False
-    n_cjk = _cjk_count(cleaned)
-    if n_cjk >= 2:
-        return True
-    if n_cjk == 1 and cleaned in _COMMON_SINGLE_DIALOG:
-        return True
-    return False
+    cjk_chars = _CJK_FUNASR_RE.findall(cleaned)
+    n_cjk = len(cjk_chars)
+    if n_cjk == 0:
+        return False
+    if n_cjk == 1:
+        return cleaned in _COMMON_SINGLE_DIALOG
+    non_filler = [ch for ch in cjk_chars if ch not in _FILLER_CHARS]
+    if not non_filler:
+        return False
+    if _REPETITIVE_SFX_RE.search(cleaned) and len(non_filler) < 3:
+        return False
+    return True
 
 
 def _is_adjacent_ocr_duplicate(txt, start_s, end_s, ocr_segs, window_s=0.6):
@@ -325,9 +372,60 @@ def _trim_adjacent_overlaps(out):
     return out
 
 
+def _extract_vad_speech_intervals(vad_model, slice_path, clip_dur,
+                                  pad_s=0.06, merge_gap_s=0.25, min_dur_s=0.30):
+    dur = float(clip_dur or 0.0)
+    if dur <= 0.0:
+        return []
+    if vad_model is None:
+        return [(0.0, dur)]
+    try:
+        try:
+            res = vad_model.generate(input=slice_path, disable_pbar=True)
+        except TypeError:
+            res = vad_model.generate(input=slice_path)
+    except Exception:
+        return [(0.0, dur)]
+
+    raw_pairs = []
+    items = res if isinstance(res, list) else [res]
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        vals = item.get("value")
+        if not vals:
+            continue
+        for pair in vals:
+            if isinstance(pair, (list, tuple)) and len(pair) >= 2:
+                st = max(0.0, min(dur, float(pair[0]) / 1000.0))
+                en = max(st, min(dur, float(pair[1]) / 1000.0))
+                if en > st:
+                    raw_pairs.append((st, en))
+
+    if not raw_pairs:
+        return []
+
+    raw_pairs.sort()
+    merged = [raw_pairs[0]]
+    for st, en in raw_pairs[1:]:
+        prev_st, prev_en = merged[-1]
+        if st - prev_en < float(merge_gap_s):
+            merged[-1] = (prev_st, max(prev_en, en))
+        else:
+            merged.append((st, en))
+
+    out = []
+    for st, en in merged:
+        p0 = max(0.0, st - float(pad_s))
+        p1 = min(dur, en + float(pad_s))
+        if p1 - p0 >= float(min_dur_s):
+            out.append((round(p0, 3), round(p1, 3)))
+    return out
+
+
 def verify_episode_funasr(vid_path, segs, dur, drama_context=None,
                           conf_thresh=0.75, gap_thresh=1.0,
-                          asr_fn=None, wav_dir=None, log_fn=None,
+                          asr_fn=None, vad_fn=None, wav_dir=None, log_fn=None,
                           max_chars=20):
     _log = log_fn or globals().get("dlog") or (lambda _m: None)
     hotwords = build_funasr_hotwords(drama_context)
@@ -421,12 +519,17 @@ def verify_episode_funasr(vid_path, segs, dur, drama_context=None,
     base_dir = wav_dir or (globals().get("scratch_dir")("audio") if callable(globals().get("scratch_dir")) else os.path.dirname(vid_path))
     wav_path = os.path.join(base_dir, f"{stem}_funasr.wav")
     slice_path = os.path.join(base_dir, f"{stem}_funasr_slice.wav")
+    sub_slice_path = os.path.join(base_dir, f"{stem}_funasr_subslice.wav")
     created_wav = not os.path.exists(wav_path)
     _extract_wav_16k(vid_path, wav_path)
     try:
         pcm_bytes, sr, sw, nc = _read_wav_pcm(wav_path)
         ep_dur = float(dur or 0.0) or (len(pcm_bytes) / float(sr * sw * nc))
         model = _get_funasr_model()
+        try:
+            vad_model = _get_vad_model()
+        except Exception:
+            vad_model = None
 
         for s in low_conf_items:
             s0, s1 = float(s.get("start", 0.0)), float(s.get("end", 0.0))
@@ -451,27 +554,36 @@ def verify_episode_funasr(vid_path, segs, dur, drama_context=None,
         for c0, c1 in gap_windows:
             if not _write_wav_slice(slice_path, pcm_bytes, sr, sw, nc, c0, c1):
                 continue
-            res = _generate_funasr(model, slice_path, hotwords)
-            parsed = _parse_funasr_result(res, max_chars=max_chars, clip_dur=c1 - c0)
-            for p in parsed:
-                st_f = max(c0, min(c1, c0 + float(p["start"])))
-                en_f = max(st_f, min(c1, c0 + float(p["end"])))
-                txt = _clean_asr_text(p.get("text"))
-                if not _is_valid_asr_segment(txt, en_f - st_f):
+            clip_dur = c1 - c0
+            intervals = vad_fn(slice_path, clip_dur) if callable(vad_fn) else _extract_vad_speech_intervals(vad_model, slice_path, clip_dur)
+            for v0, v1 in intervals:
+                sub_c0 = max(c0, min(c1, c0 + float(v0)))
+                sub_c1 = max(sub_c0, min(c1, c0 + float(v1)))
+                if sub_c1 - sub_c0 < 0.30:
                     continue
-                if _is_adjacent_ocr_duplicate(txt, st_f, en_f, ocr_snapshot):
+                if not _write_wav_slice(sub_slice_path, pcm_bytes, sr, sw, nc, sub_c0, sub_c1):
                     continue
-                out.append({
-                    "start": round(st_f, 3),
-                    "end": round(en_f, 3),
-                    "text_zh": txt,
-                    "bbox": None,
-                    "track": "dialog",
-                    "source": "funasr-gap",
-                })
-                filled_gaps += 1
+                res = _generate_funasr(model, sub_slice_path, hotwords)
+                parsed = _parse_funasr_result(res, max_chars=max_chars, clip_dur=sub_c1 - sub_c0)
+                for p in parsed:
+                    st_f = max(sub_c0, min(sub_c1, sub_c0 + float(p["start"])))
+                    en_f = max(st_f, min(sub_c1, sub_c0 + float(p["end"])))
+                    txt = _clean_asr_text(p.get("text"))
+                    if not _is_valid_asr_segment(txt, en_f - st_f):
+                        continue
+                    if _is_adjacent_ocr_duplicate(txt, st_f, en_f, ocr_snapshot):
+                        continue
+                    out.append({
+                        "start": round(st_f, 3),
+                        "end": round(en_f, 3),
+                        "text_zh": txt,
+                        "bbox": None,
+                        "track": "dialog",
+                        "source": "funasr-gap",
+                    })
+                    filled_gaps += 1
     finally:
-        for p_rm in (slice_path, wav_path if created_wav else None):
+        for p_rm in (sub_slice_path, slice_path, wav_path if created_wav else None):
             if p_rm and os.path.exists(p_rm):
                 try:
                     os.remove(p_rm)
