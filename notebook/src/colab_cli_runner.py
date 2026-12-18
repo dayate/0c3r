@@ -371,11 +371,17 @@ def make_cli_progress_printer(interval_s=3.0):
 def _init_colab_ns(cfg, repo_dir, src_dir):
     import nb_runtime
     ns = {"__name__": "__main__"}
+    overrides = {}
     for key in ("BLUR_MODE", "TRANSLATE_PROVIDER", "OUTPUT_720P", "MAX_EPISODES", "ENABLE_FUNASR_VERIFY", "DUANJU_ROOT", "EPISODES_DIR", "BASE_OUT_DIR"):
         if key in cfg and cfg[key] is not None:
-            ns[key] = cfg[key]
+            overrides[key] = cfg[key]
+    ns.update(overrides)
     ns["AUTO_SYNC_SERIES"] = True
     nb_runtime.run_config(ns, profile="colab", repo_dir=repo_dir, src_dir=src_dir, shared_dir=os.path.join(src_dir, "shared"))
+    # Badan cell_01_config menimpa sebagian nilai (mis. ENABLE_FUNASR_VERIFY=False)
+    # dan apply profil preserve_overrides melewatkannya, jadi override CLI
+    # harus diterapkan ulang setelah config selesai.
+    ns.update(overrides)
     nb_runtime._exec_shared_once(ns, "batch_runner.py", shared_dir=os.path.join(src_dir, "shared"))
     return ns
 

@@ -430,3 +430,15 @@ def test_colab_batch_no_asr_flag_in_dry_run(tmp_path, capsys, monkeypatch):
 
 
 
+
+
+def test_init_colab_ns_preserves_funasr_override(tmp_path):
+    for enabled in (True, False):
+        cfg = {
+            "ENABLE_FUNASR_VERIFY": enabled,
+            "DUANJU_ROOT": str(tmp_path),
+            "EPISODES_DIR": str(tmp_path / "input"),
+            "BASE_OUT_DIR": str(tmp_path / "output"),
+        }
+        ns = colab_cli_runner._init_colab_ns(cfg, BASE, SRC)
+        assert ns["ENABLE_FUNASR_VERIFY"] is enabled
