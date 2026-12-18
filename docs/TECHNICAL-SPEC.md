@@ -47,40 +47,35 @@
 
 ## 2. Struktur Modul & Build Pipeline
 
-- **Generator deterministik (`notebook/build_colab_nb.py`):** membaca `profiles.yaml` dan merakit `notebook/src/cell_*.py` + `# @include` dari `notebook/src/shared/` menjadi dua notebook **19-cell**:
+- **Generator deterministik (`notebook/build_colab_nb.py`):** membaca `profiles.yaml` dan merakit *thin launcher* **21-cell** yang memanggil `notebook/src/nb_runtime.py` (`run_config`, `run_batch`, `run_stage`) terhadap sumber `notebook/src/cell_*.py` + `# @include` dari `notebook/src/shared/`:
   - `notebook/colab-suba-hardsub-v3.ipynb` (`--profile colab`)
   - `notebook/kaggle-suba-hardsub-v3.ipynb` (`--profile kaggle`)
   - Validasi sinkronisasi dijalankan lewat `--check` (termasuk di GitHub Actions CI).
-- **Susunan 19 cell notebook V3.5:**
+- **Susunan 21 cell notebook V3.5+:**
   1. Intro (`cell_00_intro.md`)
   2. Header Setup Runtime (markdown)
-  3. Setup Runtime (`cell_00a_install.py` / `cell_00b_install_kaggle.py`)
+  3. Setup Runtime (`cell_00a_install.py` / `cell_00b_install_kaggle.py` + auto-sync repo)
   4. Header Konfigurasi Drama (markdown)
-  5. Konfigurasi (`cell_01_config.py` dengan injeksi `PROFILE` & `PROFILES`)
+  5. Konfigurasi (`cell_01_config.py` dengan injeksi `PROFILE` & `PROFILES` via `run_config`)
   6. Header Kalibrasi (markdown)
   7. Kalibrasi Konteks & ROI (`cell_02c_calibrate.py`)
-  8. Header Extract & OCR (markdown)
-  9. Extract & OCR Cepat V3 + Whisper/FunASR Opsional (`cell_01b_validate.py` + `cell_01c_debug_log.py` + `cell_02_preflight.py` + `cell_03_extract.py` + `cell_04_ocr.py` + `cell_05_whisper.py`)
-  10. Header Translate (markdown)
-  11. Translate per Episode (`cell_01b_validate.py` + `cell_01c_debug_log.py` + `cell_06_translate.py`)
-  12. Header Render (markdown)
-  13. Render Hardsub (`cell_01b_validate.py` + `cell_07_render.py`)
-  14. Header Retry Episode Gagal (markdown)
-  15. Retry Episode Gagal / Belum Lengkap (`cell_01b_validate.py` + `cell_01c_debug_log.py` + `cell_07b_retry_failed.py`)
-  16. Header Merge SRT (markdown)
-  17. Merge SRT (`cell_01b_validate.py` + `cell_08_merge_srt.py`)
-  18. Header Merge Video (markdown)
-  19. Merge Video (`cell_09_merge_vid.py`)
-- **Modul bersama (`notebook/src/shared/`):**
-  - `drama_context.py`: parser metadata lokal (`parse_drama_json`, `parse_drama_txt`, `collect_local_metadata`), ekstraksi konteks dari gambar, prompt & merge Auto-Glossary dengan filter anti-Pinyin (`_is_raw_pinyin_term`) dan kata non-nama (`_COMMON_NON_NAME_WORDS`).
-  - `roi_probe.py`: `compute_crop_rect`, `auto_probe_roi`, dan rendering `roi_preview.jpg`.
-  - `multisub.py`: clustering deteksi per frame (termasuk horizontal gap split), `track_chunk_clusters_v3`, strip plat/badge/serial (`clean_dialog_ocr_text`), filter noise (`is_latin_ocr_noise`, `is_flash_gibberish`, `_is_phone_ui_noise`, `is_unverified_single_char_noise`, outro height drop), `classify_episode_tracks`, `detect_batch_alignment_shift`, dan helper render ASS/blur.
-  - `validate.py`: balanced 2-line `_wrap_text`, `normalize_segments` / `validate_segments` (dengan toleransi float `1e-6`), dan penolak Mandarin bocor.
-  - `zh_norm.py`: normalisasi teks Mandarin & `zh_match_score`.
-  - `fingerprints.py`: `ocr_fingerprint()` dan `whisper_fingerprint()` untuk validasi resume.
-  - `funasr_verify.py`: `verify_episode_funasr()` (opt-in).
-  - `namecard.py`, `media.py`, `series_sync.py`, `srt_utils.py`, `qa_density.py`, `require.py`, `job_state.py`.
-- **Logging thread-safe (`cell_01c_debug_log.py`):** menulis `log-colab.txt` dengan `_LOG_LOCK` serta auto-rotate (`_sync_debug_log_dir`) saat `BASE_OUT_DIR` berubah antardrama.
+  8. Header Batch Mode Auto-Run (markdown)
+  9. Batch Mode Auto-Run Opsional (`cell_03b_batch.py` via `run_batch`)
+  10. Header Extract & OCR (markdown)
+  11. Extract & OCR Cepat V3 + Whisper/FunASR Opsional (`cell_01b_validate.py` + `cell_01c_debug_log.py` + `cell_02_preflight.py` + `cell_03_extract.py` + `cell_04_ocr.py` + `cell_05_whisper.py`)
+  12. Header Translate (markdown)
+  13. Translate per Episode (`cell_01b_validate.py` + `cell_01c_debug_log.py` + `cell_06_translate.py`)
+  14. Header Render (markdown)
+  15. Render Hardsub (`cell_01b_validate.py` + `cell_07_render.py`)
+  16. Header Retry Episode Gagal (markdown)
+  17. Retry Episode Gagal / Belum Lengkap (`cell_01b_validate.py` + `cell_01c_debug_log.py` + `cell_07b_retry_failed.py`)
+  18. Header Merge SRT (markdown)
+  19. Merge SRT (`cell_01b_validate.py` + `cell_08_merge_srt.py`)
+  20. Header Merge Video (markdown)
+  21. Merge Video (`cell_09_merge_vid.py`)
+- **Modul bersama (`notebook/src/shared/`):** `batch_runner.py`, `drama_context.py`, `roi_probe.py`, `multisub.py`, `validate.py`, `zh_norm.py`, `fingerprints.py`, `funasr_verify.py`, `namecard.py`, `media.py`, `series_sync.py`, `srt_utils.py`, `qa_density.py`, `require.py`, `job_state.py`.
+- **Entrypoint CLI (`colab_batch.py` + `notebook/src/colab_cli_runner.py`):** eksekusi *headless* Batch Mode di GPU T4 via `google-colab-cli`.
+- **Logging thread-safe (`cell_01c_debug_log.py`):** menulis `log-colab.txt` dengan `_LOG_LOCK`, throttle flush 2s/8KB di Google Drive, serta *lazy open* saat rotasi (`_sync_debug_log_dir`) agar tidak membuat blok kosong saat pergantian series.
 - **Jalur lokal (testing):** `local_pipeline.py` dan `gradio_app.py` (memakai ulang `notebook/src/shared/*` dan `cell_10_gradio.py`).
 
 ---
@@ -98,7 +93,8 @@
 * **Deteksi & Lifecycle 3-Bucket (`series_sync.py`):**
   * **Status:** dihitung terhadap total seluruh video di folder input (bukan `MAX_EPISODES`): `WAITING` (belum ada artefak kerja/konteks), `DONE` (`N/N` episode punya OCR + SRT ID valid tanpa `*_review.json` + hardsub MP4 `>0` byte + `merged_all_id.srt` + `merged_all_episodes_id_hardsub.mp4`), dan `ON-PROGRESS` (sudah ada artefak kerja tapi belum `DONE`).
   * **Bucket Folder:** `input/{WAITING,ON-PROGRESS,DONE}/<Series>` (Colab/lokal) dan `output/{ON-PROGRESS,DONE}/<Series>` (tanpa `output/WAITING`). Di Kaggle, `/kaggle/input/*` (*read-only*) tetap di-scan 1–2 level tanpa dipindah, sementara output disinkronkan di `/kaggle/working/suba_hardsub/{ON-PROGRESS,DONE}/<Series>`.
-  * **Dropdown & Guard Cell 2:** `build_series_picker_ui()` menampilkan filter status (`Semua`, `Aktif (ON-PROGRESS + WAITING)`, `ON-PROGRESS`, `WAITING`, `DONE`), tombol **Sync & Refresh**, dan dropdown series (mulai di `-- Pilih Series --` bila `DRAMA_NAME` kosong; memilih series langsung memperbarui path global, cache, `DRAMA_CONTEXT`, `ROI`, dan rotasi `log-colab.txt`). Cell 3–9 memanggil `ensure_series_on_progress()` / `require_series_selected()`, dan Cell 9 memanggil `sync_active_series_done()` setelah merge video selesai.
+  * **Auto-Rename Series (`AUTO_RENAME_SERIES=True`, `rename_series_dirs`, `maybe_rename_active_series`):** saat `refresh_drama_context(auto_extract=True)` memperoleh `title_id` (atau fallback `title_zh`), folder `input/ON-PROGRESS/<nama_asal>` dan `output/ON-PROGRESS/<nama_asal>` otomatis di-rename ke judul bersih (dengan akhiran `(2)` bila bentrok, sinkronisasi `_SERIES_ENTRIES` + `_SERIES_KEY_ALIASES`, serta `source_folder` di `drama_context.yaml` untuk Kaggle).
+  * **Dropdown & Guard Cell 2:** `build_series_picker_ui()` menampilkan filter status (`Semua`, `Aktif (ON-PROGRESS + WAITING)`, `ON-PROGRESS`, `WAITING`, `DONE`), tombol **Sync & Refresh**, dan dropdown series. Cell 3–9 memanggil `ensure_series_on_progress()` (langsung memperbarui `_SERIES_ENTRIES`) / `require_series_selected()`, dan Cell 9 memanggil `sync_active_series_done()` setelah merge video selesai.
 * **Konteks Drama:** Menggabungkan metadata lokal `.json`/`.txt` (`find_context_metadata_files`, `collect_local_metadata`) dengan *screenshot* info drama (`find_context_images`), menyimpan `expected_episode_count` & `episode_ids`, dan mencetak status kelengkapan episode saat kalibrasi.
 * **Trigger ROI:** Dijalankan di `cell_02c_calibrate.py` (`AUTO_PROBE_ROI=True`) jika key `roi` belum ada di `drama_context.yaml` (atau saat dipaksa), selama `roi_locked != True`.
 * **Mekanisme:**
@@ -139,7 +135,7 @@
   * `merge_auto_glossary` mewajibkan Pinyin berspasi, menyaring Pinyin mentah (`_is_raw_pinyin_term`) dan kata umum non-nama (`_COMMON_NON_NAME_WORDS`), serta tidak menimpa nama yang sudah ada di `drama_context.yaml`.
 * **Per-Episode Sequential Context & Provider Chain:**
   * Pada `TRANSLATE_MODE="episode"`, terjemahkan segmen per episode secara berurutan (`TRANSLATE_WORKERS=2` paralel antarepisode, `TRANSLATE_EPISODE_CHUNK=80`, `TRANSLATE_CONTEXT_LINES=4`, `TRANSLATE_BISECT_MIN=10`, `TRANSLATE_TIMEOUT=60`).
-  * Mode `TRANSLATE_PROVIDER="auto"` (default): **Gemini** (`gemini-3.6-flash` → `gemini-flash-lite-latest` → `gemini-3.1-flash-lite`, mendukung rotasi multi-key `GEMINI_API_KEY`, `GEMINI_API_KEY_2..10`, `GEMINI_API_KEYS`) → **Cloudflare** (`@cf/mistralai/mistral-small-3.1-24b-instruct` → `@cf/meta/llama-3.3-70b-instruct-fp8-fast`, `LLAMA_CHUNK=25`). Opsi lain: `"gemini"` atau `"cloudflare"`/`"llama"`. TipRouter (`step-3.7-flash`) hanya aktif bila `TIPROUTER_ENABLED=True`.
+  * Mode `TRANSLATE_PROVIDER="auto"` (default): **Gemini** (`gemini-3.1-flash-lite` → `gemini-flash-lite-latest` → `gemini-3.5-flash-lite` → `gemini-3-flash-preview` → `gemini-3.8-flash`, rotasi multi-key round-robin `GEMINI_API_KEY`, `GEMINI_API_KEY_2..10`, `GEMINI_API_KEYS` dengan `_COLAB_SECRET_CACHE` dan bypass `userdata` saat `SUBA_DISABLE_COLAB_USERDATA=1`) → **Cloudflare** (`@cf/aisingapore/gemma-sea-lion-v4-27b-it` → `@cf/meta/llama-3.3-70b-instruct-fp8-fast`, `LLAMA_CHUNK=25`). Opsi lain: `"gemini"` atau `"cloudflare"`/`"llama"`. TipRouter (`step-3.7-flash`) hanya aktif bila `TIPROUTER_ENABLED=True`.
   * HTTP `429` dengan pesan limit harian (`PerDay`/`daily`) langsung menonaktifkan pasangan `(key, model)` tersebut untuk sisa sesi; HTTP `400`/`404` menonaktifkan sisa sesi; error `5xx`/timeout berulang memicu cooldown `30` detik. `detect_batch_alignment_shift` menolak batch yang bergeser antarbaris (mengizinkan beberapa nama pada 1 baris D-M split yang sama) dan `_clean_id` membersihkan format markdown `*...*`.
 * **Non-Blocking Error Handling & Cleanup:**
   * Pada `TRANSLATE_ON_ERR="continue"`, episode gagal ditulis ke `{stem}_review.json` dan `FAILED_EPISODES`, sementara batch berlanjut. Bila episode berhasil diterjemahkan di run ulang/retry, file `*_review.json` lama dibersihkan otomatis.
@@ -147,9 +143,13 @@
 
 ### 3.5. Render Hardsub, Retry & Merge
 * **ASS Styling:** `build_ass_content` (`PlayResX/Y` native, balanced 2-line `_wrap_text`, mode `SUB_POS_MODE="below_zh"` berbasis `_median_dialog_band`, default `BLUR_MODE="none"`, tersedia juga `static` dan `dynamic` dengan batas aman `BLUR_MAX_SEGMENTS=120`).
-* **Encoding Paralel:** `render_episodes` menjalankan `RENDER_WORKERS` (`2` di Colab/PC, `3` di Kaggle) dengan 1x `probe()` per episode, prioritas `hevc_nvenc` / `h264_nvenc` (`NVENC_PRESET="p3"`, `NVENC_HWACCEL=True`, `NVENC_MAXRATE_FACTOR=1.35`, `NVENC_MIN_MAXRATE=550_000`), fallback `libx264` (`CRF=26`), render ke scratch lokal lalu pindah ke folder output.
-* **Retry Gagal-Saja (`cell_07b_retry_failed.py`):** `find_failed_episodes` mendeteksi episode yang kehilangan `*_ocr.json`, memiliki `*_review.json` / `*_id.srt` belum lengkap, atau belum punya `*_id_hardsub.mp4`, lalu mereset cooldown API (`_DOWN_UNTIL`, `_COUNT_429`) dan mengulang hanya episode gagal.
-* **Merge:** Merge semua `*_id.srt` + chapter timestamps (`cell_08_merge_srt.py`) beserta laporan kepadatan (`qa_density.py`). Untuk video maraton (`cell_09_merge_vid.py`), jika parameter stream berbeda antarepisode, hanya episode *outlier* yang dinormalisasi ke `work/merge_norm/` agar cocok dengan mayoritas sebelum `ffmpeg -f concat -safe 0 -c copy -movflags +faststart`.
+* **Encoding Paralel & Penamaan Output:** `render_episodes` menjalankan `RENDER_WORKERS` (`2` di Colab/PC, `3` di Kaggle) dengan 1x `probe()` per episode, prioritas `hevc_nvenc` / `h264_nvenc` (`NVENC_PRESET="p3"`, `NVENC_HWACCEL=True`), fallback `libx264` (`CRF=26`), serta penamaan output otomatis sesuai judul (`001 - <Judul>.mp4` via `rendered_episode_filename`, kompatibel mundur dengan `*_id_hardsub.mp4` via `find_rendered_episode_path`).
+* **Retry Gagal-Saja (`cell_07b_retry_failed.py`):** `find_failed_episodes` mendeteksi episode yang kehilangan `*_ocr.json`, memiliki `*_review.json` / `*_id.srt` belum lengkap, atau belum punya video hardsub (baru maupun lama), lalu mereset cooldown API (`_DOWN_UNTIL`, `_COUNT_429`) dan mengulang hanya episode gagal.
+* **Merge & Fast-Skip Resume:** Merge SRT (`<Judul> - Full ID.srt`, `<Judul> - Full ZH.srt`, `<Judul> - Chapters.txt`) beserta laporan kepadatan (`qa_density.py`). Untuk video maraton (`cell_09_merge_vid.py`), output `<Judul> - Full ID Hardsub.mp4` otomatis dilewati saat resume bila sudah ada & lebih baru dari episode render; jika parameter stream berbeda antarepisode, hanya *outlier* yang dinormalisasi ke `work/merge_norm/` sebelum `concat`. Di `cell_03_extract.py`, episode yang sudah valid di `*_ocr.json` dilewati tanpa memanggil `ffprobe`.
+
+### 3.6. Batch Mode & Colab CLI (`batch_runner.py`, `cell_03b_batch.py`, `colab_batch.py`)
+* **Batch Mode (`Cell 3B`):** memilih banyak Series (`series_first` default atau `stage_first`), auto-kalibrasi non-blocking (`_BATCH_NON_INTERACTIVE=True`), auto-retry 1x sebelum merge, *continue-on-error* per Series, isolasi cache lokal per Series (`LOCAL_DIR/episodes/<series_slug>/`) + auto-clean pasca-render, serta laporan inkremental `batch_summary.json`.
+* **Colab CLI (`colab_batch.py` + `colab_cli_runner.py`):** otomatis menyewa/me-reuse `--gpu T4`, mount Google Drive via `rclone mount` (`gdrive:duanju`) atau fallback `colab drivemount`, menginjeksi token `.env.colab` lewat file sementara yang langsung dihapus, dan auto-stop VM saat selesai/`Ctrl+C`.
 
 ---
 

@@ -982,7 +982,10 @@ t_tr0 = time.time()
 FAILED_EPISODES = []
 videos = list_episode_videos(EPISODES_DIR, MAX_EPISODES)
 if videos and globals().get("AUTO_DRAMA_CONTEXT", True) and callable(globals().get("refresh_drama_context")):
+    _prev_ep_dir_tr = EPISODES_DIR
     refresh_drama_context(auto_extract=True)
+    if os.path.abspath(EPISODES_DIR) != os.path.abspath(_prev_ep_dir_tr):
+        videos = list_episode_videos(EPISODES_DIR, MAX_EPISODES)
 if videos and globals().get("AUTO_GLOSSARY", True):
     run_auto_glossary(videos)
 dlog(f"[tr] {len(videos)} episode (maks {MAX_EPISODES}) | mode={globals().get('TRANSLATE_MODE', 'episode')} | cache {len(_cache)} entri")

@@ -317,14 +317,18 @@ def render_episode(vid_path, i=None, total=None, bar=None, use_nvenc=None):
     stem = os.path.splitext(os.path.basename(vid_path))[0]
     ep_json = os.path.join(PER_EP_DIR, f"{stem}_ocr.json")
     id_srt = os.path.join(PER_EP_DIR, f"{stem}_id.srt")
-    out_hard_mp4 = os.path.join(HARDSUB_EP_DIR, f"{stem}_id_hardsub.mp4")
+    _series_title = resolve_series_title(globals().get("DRAMA_CONTEXT"), globals().get("DRAMA_NAME", ""))
+    out_hard_mp4 = os.path.join(
+        HARDSUB_EP_DIR,
+        rendered_episode_filename(stem, title=_series_title, index=i),
+    )
     tag = f"{i}/{total} " if i is not None else ""
     if not os.path.exists(ep_json):
         dlog(f"[render] {tag}{stem}: skip (belum OCR)")
         if bar is not None:
             bar.set_postfix_str(f"{stem} skip", refresh=False)
         return None
-    if os.path.exists(out_hard_mp4):
+    if find_rendered_episode_path(HARDSUB_EP_DIR, stem, title=_series_title, index=i):
         dlog(f"[render] {tag}{stem}: skip (hardsub ada)")
         if bar is not None:
             bar.set_postfix_str(f"{stem} skip", refresh=False)

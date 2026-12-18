@@ -127,9 +127,12 @@ if globals().get("MAX_EPISODES", 200) != 0 and callable(globals().get("require_s
     require_series_selected("merge_vid")
 
 if MERGE_ALL_VIDEOS:
-    hard_vids = list_files_by_suffix(HARDSUB_EP_DIR, ("_id_hardsub.mp4",))[:MAX_EPISODES]
+    hard_vids = list_rendered_hardsub_videos(HARDSUB_EP_DIR, MAX_EPISODES)
     if hard_vids:
-        out_merged_mp4 = os.path.join(MERGED_DIR, "merged_all_episodes_id_hardsub.mp4")
+        out_merged_mp4 = merged_output_paths(
+            MERGED_DIR,
+            resolve_series_title(globals().get("DRAMA_CONTEXT"), globals().get("DRAMA_NAME", "")),
+        )["video"]
         _skip_merged = False
         if (not globals().get("FORCE_MERGE_VID", False)
                 and os.path.isfile(out_merged_mp4)

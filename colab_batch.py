@@ -1,0 +1,550 @@
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+REPO_DIR = os.path.dirname(os.path.abspath(__file__))
+SRC_DIR = os.path.join(REPO_DIR, "notebook", "src")
+SHARED_DIR = os.path.join(SRC_DIR, "shared")
+
+API_SECRET_KEYS = (
+    ("GEMINI_API_KEY", "GEMINI_API_KEYS")
+    + tuple(f"GEMINI_API_KEY_{i}" for i in range(1, 11))
+    + ("CF_ACCOUNT_ID", "CF_API_TOKEN", "TIPROUTER_API_KEY", "HF_TOKEN")
+)
+
+DEFAULT_SESSION = "suba-batch"
+DEFAULT_GPU = "T4"
+DEFAULT_BRANCH = "main"
+DEFAULT_REPO_URL = "https://github.com/dayate/0c3r.git"
+DEFAULT_RCLONE_REMOTE = "gdrive"
+DEFAULT_RCLONE_SUBPATH = "duanju"
+DEFAULT_REMOTE_SECRETS = "/content/.suba_secrets.env"
+DEFAULT_REMOTE_RCLONE = "/tmp/.suba_rclone.conf"
+DEFAULT_MOUNT_POINT = "/content/drive/MyDrive/duanju"
+
+
+def _strip_quotes(val):
+    v = str(val or "").strip()
+    if len(v) >= 2 and ((v[0] == v[-1] == '"') or (v[0] == v[-1] == "'")):
+        return v[1:-1]
+    return v
+
+
+def load_env_file(path):
+    """Parse KEY=VALUE pairs from an env file without mutating os.environ."""
+    data = {}
+    if not path or not os.path.isfile(path):
+        return data
+    with open(path, encoding="utf-8") as f:
+        for raw in f:
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            key = k.strip()
+            val = _strip_quotes(v)
+            if key and val:
+                data[key] = val
+    return data
+
+
+def load_merged_env(env_file=".env.colab"):
+    """Load .env.colab and overlay non-empty local shell environment overrides."""
+    path = env_file if os.path.isabs(env_file) else os.path.join(REPO_DIR, env_file)
+    merged = load_env_file(path)
+    for k, v in os.environ.items():
+        if str(v or "").strip():
+            merged[k] = str(v).strip()
+    return merged
+
+
+def extract_api_secrets(env_map):
+    """Return only Suba pipeline API secret keys with non-empty values."""
+    out = {}
+    for k in API_SECRET_KEYS:
+        v = str((env_map or {}).get(k) or "").strip()
+        if v:
+            out[k] = v
+    return out
+
+
+def find_rclone_config(env_map=None):
+    """Locate local rclone.conf from env override or OS standard config directories."""
+    env_map = env_map or {}
+    cands = []
+    for key in ("RCLONE_CONFIG_PATH", "RCLONE_CONFIG"):
+        val = str(env_map.get(key) or os.environ.get(key) or "").strip()
+        if val:
+            cands.append(os.path.expanduser(val))
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        cands.append(os.path.join(appdata, "rclone", "rclone.conf"))
+    cands.append(os.path.join(os.path.expanduser("~"), ".config", "rclone", "rclone.conf"))
+    for p in cands:
+        if p and os.path.isfile(p):
+            return p
+    return ""
+
+
+def check_rclone_remote_exists(conf_path, remote_name):
+    """Return True if [<remote_name>] section exists in rclone.conf."""
+    if not conf_path or not os.path.isfile(conf_path) or not remote_name:
+        return False
+    want = f"[{str(remote_name).strip()}]"
+    try:
+        with open(conf_path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.strip() == want:
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def resolve_drive_mode(requested_mode, rclone_conf, remote_name):
+    """Resolve effective Drive backend ('rclone' or 'drivemount')."""
+    mode = str(requested_mode or "auto").strip().lower()
+    has_rc = check_rclone_remote_exists(rclone_conf, remote_name)
+    if mode == "rclone":
+        if not has_rc:
+            raise RuntimeError(
+                f"Mode Drive 'rclone' diminta, tapi remote [{remote_name}] tidak ditemukan di "
+                f"{rclone_conf or 'rclone.conf'}. Jalankan: python colab_batch.py setup-rclone"
+            )
+        return "rclone"
+    if mode == "drivemount":
+        return "drivemount"
+    if mode == "auto":
+        return "rclone" if has_rc else "drivemount"
+    raise ValueError(f"drive-mode tidak valid: {mode}")
+
+
+def find_colab_executable():
+    """Find installed google-colab-cli executable."""
+    found = shutil.which("colab")
+    if found:
+        return found
+    for cand in (
+        os.path.join(os.path.expanduser("~"), ".local", "bin", "colab.exe"),
+        os.path.join(os.path.expanduser("~"), ".local", "bin", "colab"),
+    ):
+        if os.path.isfile(cand):
+            return cand
+    raise RuntimeError(
+        "colab CLI tidak ditemukan. Install dengan: uv tool install google-colab-cli"
+    )
+
+
+class ColabCli:
+    """Thin wrapper around the google-colab-cli executable."""
+
+    def __init__(self, exe=None):
+        self.exe = exe or find_colab_executable()
+
+    def _run(self, args, input_text=None, capture=False, check=True):
+        cmd = [self.exe] + list(args)
+        kwargs = {"text": True}
+        if input_text is not None:
+            kwargs["input"] = input_text
+        if capture:
+            kwargs["capture_output"] = True
+        res = subprocess.run(cmd, **kwargs)
+        if check and res.returncode != 0:
+            err = (res.stderr or res.stdout or "").strip() if capture else f"exit code {res.returncode}"
+            raise RuntimeError(f"Perintah `{' '.join(cmd)}` gagal: {err}")
+        return res
+
+    def sessions_output(self):
+        return self._run(["sessions"], capture=True, check=False)
+
+    def session_exists(self, session_name):
+        res = self.sessions_output()
+        txt = (res.stdout or "") + "\n" + (res.stderr or "")
+        return bool(re.search(rf"(?<![\w-]){re.escape(session_name)}(?![\w-])", txt))
+
+    def ensure_session(self, session_name, gpu="T4", high_mem=False):
+        if self.session_exists(session_name):
+            print(f"[colab-cli] Reuse sesi aktif: {session_name}", flush=True)
+            return False
+        args = ["new", "-s", session_name]
+        if gpu and str(gpu).upper() != "CPU":
+            args.extend(["--gpu", str(gpu).upper()])
+        if high_mem:
+            args.append("--high-mem")
+        print(f"[colab-cli] Membuat sesi baru: {session_name} (GPU={gpu})", flush=True)
+        self._run(args)
+        return True
+
+    def upload(self, session_name, local_path, remote_path):
+        self._run(["upload", "-s", session_name, local_path, remote_path])
+
+    def exec_code(self, session_name, code, timeout=0, capture=False):
+        return self._run(
+            ["exec", "-s", session_name, "--timeout", str(timeout)],
+            input_text=code,
+            capture=capture,
+        )
+
+    def drivemount(self, session_name, path="/content/drive"):
+        chk = self.exec_code(
+            session_name,
+            "import os; print('MOUNTED' if os.path.isdir('/content/drive/MyDrive') else 'NOT_MOUNTED')",
+            timeout=30,
+            capture=True,
+        )
+        if "MOUNTED" in (chk.stdout or ""):
+            print("[colab-cli] Google Drive sudah ter-mount di sesi ini.", flush=True)
+            return
+        print(f"[colab-cli] Menjalankan colab drivemount ke {path}...", flush=True)
+        self._run(["drivemount", "-s", session_name, path])
+
+    def status(self, session_name):
+        self._run(["sessions"], check=False)
+        self._run(["status", "-s", session_name], check=False)
+
+    def stop(self, session_name):
+        print(f"[colab-cli] Menghentikan sesi: {session_name}", flush=True)
+        self._run(["stop", "-s", session_name], check=False)
+
+
+def _discover_local_series(duanju_root):
+    if SHARED_DIR not in sys.path:
+        sys.path.insert(0, SHARED_DIR)
+    from series_sync import discover_series
+    in_root = os.path.join(duanju_root, "input")
+    out_root = os.path.join(duanju_root, "output")
+    if not os.path.isdir(in_root):
+        raise RuntimeError(f"Folder input tidak ditemukan di {in_root}")
+    return discover_series(in_root, out_root, kaggle_mode=False)
+
+
+def print_series_table(duanju_root):
+    entries = _discover_local_series(duanju_root)
+    if not entries:
+        print(f"[list] Tidak ada series terdeteksi di {duanju_root}")
+        return entries
+    print(f"\nSeries di {duanju_root} ({len(entries)} total):")
+    print(" # | Status      | Series | Ep | OCR | TR | Render | SRT | Video")
+    for idx, e in enumerate(entries, 1):
+        conf = " [KONFLIK]" if e.get("conflict") else ""
+        print(
+            f"{idx:2d} | {e['status']:<11} | {e['name']}{conf} | "
+            f"{e['total_eps']} | {e['ocr_done']} | {e['tr_done']} | "
+            f"{e['render_done']} | {'Ya' if e['merged_srt'] else '-'} | "
+            f"{'Ya' if e['merged_video'] else '-'}"
+        )
+    return entries
+
+
+def pick_series_interactive(duanju_root):
+    entries = print_series_table(duanju_root)
+    valid = [e for e in entries if not e.get("conflict")]
+    if not valid:
+        raise RuntimeError("Tidak ada series valid yang bisa dipilih.")
+    raw = input("\nPilih nomor series (mis. 1,3 | 'active' | 'all') [active]: ").strip()
+    if not raw or raw.lower() == "active":
+        return "ALL_ACTIVE"
+    if raw.lower() == "all":
+        return "ALL"
+    chosen = []
+    for tok in re.split(r"[\s,]+", raw):
+        if not tok:
+            continue
+        idx = int(tok) - 1
+        if 0 <= idx < len(entries) and not entries[idx].get("conflict"):
+            chosen.append(entries[idx]["key"])
+    if not chosen:
+        raise RuntimeError("Pilihan series kosong atau tidak valid.")
+    return chosen
+
+
+def _write_temp_secrets_file(secrets_dict):
+    fd, tmp_path = tempfile.mkstemp(prefix="suba_sec_", suffix=".env")
+    try:
+        os.chmod(tmp_path, 0o600)
+    except OSError:
+        pass
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        for k, v in secrets_dict.items():
+            safe_v = str(v).replace("\n", "").replace("\r", "")
+            f.write(f"{k}={safe_v}\n")
+    return tmp_path
+
+
+def _build_bootstrap_code(branch, drive_mode, rclone_remote, rclone_subpath):
+    lines = [
+        "import os, subprocess, sys",
+        f"REPO_DIR = '/content/Suba'",
+        f"BRANCH = {branch!r}",
+        f"if os.path.isdir(os.path.join(REPO_DIR, '.git')):",
+        f"    subprocess.run(['git', '-C', REPO_DIR, 'fetch', '--depth', '1', 'origin', BRANCH], check=True)",
+        f"    subprocess.run(['git', '-C', REPO_DIR, 'reset', '--hard', 'FETCH_HEAD'], check=True)",
+        f"else:",
+        f"    subprocess.run(['git', 'clone', '--depth', '1', '--branch', BRANCH, {DEFAULT_REPO_URL!r}, REPO_DIR], check=True)",
+        "src_dir = os.path.join(REPO_DIR, 'notebook', 'src')",
+        "if src_dir not in sys.path: sys.path.insert(0, src_dir)",
+        "import colab_cli_runner",
+        f"colab_cli_runner.ensure_runtime_deps(repo_dir=REPO_DIR, branch=BRANCH)",
+    ]
+    if drive_mode == "rclone":
+        lines.append(
+            f"colab_cli_runner.mount_drive_rclone(remote={rclone_remote!r}, "
+            f"drive_subpath={rclone_subpath!r}, mount_point={DEFAULT_MOUNT_POINT!r}, "
+            f"conf_path={DEFAULT_REMOTE_RCLONE!r})"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def _build_remote_run_code(cfg):
+    cfg_json = json.dumps(cfg, ensure_ascii=False)
+    return (
+        "import json, sys\n"
+        "src_dir = '/content/Suba/notebook/src'\n"
+        "if src_dir not in sys.path: sys.path.insert(0, src_dir)\n"
+        "import colab_cli_runner\n"
+        f"_cfg = json.loads({cfg_json!r})\n"
+        "_res = colab_cli_runner.run_remote_batch(_cfg)\n"
+        "_errs = [r for r in (_res.get('series') or []) if r.get('status') == 'ERROR']\n"
+        "if _errs:\n"
+        "    raise SystemExit(1)\n"
+    )
+
+
+def cmd_run(args, cli=None):
+    env_map = load_merged_env(args.env_file)
+    secrets = extract_api_secrets(env_map)
+
+    session = args.session or env_map.get("COLAB_SESSION") or DEFAULT_SESSION
+    gpu = args.gpu or env_map.get("COLAB_GPU") or DEFAULT_GPU
+    branch = args.branch or env_map.get("SUBA_BRANCH") or DEFAULT_BRANCH
+    rclone_remote = args.rclone_remote or env_map.get("RCLONE_REMOTE") or DEFAULT_RCLONE_REMOTE
+    rclone_subpath = args.rclone_subpath or env_map.get("RCLONE_DRIVE_SUBPATH") or DEFAULT_RCLONE_SUBPATH
+    duanju_local = args.duanju_root or env_map.get("LOCAL_DUANJU_ROOT") or r"G:\My Drive\duanju"
+
+    rclone_conf = find_rclone_config(env_map)
+    drive_mode = resolve_drive_mode(args.drive_mode, rclone_conf, rclone_remote)
+
+    if args.pick:
+        selection = pick_series_interactive(duanju_local)
+    elif args.series:
+        if len(args.series) == 1 and args.series[0].strip().upper() in ("ALL_ACTIVE", "ALL"):
+            selection = args.series[0].strip().upper()
+        else:
+            selection = list(args.series)
+    else:
+        selection = "ALL_ACTIVE"
+
+    stages = [s.strip() for s in args.stages.split(",") if s.strip()] if args.stages else None
+
+    if not any(k.startswith("GEMINI_") or k.startswith("CF_") for k in secrets):
+        print(
+            "[colab-cli] PERINGATAN: tidak ada GEMINI_API_KEY* atau CF_API_TOKEN di .env.colab / env shell.",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    plan_summary = {
+        "session": session,
+        "gpu": gpu,
+        "high_mem": bool(args.high_mem),
+        "keep": bool(args.keep),
+        "drive_mode": drive_mode,
+        "rclone_remote": f"{rclone_remote}:{rclone_subpath}" if drive_mode == "rclone" else None,
+        "branch": branch,
+        "selection": selection,
+        "order": args.order,
+        "stages": stages or ["calibrate", "ocr", "translate", "render", "merge_srt", "merge_vid"],
+        "auto_retry": not args.no_retry,
+        "clean_local": not args.no_clean_local,
+        "provider": args.provider,
+        "blur_mode": args.blur_mode,
+        "output_720p": bool(args.output_720p),
+        "secret_keys_loaded": sorted(secrets.keys()),
+    }
+    if args.dry_run:
+        print(json.dumps(plan_summary, ensure_ascii=False, indent=2), flush=True)
+        return 0
+
+    cli = cli or ColabCli()
+    cli.ensure_session(session, gpu=gpu, high_mem=bool(args.high_mem))
+
+    remote_cfg = {
+        "selection": selection,
+        "order": args.order,
+        "stages": stages,
+        "auto_retry": not args.no_retry,
+        "clean_local": not args.no_clean_local,
+        "include_done": isinstance(selection, list) or selection == "ALL",
+        "TRANSLATE_PROVIDER": args.provider,
+        "BLUR_MODE": args.blur_mode,
+        "OUTPUT_720P": bool(args.output_720p),
+        "MAX_EPISODES": int(args.max_episodes),
+        "secrets_path": DEFAULT_REMOTE_SECRETS,
+    }
+
+    try:
+        tmp_sec = _write_temp_secrets_file(secrets)
+        try:
+            cli.upload(session, tmp_sec, DEFAULT_REMOTE_SECRETS)
+        finally:
+            try:
+                os.remove(tmp_sec)
+            except OSError:
+                pass
+
+        if drive_mode == "rclone":
+            cli.upload(session, rclone_conf, DEFAULT_REMOTE_RCLONE)
+
+        cli.exec_code(
+            session,
+            _build_bootstrap_code(branch, drive_mode, rclone_remote, rclone_subpath),
+            timeout=0,
+        )
+        if drive_mode == "drivemount":
+            cli.drivemount(session, "/content/drive")
+
+        cli.exec_code(session, _build_remote_run_code(remote_cfg), timeout=0)
+    except KeyboardInterrupt:
+        print("\n[colab-cli] Dihentikan oleh pengguna (Ctrl+C) — membersihkan sesi...", flush=True)
+        return 130
+    finally:
+        if not args.keep:
+            if drive_mode == "rclone":
+                try:
+                    cli.exec_code(
+                        session,
+                        "import sys; sys.path.insert(0, '/content/Suba/notebook/src'); "
+                        "import colab_cli_runner; colab_cli_runner.unmount_drive_rclone()",
+                        timeout=30,
+                        capture=True,
+                    )
+                except Exception:
+                    pass
+            cli.stop(session)
+        else:
+            print(f"[colab-cli] Sesi '{session}' dipertahankan (--keep). Jalankan `python colab_batch.py stop` saat selesai.", flush=True)
+    return 0
+
+
+def cmd_setup_rclone(args):
+    env_map = load_merged_env(args.env_file)
+    remote = args.rclone_remote or env_map.get("RCLONE_REMOTE") or DEFAULT_RCLONE_REMOTE
+    conf = find_rclone_config(env_map)
+    has_rc = check_rclone_remote_exists(conf, remote)
+    rclone_bin = shutil.which("rclone")
+
+    print(f"rclone binary : {rclone_bin or 'TIDAK ADA'}")
+    print(f"rclone config : {conf or 'TIDAK ADA'}")
+    print(f"remote [{remote}] : {'SUDAH ADA' if has_rc else 'BELUM ADA'}")
+
+    if has_rc:
+        print("\n[setup-rclone] Siap dipakai! Tidak perlu login Google Drive ulang di colab_batch.py.")
+        return 0
+    if rclone_bin and args.run:
+        subprocess.run([rclone_bin, "config", "create", remote, "drive"], check=True)
+        return 0
+
+    print("\nLangkah setup 1x seumur hidup:")
+    if not rclone_bin:
+        print("  1. Install rclone di Windows: winget install Rclone.Rclone")
+    print(f"  2. Login Google Drive 1x:    rclone config create {remote} drive")
+    print("  3. Salin .env.colab.example -> .env.colab dan isi API key Gemini/Cloudflare.")
+    return 0
+
+
+def build_parser():
+    p = argparse.ArgumentParser(
+        prog="colab_batch.py",
+        description="Suba Batch Mode via Google Colab CLI (otomatis GPU T4 + rclone/Drive + secret injection)",
+    )
+    sub = p.add_subparsers(dest="command")
+
+    def _add_common_env(sp):
+        sp.add_argument("--env-file", default=".env.colab", help="Path file env lokal (default: .env.colab)")
+        sp.add_argument("-s", "--session", default=None, help=f"Nama sesi Colab (default: {DEFAULT_SESSION})")
+
+    p_run = sub.add_parser("run", help="Jalankan Suba Batch Mode di GPU T4 Colab")
+    _add_common_env(p_run)
+    p_run.add_argument("--series", nargs="+", default=None, help="Daftar series, 'ALL_ACTIVE', atau 'ALL'")
+    p_run.add_argument("--pick", action="store_true", help="Pilih series secara interaktif di terminal sebelum sewa GPU")
+    p_run.add_argument("--order", choices=("series_first", "stage_first"), default="series_first")
+    p_run.add_argument("--stages", default=None, help="Subset stage dipisah koma (mis. ocr,translate,render)")
+    p_run.add_argument("--no-retry", action="store_true", help="Matikan auto-retry 1x sebelum merge")
+    p_run.add_argument("--no-clean-local", action="store_true", help="Jangan hapus cache lokal setelah render")
+    p_run.add_argument("--provider", choices=("auto", "gemini", "cloudflare"), default="auto")
+    p_run.add_argument("--blur-mode", choices=("none", "static", "dynamic"), default="none")
+    p_run.add_argument("--720p", dest="output_720p", action="store_true", help="Downscale output ke 720p")
+    p_run.add_argument("--max-episodes", type=int, default=200)
+    p_run.add_argument("--gpu", default=None, help=f"Tipe GPU Colab (default: {DEFAULT_GPU})")
+    p_run.add_argument("--high-mem", action="store_true", help="Minta shape high-RAM (Colab Pro/Pro+)")
+    p_run.add_argument("--keep", action="store_true", help="Pertahankan sesi VM setelah selesai (tidak auto-stop)")
+    p_run.add_argument("--drive-mode", choices=("auto", "rclone", "drivemount"), default="auto")
+    p_run.add_argument("--rclone-remote", default=None, help=f"Nama remote rclone (default: {DEFAULT_RCLONE_REMOTE})")
+    p_run.add_argument("--rclone-subpath", default=None, help=f"Subfolder Drive untuk di-mount (default: {DEFAULT_RCLONE_SUBPATH})")
+    p_run.add_argument("--duanju-root", default=None, help="Path duanju lokal untuk --pick")
+    p_run.add_argument("--branch", default=None, help=f"Branch repo GitHub (default: {DEFAULT_BRANCH})")
+    p_run.add_argument("--dry-run", action="store_true", help="Validasi config, Drive mode, dan secrets tanpa menyewa VM")
+
+    p_list = sub.add_parser("list", help="Lihat daftar & progres series lokal tanpa menyewa GPU")
+    _add_common_env(p_list)
+    p_list.add_argument("--duanju-root", default=None, help="Path folder duanju lokal")
+
+    p_stat = sub.add_parser("status", help="Cek status sesi Colab CLI")
+    _add_common_env(p_stat)
+
+    p_stop = sub.add_parser("stop", help="Flush Drive dan matikan sesi Colab T4")
+    _add_common_env(p_stop)
+
+    p_rc = sub.add_parser("setup-rclone", help="Cek/setup 1x rclone Drive agar bebas popup izin mount")
+    _add_common_env(p_rc)
+    p_rc.add_argument("--rclone-remote", default=None)
+    p_rc.add_argument("--run", action="store_true", help="Jalankan `rclone config create` langsung jika rclone ada")
+    return p
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not args.command:
+        parser.print_help()
+        return 0
+    if args.command == "run":
+        return cmd_run(args)
+    if args.command == "list":
+        env_map = load_merged_env(args.env_file)
+        duanju_local = args.duanju_root or env_map.get("LOCAL_DUANJU_ROOT") or r"G:\My Drive\duanju"
+        print_series_table(duanju_local)
+        return 0
+    if args.command == "status":
+        env_map = load_merged_env(args.env_file)
+        session = args.session or env_map.get("COLAB_SESSION") or DEFAULT_SESSION
+        ColabCli().status(session)
+        return 0
+    if args.command == "stop":
+        env_map = load_merged_env(args.env_file)
+        session = args.session or env_map.get("COLAB_SESSION") or DEFAULT_SESSION
+        cli = ColabCli()
+        try:
+            cli.exec_code(
+                session,
+                "import sys; sys.path.insert(0, '/content/Suba/notebook/src'); "
+                "import colab_cli_runner; colab_cli_runner.unmount_drive_rclone()",
+                timeout=20,
+                capture=True,
+            )
+        except Exception:
+            pass
+        cli.stop(session)
+        return 0
+    if args.command == "setup-rclone":
+        return cmd_setup_rclone(args)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

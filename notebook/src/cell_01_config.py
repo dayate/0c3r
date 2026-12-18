@@ -12,6 +12,7 @@ DUANJU_ROOT = "/content/drive/MyDrive/duanju"
 EPISODES_DIR = "/content/drive/MyDrive/duanju/input"
 BASE_OUT_DIR = "/content/drive/MyDrive/duanju/output"
 AUTO_SYNC_SERIES = True
+AUTO_RENAME_SERIES = True
 # __USER_CONFIG_END__
 
 import hashlib, json, os, threading, time
@@ -182,6 +183,7 @@ _TEMPLATE_DEFAULTS = {
     "AUTO_PROBE_ROI": True,
     "AUTO_GLOSSARY": True,
     "AUTO_SYNC_SERIES": True,
+    "AUTO_RENAME_SERIES": True,
     "TRANSLATE_MODE": "episode",
     "TRANSLATE_PROVIDER": "auto",
     "TIPROUTER_ENABLED": False,
@@ -259,6 +261,7 @@ _MANUAL_OUT_OVERRIDE = False
 _SERIES_ENTRIES = []
 _SERIES_NEEDS_SELECTION = False
 _ACTIVE_SERIES_KEY = ""
+_SERIES_KEY_ALIASES = {}
 
 
 def _get_series_roots(plat=None):
@@ -438,6 +441,8 @@ _SECRET_LOCK = threading.Lock()
 
 def _get_secret(name, fallback=""):
     global _COLAB_USERDATA_UNAVAILABLE
+    if os.environ.get("SUBA_DISABLE_COLAB_USERDATA", "").strip().lower() in ("1", "true", "yes"):
+        return (os.environ.get(name) or fallback or "").strip()
     if not _COLAB_USERDATA_UNAVAILABLE:
         with _SECRET_LOCK:
             has_cached = name in _COLAB_SECRET_CACHE
@@ -558,6 +563,8 @@ def refresh_drama_context(auto_extract=False):
     ctx_roi = ctx.get("roi")
     if isinstance(ctx_roi, (list, tuple)) and len(ctx_roi) == 4 and tuple(ROI) == _TEMPLATE_DEFAULTS["ROI"]:
         ROI = tuple(float(x) for x in ctx_roi)
+    if auto_extract and (ctx.get("title_id") or ctx.get("title_zh")) and callable(globals().get("maybe_rename_active_series")):
+        maybe_rename_active_series(ctx)
     return ctx
 
 
@@ -667,6 +674,98 @@ def sync_all_series(quiet=False):
     return res
 
 
+def _record_source_folder_in_ctx(out_dir, source_folder):
+    ctx_path = os.path.join(out_dir, "drama_context.yaml")
+    if not os.path.isfile(ctx_path) or not source_folder:
+        return
+    try:
+        import yaml
+        with open(ctx_path, encoding="utf-8") as f:
+            data = yaml.safe_load(f) or {}
+        if isinstance(data, dict) and data.get("source_folder") != source_folder:
+            data["source_folder"] = source_folder
+            tmp = ctx_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                yaml.safe_dump(data, f, allow_unicode=True, sort_keys=False)
+            os.replace(tmp, ctx_path)
+    except Exception:
+        pass
+
+
+def maybe_rename_active_series(ctx=None):
+    """Rename active series input/output folders to resolved drama_context title."""
+    if not globals().get("AUTO_RENAME_SERIES", True):
+        return False
+    if globals().get("_MANUAL_EP_OVERRIDE") or globals().get("_MANUAL_OUT_OVERRIDE"):
+        return False
+    old_name = str(globals().get("DRAMA_NAME") or "").strip()
+    if not old_name:
+        return False
+    ctx_obj = ctx if isinstance(ctx, dict) else (globals().get("DRAMA_CONTEXT") or {})
+    target_title = sanitize_title_name(ctx_obj.get("title_id")) or sanitize_title_name(ctx_obj.get("title_zh"))
+    if not target_title or target_title.lower() == old_name.lower():
+        return False
+
+    in_root, out_root, kaggle_mode = _get_series_roots()
+    cur_in = globals().get("EPISODES_DIR") or ""
+    cur_out = globals().get("BASE_OUT_DIR") or ""
+    if not cur_out:
+        return False
+
+    def _local_ep_dir_for(nm):
+        fn = globals().get("local_episodes_dir")
+        ld = globals().get("LOCAL_DIR", "/content/suba_local")
+        if callable(fn):
+            return fn(ld, nm)
+        import re as _re_loc
+        safe = _re_loc.sub(r"[^A-Za-z0-9._-]+", "_", nm).strip("._-")[:48] or "series"
+        dig = hashlib.sha1(nm.encode("utf-8")).hexdigest()[:8]
+        return os.path.join(ld, "episodes", f"{safe}_{dig}")
+
+    old_local = _local_ep_dir_for(old_name)
+    was_log = _pause_debug_log()
+    try:
+        final_name, new_in, new_out, renamed = rename_series_dirs(
+            old_name,
+            target_title,
+            in_root,
+            out_root,
+            cur_in,
+            cur_out,
+            kaggle_mode=kaggle_mode,
+            log_fn=globals().get("dlog") or print,
+        )
+        if not renamed:
+            return False
+        if kaggle_mode and new_out and os.path.isdir(new_out):
+            _record_source_folder_in_ctx(new_out, old_name)
+
+        new_local = _local_ep_dir_for(final_name)
+        if old_local and new_local and os.path.isdir(old_local) and not os.path.exists(new_local):
+            try:
+                import shutil as _sh_loc
+                os.makedirs(os.path.dirname(new_local), exist_ok=True)
+                _sh_loc.move(old_local, new_local)
+            except OSError:
+                pass
+
+        _SERIES_KEY_ALIASES[old_name.lower()] = final_name
+        for _se in (globals().get("_SERIES_ENTRIES") or ()):
+            if (_se.get("name") or "").lower() == old_name.lower() or (_se.get("key") or "").lower() == old_name.lower():
+                _se["name"] = final_name
+                _se["key"] = final_name
+                _se["input_dir"] = new_in
+                _se["output_dir"] = new_out
+                if callable(globals().get("format_series_label")):
+                    _se["label"] = format_series_label(_se)
+
+        _set_active_series_paths(final_name, new_in, new_out, create_out_dirs=os.path.isdir(new_out))
+    finally:
+        _resume_debug_log(was_log)
+    print(f"[rename] Folder series otomatis diubah: '{old_name}' -> '{final_name}'", flush=True)
+    return True
+
+
 def select_series(key_or_name):
     global _SERIES_NEEDS_SELECTION, _ACTIVE_SERIES_KEY
     key = str(key_or_name or "").strip()
@@ -674,6 +773,7 @@ def select_series(key_or_name):
         _SERIES_NEEDS_SELECTION = True
         _ACTIVE_SERIES_KEY = ""
         return None
+    key = _SERIES_KEY_ALIASES.get(key.lower(), key)
     in_root, out_root, kaggle_mode = _get_series_roots()
     if not _SERIES_ENTRIES:
         globals()["_SERIES_ENTRIES"] = discover_series(in_root, out_root, kaggle_mode=kaggle_mode)

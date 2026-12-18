@@ -90,9 +90,9 @@ def _calib_engine():
 if MAX_EPISODES != 0 and callable(globals().get("ensure_series_on_progress")):
     ensure_series_on_progress("kalibrasi")
 
-_calib_videos = list_episode_videos(EPISODES_DIR, MAX_EPISODES) if MAX_EPISODES != 0 else []
 if globals().get("AUTO_DRAMA_CONTEXT", True) and callable(globals().get("refresh_drama_context")):
     refresh_drama_context(auto_extract=True)
+_calib_videos = list_episode_videos(EPISODES_DIR, MAX_EPISODES) if MAX_EPISODES != 0 else []
 
 _preview_jpg = ""
 if _calib_videos and globals().get("AUTO_PROBE_ROI", True):

@@ -1,9 +1,18 @@
 import json
 import os
+import re
 import shutil
 
-if "list_episode_videos" not in globals():
-    from shared.srt_utils import VIDEO_EXTS, list_episode_videos, natural_key, resolve_existing_path
+if "list_episode_videos" not in globals() or "sanitize_title_name" not in globals():
+    from shared.srt_utils import (
+        VIDEO_EXTS,
+        episode_number_prefix,
+        list_episode_videos,
+        natural_key,
+        rendered_episode_filename,
+        resolve_existing_path,
+        sanitize_title_name,
+    )
 
 INPUT_BUCKETS = ("WAITING", "ON-PROGRESS", "DONE")
 OUTPUT_BUCKETS = ("ON-PROGRESS", "DONE")
@@ -98,7 +107,7 @@ def _output_has_work_artifacts(out_dir):
     if os.path.isdir(hard_dir):
         try:
             for fn in os.listdir(hard_dir):
-                if fn.endswith("_id_hardsub.mp4") and _nonempty_file(os.path.join(hard_dir, fn)):
+                if fn.lower().endswith(".mp4") and not fn.startswith(".") and _nonempty_file(os.path.join(hard_dir, fn)):
                     return True
         except OSError:
             pass
@@ -120,6 +129,30 @@ def _output_has_work_artifacts(out_dir):
         except OSError:
             pass
     return False
+
+
+def _read_context_field(out_dir, field):
+    if not out_dir or not field:
+        return ""
+    ctx_path = os.path.join(out_dir, "drama_context.yaml")
+    if not os.path.isfile(ctx_path):
+        return ""
+    try:
+        import yaml
+        with open(ctx_path, encoding="utf-8") as f:
+            data = yaml.safe_load(f) or {}
+        if isinstance(data, dict):
+            return str(data.get(field) or "").strip()
+    except Exception:
+        pass
+    try:
+        txt = open(ctx_path, encoding="utf-8", errors="replace").read()
+        m = re.search(rf"(?m)^{re.escape(field)}\s*:\s*(.+)$", txt)
+        if m:
+            return m.group(1).strip().strip("'\"")
+    except OSError:
+        pass
+    return ""
 
 
 def inspect_series_progress(input_dir, output_dir, videos=None, fast_done=False):
@@ -150,17 +183,41 @@ def inspect_series_progress(input_dir, output_dir, videos=None, fast_done=False)
     _, hard_nonempty = _scan_dir_files(hard_dir)
     _, merged_nonempty = _scan_dir_files(merged_dir)
 
-    merged_srt = "merged_all_id.srt" in merged_nonempty
-    merged_video = "merged_all_episodes_id_hardsub.mp4" in merged_nonempty
+    merged_srt = (
+        ("merged_all_id.srt" in merged_nonempty)
+        or any(fn.endswith(" - Full ID.srt") for fn in merged_nonempty)
+    )
+    merged_video = (
+        ("merged_all_episodes_id_hardsub.mp4" in merged_nonempty)
+        or any(fn.endswith((" - Full ID Hardsub.mp4", "_id_hardsub.mp4")) for fn in merged_nonempty)
+    )
+
+    ctx_title = sanitize_title_name(
+        _read_context_field(output_dir, "title_id")
+        or _read_context_field(output_dir, "title_zh")
+        or os.path.basename(os.path.abspath(output_dir))
+    )
+
+    def _has_rendered(stem, idx):
+        if f"{stem}_id_hardsub.mp4" in hard_nonempty:
+            return True
+        if ctx_title and rendered_episode_filename(stem, title=ctx_title, index=idx) in hard_nonempty:
+            return True
+        ep_num = episode_number_prefix(stem, index=idx)
+        if ep_num:
+            prefix = f"{ep_num} - "
+            if any(fn.startswith(prefix) and fn.lower().endswith(".mp4") for fn in hard_nonempty):
+                return True
+        return False
 
     stems = [os.path.splitext(os.path.basename(vp))[0] for vp in vids]
     if fast_done and total_eps > 0 and merged_srt and merged_video:
         if all(
             f"{stem}_ocr.json" in per_ep_nonempty
             and f"{stem}_id.srt" in per_ep_nonempty
-            and f"{stem}_id_hardsub.mp4" in hard_nonempty
+            and _has_rendered(stem, idx)
             and f"{stem}_review.json" not in per_ep_all
-            for stem in stems
+            for idx, stem in enumerate(stems, 1)
         ):
             return {
                 "status": "DONE",
@@ -175,11 +232,10 @@ def inspect_series_progress(input_dir, output_dir, videos=None, fast_done=False)
             }
 
     ocr_done = tr_done = render_done = review_count = 0
-    for stem in stems:
+    for idx, stem in enumerate(stems, 1):
         ep_json_name = f"{stem}_ocr.json"
         id_srt_name = f"{stem}_id.srt"
         rev_json_name = f"{stem}_review.json"
-        hard_mp4_name = f"{stem}_id_hardsub.mp4"
 
         payload = None
         ocr_ok = ep_json_name in per_ep_nonempty
@@ -198,7 +254,7 @@ def inspect_series_progress(input_dir, output_dir, videos=None, fast_done=False)
         if ocr_ok and not has_rev and (id_srt_name in per_ep_nonempty) and not _payload_has_incomplete_tr(payload):
             tr_done += 1
 
-        if hard_mp4_name in hard_nonempty:
+        if _has_rendered(stem, idx):
             render_done += 1
 
     is_done = (
@@ -286,6 +342,18 @@ def _find_output_candidates(output_root, name):
                 hits.append(("ROOT", p))
     except OSError:
         pass
+    if not hits:
+        for bucket in ("ON-PROGRESS", "DONE"):
+            bdir = os.path.join(out_root, bucket)
+            if not os.path.isdir(bdir):
+                continue
+            try:
+                for e in os.listdir(bdir):
+                    p = os.path.join(bdir, e)
+                    if os.path.isdir(p) and _read_context_field(p, "source_folder").lower() == low:
+                        hits.append((bucket, p))
+            except OSError:
+                continue
     return hits
 
 
@@ -588,4 +656,81 @@ def promote_series_to_on_progress(name, input_root, output_root, input_dir, outp
                     cur_out = want_out
 
     return cur_in, cur_out, moved_in
+
+
+def _name_taken_elsewhere(cand_name, input_root, output_root, cur_in_abs, cur_out_abs):
+    low = cand_name.lower()
+    if input_root and os.path.isdir(input_root):
+        for b in INPUT_BUCKETS:
+            bdir = os.path.join(input_root, b)
+            if not os.path.isdir(bdir):
+                continue
+            try:
+                for e in os.listdir(bdir):
+                    p = os.path.abspath(os.path.join(bdir, e))
+                    if os.path.isdir(p) and e.lower() == low and p != cur_in_abs:
+                        return True
+            except OSError:
+                pass
+    if output_root and os.path.isdir(output_root):
+        for b in ("ON-PROGRESS", "DONE", "WAITING"):
+            bdir = os.path.join(output_root, b)
+            if not os.path.isdir(bdir):
+                continue
+            try:
+                for e in os.listdir(bdir):
+                    p = os.path.abspath(os.path.join(bdir, e))
+                    if os.path.isdir(p) and e.lower() == low and p != cur_out_abs:
+                        return True
+            except OSError:
+                pass
+    return False
+
+
+def rename_series_dirs(old_name, new_name, input_root, output_root, input_dir, output_dir,
+                       kaggle_mode=False, log_fn=None):
+    """Safely rename both input and output series folders to the resolved title."""
+    _log = log_fn or (lambda _m: None)
+    old_s = str(old_name or "").strip()
+    clean = sanitize_title_name(new_name)
+    if not clean or clean.lower() == old_s.lower():
+        return old_s, input_dir, output_dir, False
+
+    in_root = resolve_existing_path(input_root) if input_root else ""
+    out_root = resolve_existing_path(output_root) if output_root else ""
+    cur_in_abs = os.path.abspath(input_dir) if input_dir else ""
+    cur_out_abs = os.path.abspath(output_dir) if output_dir else ""
+
+    final_name = clean
+    suffix_n = 2
+    while _name_taken_elsewhere(final_name, in_root, out_root, cur_in_abs, cur_out_abs):
+        final_name = sanitize_title_name(f"{clean} ({suffix_n})")
+        suffix_n += 1
+
+    new_in = input_dir
+    new_out = output_dir
+    moved_out = False
+
+    if cur_out_abs and os.path.isdir(cur_out_abs):
+        cand_out = os.path.join(os.path.dirname(cur_out_abs), final_name)
+        if os.path.abspath(cand_out) != cur_out_abs:
+            if not _safe_move_dir(cur_out_abs, cand_out):
+                return old_s, input_dir, output_dir, False
+            new_out = cand_out
+            moved_out = True
+    elif cur_out_abs:
+        new_out = os.path.join(os.path.dirname(cur_out_abs), final_name)
+
+    if not kaggle_mode and cur_in_abs and os.path.isdir(cur_in_abs):
+        cand_in = os.path.join(os.path.dirname(cur_in_abs), final_name)
+        if os.path.abspath(cand_in) != cur_in_abs:
+            if not _safe_move_dir(cur_in_abs, cand_in):
+                if moved_out:
+                    _safe_move_dir(new_out, cur_out_abs)
+                return old_s, input_dir, output_dir, False
+            new_in = cand_in
+
+    _log(f"[rename] '{old_s}' -> '{final_name}'")
+    return final_name, new_in, new_out, True
+
 

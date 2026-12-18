@@ -4,8 +4,12 @@ import os
 import threading
 import time
 
-if "list_episode_videos" not in globals():
-    from shared.srt_utils import list_episode_videos
+if "list_episode_videos" not in globals() or "find_rendered_episode_path" not in globals():
+    from shared.srt_utils import (
+        find_rendered_episode_path,
+        list_episode_videos,
+        resolve_series_title,
+    )
 if "cleanup_local_episodes" not in globals():
     from shared.media import cleanup_local_episodes
 
@@ -142,13 +146,13 @@ def check_series_completeness(ns, require_ocr=True, require_translate=True, requ
             "reason": "no_videos",
         }
 
+    _title = resolve_series_title(ns.get("DRAMA_CONTEXT"), ns.get("DRAMA_NAME", ""))
     missing_ocr, missing_tr, missing_render = [], [], []
-    for vp in videos:
+    for idx, vp in enumerate(videos, 1):
         stem = os.path.splitext(os.path.basename(vp))[0]
         ep_json = os.path.join(per_ep_dir, f"{stem}_ocr.json")
         id_srt = os.path.join(per_ep_dir, f"{stem}_id.srt")
         rev_json = os.path.join(per_ep_dir, f"{stem}_review.json")
-        hard_mp4 = os.path.join(hardsub_dir, f"{stem}_id_hardsub.mp4")
 
         ocr_bad = not os.path.isfile(ep_json)
         if not ocr_bad:
@@ -168,11 +172,7 @@ def check_series_completeness(ns, require_ocr=True, require_translate=True, requ
                 continue
 
         if require_render:
-            try:
-                has_hard = os.path.isfile(hard_mp4) and os.path.getsize(hard_mp4) > 0
-            except OSError:
-                has_hard = False
-            if not has_hard:
+            if not find_rendered_episode_path(hardsub_dir, stem, title=_title, index=idx):
                 missing_render.append(vp)
 
     ok = (
@@ -440,6 +440,19 @@ def run_batch_pipeline(
             ns["select_series"](entry["key"])
         reset_series_transient_state(ns)
 
+    def _sync_renamed_entry(entry, rec, gate_map=None):
+        new_dn = str(ns.get("DRAMA_NAME") or "").strip()
+        old_key = rec.get("key")
+        if new_dn and old_key and new_dn != old_key:
+            entry["name"] = new_dn
+            entry["key"] = new_dn
+            rec["name"] = new_dn
+            rec["key"] = new_dn
+            rec_by_key.pop(old_key, None)
+            rec_by_key[new_dn] = rec
+            if gate_map is not None and old_key in gate_map:
+                gate_map[new_dn] = gate_map.pop(old_key)
+
     def _maybe_clean_local(entry, rec):
         if clean_local and not rec.get("_cleaned_local"):
             _removed, freed = cleanup_fn(ns.get("LOCAL_DIR"), ns.get("DRAMA_NAME") or entry["name"])
@@ -539,6 +552,7 @@ def run_batch_pipeline(
                                 "order": order,
                             })
                             stage_runner(ns, stg)
+                            _sync_renamed_entry(entry, rec)
                             rec["stages_done"].append(stg)
                             if stg == "render" and "merge_srt" not in stage_list and "merge_vid" not in stage_list:
                                 _maybe_clean_local(entry, rec)
@@ -580,6 +594,7 @@ def run_batch_pipeline(
                             })
                             print(f"[batch] [{stg}] ({idx}/{len(queue)}) {entry['name']}", flush=True)
                             stage_runner(ns, stg)
+                            _sync_renamed_entry(entry, rec, gate_map=merge_gate)
                             rec["stages_done"].append(stg)
                             if stg == "render":
                                 rn_comp = check_series_completeness(

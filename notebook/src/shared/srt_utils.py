@@ -131,3 +131,119 @@ def write_json_atomic(path, payload):
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
     os.replace(tmp, path)
+
+
+_WIN_RESERVED_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
+
+
+def sanitize_title_name(title, max_len=80):
+    """Sanitize a drama title into a safe folder/file name across Windows and Drive."""
+    s = str(title or "").strip()
+    if not s:
+        return ""
+    s = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', " ", s)
+    s = re.sub(r"\s+", " ", s).strip(" .-")
+    if not s:
+        return ""
+    if max_len and len(s) > int(max_len):
+        s = s[:int(max_len)].rstrip(" .-")
+    if s.upper() in _WIN_RESERVED_NAMES:
+        s = s + "_"
+    return s
+
+
+def resolve_series_title(ctx=None, drama_name=""):
+    """Pick clean display title from Drama Context (title_id -> title_zh) or DRAMA_NAME."""
+    if isinstance(ctx, dict):
+        for key in ("title_id", "title_zh"):
+            cand = sanitize_title_name(ctx.get(key))
+            if cand:
+                return cand
+    return sanitize_title_name(drama_name)
+
+
+def episode_number_prefix(stem, index=None):
+    """Extract zero-padded episode number prefix (e.g. '001') from stem or 1-based index."""
+    s = str(stem or "").strip()
+    m = re.match(r"^0*(\d{1,4})(?:[_\-\s.]|$)", s)
+    if not m:
+        m = re.search(r"(?:ep|episode|e|第)\s*0*(\d{1,4})", s, re.IGNORECASE)
+    if m:
+        n = int(m.group(1))
+    elif index is not None and int(index) > 0:
+        n = int(index)
+    else:
+        return ""
+    return f"{n:03d}" if n < 1000 else str(n)
+
+
+def rendered_episode_filename(stem, title="", index=None):
+    """Build per-episode hardsub output filename using series title when available."""
+    clean = sanitize_title_name(title)
+    if not clean:
+        return f"{stem}_id_hardsub.mp4"
+    ep_num = episode_number_prefix(stem, index=index)
+    return f"{ep_num} - {clean}.mp4" if ep_num else f"{stem} - {clean}.mp4"
+
+
+def find_rendered_episode_path(hardsub_dir, stem, title="", index=None):
+    """Locate existing non-empty rendered episode MP4 (new titled or legacy format)."""
+    if not hardsub_dir or not os.path.isdir(hardsub_dir):
+        return None
+    cands = [
+        os.path.join(hardsub_dir, rendered_episode_filename(stem, title=title, index=index)),
+        os.path.join(hardsub_dir, f"{stem}_id_hardsub.mp4"),
+    ]
+    for p in cands:
+        try:
+            if os.path.isfile(p) and os.path.getsize(p) > 0:
+                return p
+        except OSError:
+            pass
+    ep_num = episode_number_prefix(stem, index=index)
+    if ep_num:
+        prefix = f"{ep_num} - "
+        try:
+            for fn in sorted(os.listdir(hardsub_dir)):
+                if fn.startswith(prefix) and fn.lower().endswith(".mp4"):
+                    full = os.path.join(hardsub_dir, fn)
+                    if os.path.isfile(full) and os.path.getsize(full) > 0:
+                        return full
+        except OSError:
+            pass
+    return None
+
+
+def merged_output_paths(merged_dir, title=""):
+    """Build merged output paths (video, SRT ID, SRT ZH, chapters)."""
+    clean = sanitize_title_name(title)
+    if not clean:
+        return {
+            "video": os.path.join(merged_dir, "merged_all_episodes_id_hardsub.mp4"),
+            "srt_id": os.path.join(merged_dir, "merged_all_id.srt"),
+            "srt_zh": os.path.join(merged_dir, "merged_all_zh.srt"),
+            "chapters": os.path.join(merged_dir, "merged_chapter_timestamps.txt"),
+        }
+    return {
+        "video": os.path.join(merged_dir, f"{clean} - Full ID Hardsub.mp4"),
+        "srt_id": os.path.join(merged_dir, f"{clean} - Full ID.srt"),
+        "srt_zh": os.path.join(merged_dir, f"{clean} - Full ZH.srt"),
+        "chapters": os.path.join(merged_dir, f"{clean} - Chapters.txt"),
+    }
+
+
+def list_rendered_hardsub_videos(hardsub_dir, max_episodes=None):
+    """List non-empty rendered episode MP4 files sorted in natural episode order."""
+    files = list_files_by_suffix(hardsub_dir, (".mp4",))
+    out = []
+    for p in files:
+        base = os.path.basename(p)
+        if base.startswith(".") or ".tmp" in base.lower():
+            continue
+        out.append(p)
+    return out[:max_episodes] if max_episodes is not None else out
+

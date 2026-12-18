@@ -16,6 +16,11 @@ test/
 *.log
 log.txt
 log-*.txt
+.env
+.env.colab
+.env.*.local
+rclone.conf
+.suba_secrets.env
 Thumbs.db
 ehthumbs.db
 Desktop.ini

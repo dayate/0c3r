@@ -116,7 +116,11 @@ if MAX_EPISODES > 0 and not videos:
     dlog(f"  [extract] PERINGATAN: 0 video di {EPISODES_DIR} ({_diag})")
     _ext_note = f" | PERINGATAN: 0 video di {EPISODES_DIR} ({_diag})"
 if MAX_EPISODES > 0 and globals().get("AUTO_DRAMA_CONTEXT", True) and callable(globals().get("refresh_drama_context")):
+    _prev_ep_dir = EPISODES_DIR
     refresh_drama_context(auto_extract=True)
+    if os.path.abspath(EPISODES_DIR) != os.path.abspath(_prev_ep_dir):
+        EPISODES_DIR = resolve_existing_path(EPISODES_DIR)
+        videos = list_episode_videos(EPISODES_DIR, MAX_EPISODES)
 if MAX_EPISODES > 0 and "preflight" in globals():
     _total_dur = sum(_quick_video_dur(v) for v in videos)
     preflight(total_durasi_video_detik=_total_dur)

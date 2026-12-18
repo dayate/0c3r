@@ -42,9 +42,13 @@ for jf in json_files:
         })
     offset += dur
 
-merged_id_srt = os.path.join(MERGED_DIR, "merged_all_id.srt")
-merged_zh_srt = os.path.join(MERGED_DIR, "merged_all_zh.srt")
-chapter_txt = os.path.join(MERGED_DIR, "merged_chapter_timestamps.txt")
+_mpaths = merged_output_paths(
+    MERGED_DIR,
+    resolve_series_title(globals().get("DRAMA_CONTEXT"), globals().get("DRAMA_NAME", "")),
+)
+merged_id_srt = _mpaths["srt_id"]
+merged_zh_srt = _mpaths["srt_zh"]
+chapter_txt = _mpaths["chapters"]
 
 with open(merged_id_srt, "w", encoding="utf-8") as f_id, open(merged_zh_srt, "w", encoding="utf-8") as f_zh:
     idx_id = idx_zh = 1

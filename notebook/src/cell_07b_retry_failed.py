@@ -34,20 +34,18 @@ def _has_incomplete_translation(ep_json):
 
 def find_failed_episodes(videos, per_ep_dir, hardsub_dir,
                          check_ocr=True, check_translate=True, check_render=True,
-                         force_render=False):
+                         force_render=False, series_title=""):
     need_ocr, need_tr, need_render = [], [], []
     any_rendered = bool(force_render)
     if not any_rendered and hardsub_dir and os.path.isdir(hardsub_dir):
-        any_rendered = any(
-            fn.endswith("_id_hardsub.mp4") for fn in os.listdir(hardsub_dir)
-        )
+        any_rendered = bool(list_rendered_hardsub_videos(hardsub_dir))
 
-    for vp in (videos or ()):
+    _title = series_title or resolve_series_title(globals().get("DRAMA_CONTEXT"), globals().get("DRAMA_NAME", ""))
+    for idx, vp in enumerate((videos or ()), 1):
         stem = _ep_stem(vp)
         ep_json = os.path.join(per_ep_dir, f"{stem}_ocr.json")
         id_srt = os.path.join(per_ep_dir, f"{stem}_id.srt")
         rev_json = os.path.join(per_ep_dir, f"{stem}_review.json")
-        hard_mp4 = os.path.join(hardsub_dir, f"{stem}_id_hardsub.mp4")
 
         ocr_missing = False
         if not os.path.exists(ep_json):
@@ -74,7 +72,9 @@ def find_failed_episodes(videos, per_ep_dir, hardsub_dir,
                 need_tr.append(vp)
             continue
 
-        if check_render and any_rendered and os.path.exists(id_srt) and not os.path.exists(hard_mp4):
+        if check_render and any_rendered and os.path.exists(id_srt) and not find_rendered_episode_path(
+            hardsub_dir, stem, title=_title, index=idx
+        ):
             need_render.append(vp)
 
     return {"ocr": need_ocr, "translate": need_tr, "render": need_render, "any_rendered": any_rendered}
