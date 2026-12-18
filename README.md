@@ -9,7 +9,7 @@ Pipeline otomatisasi V3.5+ berbasis notebook (Google Colab & Kaggle) serta termi
 ## Cara kerja (V3.5+)
 
 1. **Auto-Kalibrasi Konteks, ROI & Auto-Rename (`cell_02c_calibrate.py`, `series_sync.py`)** — mengekstrak `drama_context.yaml` dari metadata lokal (`.json`/`.txt`) dan/atau screenshot detail drama (judul, sinopsis, daftar tokoh/Pinyin, gender, dan cek kelengkapan jumlah episode), otomatis me-rename folder `input/` & `output/` bernama random menjadi judul drama (`title_id` → fallback `title_zh` via `AUTO_RENAME_SERIES=True`), menjalankan `auto_probe_roi` (15–20 sampel frame episode 1–2) dengan padding rapat (`pad_top = min(0.04, 0.75 * med_h)`), serta menyediakan widget kalibrasi ROI & frame interaktif di output cell (`roi_locked=True`).
-2. **Batch Mode Auto-Run & Colab CLI (`cell_03b_batch.py`, `colab_batch.py`)** — memilih banyak atau semua Series aktif sekaligus (`series_first` default/hemat disk atau `stage_first`), auto-kalibrasi non-blocking (`roi_locked` tetap dihormati), auto-retry 1x sebelum merge, *continue-on-error* per Series, isolasi & pembersihan otomatis cache video lokal (`LOCAL_DIR/episodes/<series_slug>/`), *lazy debug log* bebas blok kosong, serta mode terminal `colab_batch.py` otomatis GPU T4 + `rclone` Drive mount tanpa popup izin berulang.
+2. **Batch Mode Auto-Run & Colab CLI (`cell_03b_batch.py`, `colab_batch.py`)** — memilih banyak atau semua Series aktif sekaligus (`series_first` default/hemat disk atau `stage_first`), auto-kalibrasi non-blocking (`roi_locked` tetap dihormati), auto-retry 1x sebelum merge, *continue-on-error* per Series, isolasi & pembersihan otomatis cache video lokal (`LOCAL_DIR/episodes/<series_slug>/`), *lazy debug log* bebas blok kosong, serta mode terminal `colab_batch.py` (Windows & Ubuntu/Linux) otomatis GPU T4 + sinkronisasi **Google Drive API v3** (`gdrive_api.py`) tanpa `rclone` di VM maupun popup izin berulang.
 3. **Fast Pure OCR V3.5 (`cell_04_ocr.py`)** — crop native langsung di FFmpeg dengan reader thread (`OCR_HWACCEL=True`, `FPS=2.5`, `UPSCALE=1`, `TEXT_GATE=False`), batas deteksi `Det.limit_type="max"` & `Det.limit_side_len=960`, *frame deduplication* sekuensial (`FRAME_DEDUPE_THRESHOLD=1.8`), RapidOCR ONNX GPU (`PP-OCRv6`), *fuzzy tracking* (`TRACK_FUZZY_MIN=0.85`) + *majority voting*, filter *noise* V3.4–V3.5 (horizontal gap split, strip plat/serial/badge, keypad/phone UI, outro tinggi berlebih, Latin/flash/1-karakter & *overlap* CJK horizontal), *auto-fallback* ke `WIDE_ROI` jika segmen < 3 pada episode > 45 detik, serta paralel 2 GPU di Kaggle (`OCR_WORKERS=2`).
 4. **Verifikasi ASR Opsional (`cell_05_whisper.py`)** — `WHISPER_ENABLED=False` dan `ENABLE_FUNASR_VERIFY=False` secara default (mode V3 OCR murni). Tetap tersedia secara opt-in (`funasr` `paraformer-zh` atau `faster-whisper`).
 5. **Auto-Glossary & Translate Kontekstual (`cell_06_translate.py`)** — pass Auto-Glossary 1x dari episode awal ke `drama_context.yaml` (filter anti-Pinyin, kata non-nama, dan proteksi nama existing), lalu terjemahkan per episode (`TRANSLATE_WORKERS=2`, `TRANSLATE_MODE="episode"`, `TRANSLATE_EPISODE_CHUNK=80`, `TRANSLATE_CONTEXT_LINES=4`, `TRANSLATE_BISECT_MIN=10`, `TRANSLATE_TIMEOUT=60`) lewat rantai default `TRANSLATE_PROVIDER="auto"`: **Gemini (`gemini-3.1-flash-lite` → `gemini-flash-lite-latest` → `gemini-3.5-flash-lite` → `gemini-3-flash-preview` → `gemini-3.8-flash`, multi-key round-robin & fast-skip 429 harian) → Cloudflare (`@cf/aisingapore/gemma-sea-lion-v4-27b-it` → `@cf/meta/llama-3.3-70b-instruct-fp8-fast`, `LLAMA_CHUNK=25`)**, dengan TipRouter (`step-3.7-flash`) opt-in via `TIPROUTER_ENABLED=True`. Dilengkapi guard pergeseran baris (`detect_batch_alignment_shift`), pembersihan otomatis `*_review.json` lama, error handling non-blocking (`FAILED_EPISODES`), strip markdown, dan validator penolak Mandarin bocor.
@@ -20,7 +20,7 @@ Semua tahap resumable: fingerprint OCR ikut memvalidasi `native_crop_v3`, `v31_o
 ## Struktur
 
 ```text
-colab_batch.py                   CLI Batch Mode headless via google-colab-cli (GPU T4 + rclone)
+colab_batch.py                   CLI Batch Mode headless via google-colab-cli (GPU T4 + Drive API v3, Windows/Linux)
 .env.colab.example               template API token & config untuk colab_batch.py
 local_pipeline.py                entry point lokal (testing, cermin notebook)
 gradio_app.py                    UI lokal opsional berbasis Gradio
@@ -32,7 +32,7 @@ notebook/
   colab-suba-hardsub-v3.ipynb    notebook Google Colab V3.5+ (21 cell)
   kaggle-suba-hardsub-v3.ipynb   notebook Kaggle 2x T4 V3.5+ (21 cell)
   src/                           sumber cell (nb_runtime, colab_cli_runner, cell_00..cell_10, cell_03b_batch, cell_07b_retry_failed)
-    shared/                      batch_runner, drama_context, fingerprints, funasr_verify, job_state,
+    shared/                      batch_runner, drama_context, fingerprints, funasr_verify, gdrive_api, job_state,
                                  media, multisub, namecard, qa_density, require,
                                  roi_probe, series_sync, srt_utils, validate, zh_norm
 tests/                           unit test & smoke test (pytest)
@@ -50,13 +50,14 @@ work/                            checkpoint & cache sementara (tidak di-commit)
 3. Taruh episode `.mp4` dan opsional metadata lokal (`.json`/`.txt`) atau screenshot info drama (`.jpg`/`.png`) di folder input (`input/<JudulSeries>` atau `input/WAITING/<JudulSeries>` di Colab; `/kaggle/input/<dataset>` di Kaggle).
 4. Jalankan cell **Setup Runtime** → **Konfigurasi Drama** (pilih series di dropdown interaktif atau lanjut ke **Cell 3B — Batch Mode Auto-Run** untuk memproses banyak Series sekaligus) → *(opsional)* **Kalibrasi Konteks & ROI** → **Extract & OCR** → **Translate** → **Render** → *(opsional)* **Retry Episode Gagal** → **Merge**.
 
-## Quickstart Colab CLI (`colab_batch.py`, Tanpa Browser)
+## Quickstart Colab CLI (`colab_batch.py`, Tanpa Browser — Windows & Linux)
 
 ```powershell
-# 1. Setup 1x rclone agar bebas popup izin Google Drive selamanya
+# 1. Setup 1x rclone lokal (OAuth Client ID pribadi) agar bebas popup izin Google Drive selamanya
 .\.venv\Scripts\python.exe colab_batch.py setup-rclone
 
 # 2. Salin .env.colab.example -> .env.colab lalu isi API key (atau export di shell)
+#    (Di Ubuntu/Linux, `list` & `run --pick` otomatis membaca Drive API v3 tanpa Google Drive Desktop)
 .\.venv\Scripts\python.exe colab_batch.py list
 .\.venv\Scripts\python.exe colab_batch.py run --dry-run
 .\.venv\Scripts\python.exe colab_batch.py run

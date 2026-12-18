@@ -252,26 +252,85 @@ def _discover_local_series(duanju_root):
     return discover_series(in_root, out_root, kaggle_mode=False)
 
 
-def print_series_table(duanju_root):
-    entries = _discover_local_series(duanju_root)
+def _discover_remote_series_via_drive_api(rclone_conf, remote_name, subpath):
+    """Discover series directly from Google Drive API v3 (for Linux/headless hosts)."""
+    if SRC_DIR not in sys.path:
+        sys.path.insert(0, SRC_DIR)
+    if SHARED_DIR not in sys.path:
+        sys.path.insert(0, SHARED_DIR)
+    import colab_cli_runner
+    from shared.gdrive_api import GDriveClient
+
+    creds = extract_rclone_oauth_creds(rclone_conf, remote_name)
+    client = GDriveClient(
+        creds["GDRIVE_CLIENT_ID"],
+        creds["GDRIVE_CLIENT_SECRET"],
+        creds["GDRIVE_REFRESH_TOKEN"],
+    )
+    sub = str(subpath or DEFAULT_RCLONE_SUBPATH).strip("/")
+    base_id = client.resolve_path(sub, create=False)
+    if not base_id:
+        raise RuntimeError(f"Folder Google Drive '{sub}' tidak ditemukan pada remote [{remote_name}].")
+    raw_entries = colab_cli_runner._drive_discover_remote_series(client, base_id)
+    return [
+        {
+            "key": e["name"],
+            "name": e["name"],
+            "status": e["in_status"],
+            "total_eps": "-",
+            "ocr_done": "-",
+            "tr_done": "-",
+            "render_done": "-",
+            "merged_srt": None,
+            "merged_video": None,
+            "conflict": False,
+            "remote": True,
+        }
+        for e in raw_entries
+    ]
+
+
+def print_series_table(duanju_root, env_map=None, rclone_remote=None, rclone_subpath=None):
+    in_root = os.path.join(duanju_root, "input") if duanju_root else ""
+    if in_root and os.path.isdir(in_root):
+        entries = _discover_local_series(duanju_root)
+        source_label = duanju_root
+    else:
+        env = env_map or {}
+        remote = rclone_remote or env.get("RCLONE_REMOTE") or DEFAULT_RCLONE_REMOTE
+        subpath = rclone_subpath or env.get("RCLONE_DRIVE_SUBPATH") or DEFAULT_RCLONE_SUBPATH
+        rclone_conf = find_rclone_config(env)
+        if not (rclone_conf and check_rclone_remote_exists(rclone_conf, remote)):
+            raise RuntimeError(
+                f"Folder input lokal tidak ditemukan di {in_root or duanju_root} dan remote [{remote}] "
+                "belum terkonfigurasi. Jalankan `python colab_batch.py setup-rclone` atau atur --duanju-root."
+            )
+        entries = _discover_remote_series_via_drive_api(rclone_conf, remote, subpath)
+        source_label = f"Google Drive ({remote}:{subpath})"
     if not entries:
-        print(f"[list] Tidak ada series terdeteksi di {duanju_root}")
+        print(f"[list] Tidak ada series terdeteksi di {source_label}")
         return entries
-    print(f"\nSeries di {duanju_root} ({len(entries)} total):")
+    print(f"\nSeries di {source_label} ({len(entries)} total):")
     print(" # | Status      | Series | Ep | OCR | TR | Render | SRT | Video")
     for idx, e in enumerate(entries, 1):
         conf = " [KONFLIK]" if e.get("conflict") else ""
+        srt_lbl = "-" if e.get("merged_srt") is None else ("Ya" if e["merged_srt"] else "-")
+        vid_lbl = "-" if e.get("merged_video") is None else ("Ya" if e["merged_video"] else "-")
         print(
             f"{idx:2d} | {e['status']:<11} | {e['name']}{conf} | "
             f"{e['total_eps']} | {e['ocr_done']} | {e['tr_done']} | "
-            f"{e['render_done']} | {'Ya' if e['merged_srt'] else '-'} | "
-            f"{'Ya' if e['merged_video'] else '-'}"
+            f"{e['render_done']} | {srt_lbl} | {vid_lbl}"
         )
     return entries
 
 
-def pick_series_interactive(duanju_root):
-    entries = print_series_table(duanju_root)
+def pick_series_interactive(duanju_root, env_map=None, rclone_remote=None, rclone_subpath=None):
+    entries = print_series_table(
+        duanju_root,
+        env_map=env_map,
+        rclone_remote=rclone_remote,
+        rclone_subpath=rclone_subpath,
+    )
     valid = [e for e in entries if not e.get("conflict")]
     if not valid:
         raise RuntimeError("Tidak ada series valid yang bisa dipilih.")
@@ -356,7 +415,12 @@ def cmd_run(args, cli=None):
         secrets.update(extract_rclone_oauth_creds(rclone_conf, rclone_remote))
 
     if args.pick:
-        selection = pick_series_interactive(duanju_local)
+        selection = pick_series_interactive(
+            duanju_local,
+            env_map=env_map,
+            rclone_remote=rclone_remote,
+            rclone_subpath=rclone_subpath,
+        )
     elif args.series:
         if len(args.series) == 1 and args.series[0].strip().upper() in ("ALL_ACTIVE", "ALL"):
             selection = args.series[0].strip().upper()
@@ -466,9 +530,19 @@ def cmd_setup_rclone(args):
 
     print("\nLangkah setup 1x seumur hidup:")
     if not rclone_bin:
-        print("  1. Install rclone di Windows: winget install Rclone.Rclone")
-    print(f"  2. Login Google Drive 1x:    rclone config create {remote} drive")
-    print("  3. Salin .env.colab.example -> .env.colab dan isi API key Gemini/Cloudflare.")
+        if os.name == "nt":
+            print("  1. Install rclone di Windows: winget install Rclone.Rclone")
+        else:
+            print("  1. Install rclone di Linux:   sudo apt update && sudo apt install -y rclone")
+    print(
+        "  2. Buat OAuth Client ID pribadi (Desktop app) di Google Cloud Console\n"
+        "     (enable Google Drive API, set Publishing status -> In production)."
+    )
+    print(
+        f'  3. Login Google Drive 1x:    rclone config create {remote} drive '
+        'client_id "<CLIENT_ID>" client_secret "<CLIENT_SECRET>" scope drive'
+    )
+    print("  4. Salin .env.colab.example -> .env.colab dan isi API key Gemini/Cloudflare.")
     return 0
 
 
@@ -505,9 +579,11 @@ def build_parser():
     p_run.add_argument("--branch", default=None, help=f"Branch repo GitHub (default: {DEFAULT_BRANCH})")
     p_run.add_argument("--dry-run", action="store_true", help="Validasi config, Drive mode, dan secrets tanpa menyewa VM")
 
-    p_list = sub.add_parser("list", help="Lihat daftar & progres series lokal tanpa menyewa GPU")
+    p_list = sub.add_parser("list", help="Lihat daftar & progres series (lokal atau Drive API) tanpa menyewa GPU")
     _add_common_env(p_list)
     p_list.add_argument("--duanju-root", default=None, help="Path folder duanju lokal")
+    p_list.add_argument("--rclone-remote", default=None, help=f"Nama remote rclone (default: {DEFAULT_RCLONE_REMOTE})")
+    p_list.add_argument("--rclone-subpath", default=None, help=f"Subfolder Drive (default: {DEFAULT_RCLONE_SUBPATH})")
 
     p_stat = sub.add_parser("status", help="Cek status sesi Colab CLI")
     _add_common_env(p_stat)
@@ -539,7 +615,12 @@ def main(argv=None):
     if args.command == "list":
         env_map = load_merged_env(args.env_file)
         duanju_local = args.duanju_root or env_map.get("LOCAL_DUANJU_ROOT") or r"G:\My Drive\duanju"
-        print_series_table(duanju_local)
+        print_series_table(
+            duanju_local,
+            env_map=env_map,
+            rclone_remote=args.rclone_remote,
+            rclone_subpath=args.rclone_subpath,
+        )
         return 0
     if args.command == "status":
         env_map = load_merged_env(args.env_file)

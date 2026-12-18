@@ -388,3 +388,32 @@ def test_merge_vid_seragam_ignores_profile_and_stream_order(tmp_path, monkeypatc
     assert ns["seragam"](["ep1.mp4", "ep2.mp4"]) is True
 
 
+def test_linux_remote_list_and_pick_fallback(tmp_path, capsys, monkeypatch):
+    rc_conf = tmp_path / "rclone.conf"
+    rc_conf.write_text(
+        "[gdrive]\ntype = drive\nclient_id = c\nclient_secret = s\n"
+        'token = {"refresh_token":"r"}\n',
+        encoding="utf-8",
+    )
+    env_p = tmp_path / ".env.colab"
+    env_p.write_text(f"RCLONE_CONFIG_PATH={rc_conf}\n", encoding="utf-8")
+
+    fake_entries = [
+        {"key": "Drama Satu", "name": "Drama Satu", "status": "WAITING", "total_eps": "-", "ocr_done": "-", "tr_done": "-", "render_done": "-", "merged_srt": None, "merged_video": None, "conflict": False, "remote": True},
+        {"key": "Drama Dua", "name": "Drama Dua", "status": "DONE", "total_eps": "-", "ocr_done": "-", "tr_done": "-", "render_done": "-", "merged_srt": None, "merged_video": None, "conflict": False, "remote": True},
+    ]
+    monkeypatch.setattr(colab_batch, "_discover_remote_series_via_drive_api", lambda c, r, s: fake_entries)
+
+    missing_root = str(tmp_path / "no_local_drive")
+    rc = colab_batch.main(["list", "--duanju-root", missing_root, "--env-file", str(env_p)])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "Google Drive (gdrive:duanju)" in out
+    assert "Drama Satu" in out
+
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "1")
+    picked = colab_batch.pick_series_interactive(missing_root, env_map={"RCLONE_CONFIG_PATH": str(rc_conf)})
+    assert picked == ["Drama Satu"]
+
+
+
