@@ -11,6 +11,7 @@ for p in (SRC, SHARED):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+import batch_runner  # noqa: E402
 from batch_runner import (  # noqa: E402
     check_series_completeness,
     normalize_batch_stages,
@@ -492,3 +493,21 @@ def test_batch_stops_debug_log_and_writes_incremental_summary(tmp_path):
     assert summary["in_progress"] is False
 
 
+
+
+def test_tqdm_patch_uses_class_not_function():
+    # huggingface_hub mengevaluasi `base_tqdm | None` saat import; pengganti
+    # fungsi membuat import itu meledak, pengganti kelas aman.
+    import tqdm as tqdm_mod
+
+    orig = tqdm_mod.tqdm
+    events = []
+    ns = {}
+    with batch_runner._patch_tqdm_for_batch(ns, events.append):
+        assert isinstance(tqdm_mod.tqdm, type)
+        _ = tqdm_mod.tqdm | None  # anotasi ala huggingface_hub
+        bar = tqdm_mod.tqdm(total=2, desc="[uji]")
+        bar.update(2)
+        bar.close()
+    assert tqdm_mod.tqdm is orig
+    assert events and events[-1]["done"] is True

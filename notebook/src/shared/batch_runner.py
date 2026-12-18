@@ -336,12 +336,17 @@ def _patch_tqdm_for_batch(ns, progress_cb):
     had_ns_tqdm = "tqdm" in ns
     orig_ns_tqdm = ns.get("tqdm")
 
-    def _make_bar(*args, **kwargs):
-        return _BatchTqdm(*args, on_progress=progress_cb, **kwargs)
+    # Pengganti harus berupa kelas, bukan fungsi: library lain (mis.
+    # huggingface_hub.file_download) mengevaluasi anotasi `base_tqdm | None`
+    # saat import, dan fungsi | None meledak dengan TypeError.
+    class _BatchBar(_BatchTqdm):
+        def __init__(self, *args, **kwargs):
+            kwargs.setdefault("on_progress", progress_cb)
+            super().__init__(*args, **kwargs)
 
-    _tqdm_mod.tqdm = _make_bar
+    _tqdm_mod.tqdm = _BatchBar
     if had_ns_tqdm:
-        ns["tqdm"] = _make_bar
+        ns["tqdm"] = _BatchBar
     try:
         yield
     finally:
