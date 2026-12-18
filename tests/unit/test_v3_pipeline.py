@@ -337,6 +337,34 @@ def test_funasr_splitting_guards_and_graceful_fallback(tmp_path):
     _exec_cell("cell_05_whisper.py", ns_fa)
     assert json.loads((per_ep / "ep1_ocr.json").read_text(encoding="utf-8"))["segments"] == segs
 
+    # 5. Long ASR segment spanning multiple gaps must NEVER be duplicated & adjacent OCR duplicate skipped
+    from shared.funasr_verify import _is_adjacent_ocr_duplicate, _read_wav_pcm, _write_wav_slice
+    segs_multi = [
+        {"start": 2.0, "end": 3.0, "text_zh": "第一句对白", "conf": 0.95, "track": "dialog"},
+        {"start": 5.0, "end": 6.0, "text_zh": "第二句对白", "conf": 0.95, "track": "dialog"},
+    ]
+    asr_span = [
+        {"start": 0.2, "end": 8.0, "text": "跨越多个空隙的长句子不能重复"},
+        {"start": 6.1, "end": 7.4, "text": "第二句对白"},  # repeats adjacent OCR
+    ]
+    out_m, stats_m = verify_episode_funasr("dummy.mp4", segs_multi, 9.0, asr_fn=lambda vp, hotwords="": asr_span)
+    assert stats_m["filled_gaps"] == 0
+    assert _is_adjacent_ocr_duplicate("第二句对白", 6.1, 7.4, segs_multi) is True
+
+    # 6. WAV PCM slicing produces valid duration
+    import wave as _wave
+    src_wav = tmp_path / "src.wav"
+    slice_wav = tmp_path / "slice.wav"
+    with _wave.open(str(src_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"\x00\x00" * (16000 * 3))
+    pcm, sr, sw, nc = _read_wav_pcm(str(src_wav))
+    assert _write_wav_slice(str(slice_wav), pcm, sr, sw, nc, 0.5, 1.5) is True
+    with _wave.open(str(slice_wav), "rb") as wf:
+        assert wf.getnframes() == 16000
+
 
 def test_v3_multi_gpu_split_helper(tmp_path):
     ns = _load_cfg_ns(tmp_path, profile="kaggle")
