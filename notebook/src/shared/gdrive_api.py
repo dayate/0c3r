@@ -14,10 +14,26 @@ DRIVE_FILES_URL = "https://www.googleapis.com/drive/v3/files"
 DRIVE_UPLOAD_URL = "https://www.googleapis.com/upload/drive/v3/files"
 OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
 FOLDER_MIME = "application/vnd.google-apps.folder"
+SHORTCUT_MIME = "application/vnd.google-apps.shortcut"
+_FILE_FIELDS = "id,name,mimeType,size,md5Checksum,shortcutDetails(targetId,targetMimeType)"
 SIMPLE_UPLOAD_LIMIT = 5 * 1024 * 1024
 RESUMABLE_CHUNK_SIZE = 8 * 1024 * 1024
 PARALLEL_UPLOAD_LIMIT = 50 * 1024 * 1024
 _RETRYABLE_STATUS = frozenset((429, 500, 502, 503, 504))
+
+
+def _normalize_drive_item(item):
+    if item.get("mimeType") == SHORTCUT_MIME:
+        sd = item.get("shortcutDetails") or {}
+        target_id = sd.get("targetId")
+        if target_id:
+            norm = dict(item)
+            norm["shortcut_id"] = item["id"]
+            norm["id"] = target_id
+            if sd.get("targetMimeType"):
+                norm["mimeType"] = sd["targetMimeType"]
+            return norm
+    return item
 
 
 def _escape_q(val):
@@ -94,13 +110,13 @@ class GDriveClient:
     def list_children(self, parent_id, folders_only=False):
         q = f"'{_escape_q(parent_id)}' in parents and trashed = false"
         if folders_only:
-            q += f" and mimeType = '{FOLDER_MIME}'"
+            q += f" and (mimeType = '{FOLDER_MIME}' or mimeType = '{SHORTCUT_MIME}')"
         items = []
         page_token = None
         while True:
             params = {
                 "q": q,
-                "fields": "nextPageToken,files(id,name,mimeType,size,md5Checksum)",
+                "fields": f"nextPageToken,files({_FILE_FIELDS})",
                 "pageSize": 1000,
                 "supportsAllDrives": "true",
                 "includeItemsFromAllDrives": "true",
@@ -110,7 +126,10 @@ class GDriveClient:
             resp = self._req("GET", DRIVE_FILES_URL, params=params)
             resp.raise_for_status()
             data = resp.json()
-            items.extend(data.get("files") or [])
+            for raw in data.get("files") or []:
+                norm = _normalize_drive_item(raw)
+                if not folders_only or norm.get("mimeType") == FOLDER_MIME:
+                    items.append(norm)
             page_token = data.get("nextPageToken")
             if not page_token:
                 break
@@ -119,21 +138,24 @@ class GDriveClient:
     def find_child(self, parent_id, name, folders_only=False):
         q = f"'{_escape_q(parent_id)}' in parents and name = '{_escape_q(name)}' and trashed = false"
         if folders_only:
-            q += f" and mimeType = '{FOLDER_MIME}'"
+            q += f" and (mimeType = '{FOLDER_MIME}' or mimeType = '{SHORTCUT_MIME}')"
         resp = self._req(
             "GET",
             DRIVE_FILES_URL,
             params={
                 "q": q,
-                "fields": "files(id,name,mimeType,size,md5Checksum)",
+                "fields": f"files({_FILE_FIELDS})",
                 "pageSize": 10,
                 "supportsAllDrives": "true",
                 "includeItemsFromAllDrives": "true",
             },
         )
         resp.raise_for_status()
-        files = resp.json().get("files") or []
-        return files[0] if files else None
+        for raw in resp.json().get("files") or []:
+            norm = _normalize_drive_item(raw)
+            if not folders_only or norm.get("mimeType") == FOLDER_MIME:
+                return norm
+        return None
 
     def ensure_folder(self, parent_id, name):
         existing = self.find_child(parent_id, name, folders_only=True)
