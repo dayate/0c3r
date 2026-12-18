@@ -34,13 +34,23 @@ def _get_funasr_model():
                 device = "cuda:0"
         except Exception:
             pass
-        _FUNASR_MODEL = AutoModel(
-            model="paraformer-zh",
-            vad_model="fsmn-vad",
-            punc_model="ct-punc",
-            device=device,
-            disable_update=True,
-        )
+        try:
+            _FUNASR_MODEL = AutoModel(
+                model="funasr/paraformer-zh",
+                hub="hf",
+                vad_model="funasr/fsmn-vad",
+                punc_model="funasr/ct-punc",
+                device=device,
+                disable_update=True,
+            )
+        except Exception:
+            _FUNASR_MODEL = AutoModel(
+                model="paraformer-zh",
+                vad_model="fsmn-vad",
+                punc_model="ct-punc",
+                device=device,
+                disable_update=True,
+            )
     return _FUNASR_MODEL
 
 
