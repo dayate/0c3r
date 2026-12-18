@@ -1,4 +1,5 @@
 import argparse
+import configparser
 import json
 import os
 import re
@@ -104,6 +105,32 @@ def check_rclone_remote_exists(conf_path, remote_name):
     except OSError:
         return False
     return False
+
+
+def extract_rclone_oauth_creds(conf_path, remote_name):
+    """Extract Google Drive OAuth2 credentials from a local rclone.conf section."""
+    if not conf_path or not os.path.isfile(conf_path):
+        raise FileNotFoundError(f"rclone.conf tidak ditemukan: {conf_path}")
+    cp = configparser.ConfigParser()
+    cp.read(conf_path, encoding="utf-8")
+    sec_name = str(remote_name).strip()
+    if sec_name not in cp:
+        raise RuntimeError(f"Remote [{sec_name}] tidak ditemukan di {conf_path}")
+    sec = cp[sec_name]
+    tok_raw = sec.get("token", "")
+    tok = json.loads(tok_raw) if tok_raw else {}
+    creds = {
+        "GDRIVE_CLIENT_ID": str(sec.get("client_id", "")).strip(),
+        "GDRIVE_CLIENT_SECRET": str(sec.get("client_secret", "")).strip(),
+        "GDRIVE_REFRESH_TOKEN": str(tok.get("refresh_token", "")).strip(),
+    }
+    missing = [k for k, v in creds.items() if not v]
+    if missing:
+        raise RuntimeError(
+            f"OAuth credentials di remote [{sec_name}] belum lengkap ({', '.join(missing)}). "
+            f"Jalankan ulang: rclone config reconnect {sec_name}:"
+        )
+    return creds
 
 
 def resolve_drive_mode(requested_mode, rclone_conf, remote_name):
@@ -293,8 +320,6 @@ def _build_bootstrap_code(branch, drive_mode, rclone_remote, rclone_subpath):
         "import colab_cli_runner",
         f"colab_cli_runner.ensure_runtime_deps(repo_dir=REPO_DIR, branch=BRANCH)",
     ]
-    if drive_mode == "rclone":
-        lines.append("colab_cli_runner.ensure_rclone_installed()")
     return "\n".join(lines) + "\n"
 
 
@@ -326,6 +351,9 @@ def cmd_run(args, cli=None):
 
     rclone_conf = find_rclone_config(env_map)
     drive_mode = resolve_drive_mode(args.drive_mode, rclone_conf, rclone_remote)
+
+    if drive_mode == "rclone" and not args.dry_run:
+        secrets.update(extract_rclone_oauth_creds(rclone_conf, rclone_remote))
 
     if args.pick:
         selection = pick_series_interactive(duanju_local)
@@ -386,7 +414,6 @@ def cmd_run(args, cli=None):
         "drive_mode": drive_mode,
         "rclone_remote": rclone_remote,
         "rclone_subpath": rclone_subpath,
-        "rclone_conf": DEFAULT_REMOTE_RCLONE,
     }
 
     try:
@@ -398,9 +425,6 @@ def cmd_run(args, cli=None):
                 os.remove(tmp_sec)
             except OSError:
                 pass
-
-        if drive_mode == "rclone":
-            cli.upload(session, rclone_conf, DEFAULT_REMOTE_RCLONE)
 
         cli.exec_code(
             session,
@@ -416,17 +440,6 @@ def cmd_run(args, cli=None):
         return 130
     finally:
         if not args.keep:
-            if drive_mode == "rclone":
-                try:
-                    cli.exec_code(
-                        session,
-                        "import sys; sys.path.insert(0, '/content/Suba/notebook/src'); "
-                        "import colab_cli_runner; colab_cli_runner.cleanup_rclone_conf()",
-                        timeout=30,
-                        capture=True,
-                    )
-                except Exception:
-                    pass
             cli.stop(session)
         else:
             print(f"[colab-cli] Sesi '{session}' dipertahankan (--keep). Jalankan `python colab_batch.py stop` saat selesai.", flush=True)
@@ -536,18 +549,7 @@ def main(argv=None):
     if args.command == "stop":
         env_map = load_merged_env(args.env_file)
         session = args.session or env_map.get("COLAB_SESSION") or DEFAULT_SESSION
-        cli = ColabCli()
-        try:
-            cli.exec_code(
-                session,
-                "import sys; sys.path.insert(0, '/content/Suba/notebook/src'); "
-                "import colab_cli_runner; colab_cli_runner.cleanup_rclone_conf()",
-                timeout=20,
-                capture=True,
-            )
-        except Exception:
-            pass
-        cli.stop(session)
+        ColabCli().stop(session)
         return 0
     if args.command == "setup-rclone":
         return cmd_setup_rclone(args)

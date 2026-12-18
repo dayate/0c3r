@@ -105,7 +105,14 @@ def test_colab_batch_orchestration_mocked_cli(tmp_path, capsys, monkeypatch):
     env_p = tmp_path / ".env.colab"
     env_p.write_text("GEMINI_API_KEY=super-secret-gemini\nCF_ACCOUNT_ID=acc1\nCF_API_TOKEN=super-secret-cf\n", encoding="utf-8")
     rc_conf = tmp_path / "rclone.conf"
-    rc_conf.write_text("[gdrive]\ntype = drive\n", encoding="utf-8")
+    rc_conf.write_text(
+        "[gdrive]\n"
+        "type = drive\n"
+        "client_id = cid-123\n"
+        "client_secret = csec-456\n"
+        'token = {"access_token":"at","refresh_token":"rtok-789","expiry":"2026-12-18T00:00:00Z"}\n',
+        encoding="utf-8",
+    )
     env_p.write_text(
         env_p.read_text(encoding="utf-8") + f"RCLONE_CONFIG_PATH={rc_conf}\n",
         encoding="utf-8",
@@ -153,12 +160,14 @@ def test_colab_batch_orchestration_mocked_cli(tmp_path, capsys, monkeypatch):
     rc = colab_batch.cmd_run(args, cli=fake)
     assert rc == 0
     assert "GEMINI_API_KEY=super-secret-gemini" in fake.uploaded_secrets
+    assert "GDRIVE_CLIENT_ID=cid-123" in fake.uploaded_secrets
+    assert "GDRIVE_CLIENT_SECRET=csec-456" in fake.uploaded_secrets
+    assert "GDRIVE_REFRESH_TOKEN=rtok-789" in fake.uploaded_secrets
     exec_payloads = [c[3] for c in fake.calls if c[0] == "exec_code"]
-    assert all("super-secret-gemini" not in p and "super-secret-cf" not in p for p in exec_payloads)
+    assert all("super-secret-gemini" not in p and "super-secret-cf" not in p and "rtok-789" not in p for p in exec_payloads)
     assert any(c[0] == "ensure_session" and c[2] == "T4" for c in fake.calls)
-    assert any(c[0] == "upload" and c[2] == colab_batch.DEFAULT_REMOTE_RCLONE for c in fake.calls)
-    assert any("ensure_rclone_installed" in p for p in exec_payloads)
-    assert any("cleanup_rclone_conf" in p for p in exec_payloads)
+    assert not any(c[0] == "upload" and c[2] == colab_batch.DEFAULT_REMOTE_RCLONE for c in fake.calls)
+    assert all("ensure_rclone_installed" not in p and "mount_drive_rclone" not in p and "cleanup_rclone_conf" not in p for p in exec_payloads)
     assert fake.calls[-1] == ("stop", "suba-batch")
 
     # 3. --keep skips stop
@@ -207,54 +216,151 @@ def test_build_remote_run_code_is_pure_ascii_for_unicode_series():
     assert cfg["selection"] == [target]
 
 
-def test_rclone_discover_select_and_push_with_rename(tmp_path, monkeypatch):
-    calls = []
+def test_gdrive_client_operations_and_resumable_upload(tmp_path):
+    from shared import gdrive_api
 
-    def _fake_run(cmd, capture_output=False, text=False, check=False):
-        calls.append(list(cmd))
-        if cmd[:2] == ["rclone", "lsd"]:
-            remote_dir = cmd[-1]
-            if remote_dir.endswith("/input/WAITING"):
-                return types.SimpleNamespace(returncode=0, stdout=" 0 2026-12-18 03:56:25 -1 7717693394352360472_偷藏一颗星星糖\n", stderr="")
-            if remote_dir.endswith("/input/ON-PROGRESS"):
-                return types.SimpleNamespace(returncode=0, stdout=" 0 2026-12-18 03:50:00 -1 Angin Laut\n", stderr="")
-            if remote_dir.endswith("/output/ON-PROGRESS"):
-                return types.SimpleNamespace(returncode=0, stdout=" 0 2026-12-18 03:50:00 -1 Angin Laut\n", stderr="")
-            return types.SimpleNamespace(returncode=1, stdout="", stderr="directory not found")
-        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+    class _FakeResp:
+        def __init__(self, status_code=200, json_data=None, content=b"", headers=None):
+            self.status_code = status_code
+            self._json = json_data
+            self.content = content
+            self.headers = headers or {}
 
-    monkeypatch.setattr(colab_cli_runner.subprocess, "run", _fake_run)
-    entries = colab_cli_runner._rclone_discover_remote_series("/tmp/.suba_rclone.conf", "gdrive:duanju")
+        def json(self):
+            return self._json
+
+        def iter_content(self, chunk_size=1024):
+            yield self.content
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+    class _FakeSession:
+        def __init__(self):
+            self.calls = []
+            self.put_calls = []
+
+        def post(self, url, data=None, timeout=30):
+            self.calls.append(("POST_TOKEN", url, data))
+            return _FakeResp(200, {"access_token": "tok-1", "expires_in": 3600})
+
+        def request(self, method, url, headers=None, params=None, json=None, data=None, stream=False, timeout=60):
+            self.calls.append((method, url, params, json))
+            if method == "GET" and url == gdrive_api.DRIVE_FILES_URL:
+                q = (params or {}).get("q", "")
+                if "name = 'sub'" in q:
+                    return _FakeResp(200, {"files": []})
+                return _FakeResp(200, {"files": [{"id": "f1", "name": "a.txt", "mimeType": "text/plain", "size": "5", "md5Checksum": "5d41402abc4b2a76b9719d911017c592"}]})
+            if method == "POST" and url == gdrive_api.DRIVE_FILES_URL:
+                return _FakeResp(200, {"id": "folder-new", "name": json["name"]})
+            if method == "PATCH" and url.startswith(gdrive_api.DRIVE_FILES_URL + "/"):
+                return _FakeResp(200, {"id": "moved-1", "name": json["name"]})
+            if method == "GET" and params and params.get("alt") == "media":
+                return _FakeResp(200, content=b"hello")
+            if url.startswith(gdrive_api.DRIVE_UPLOAD_URL) and (params or {}).get("uploadType") == "resumable":
+                return _FakeResp(200, headers={"Location": "https://upload.example/sess1"})
+            if url.startswith(gdrive_api.DRIVE_UPLOAD_URL):
+                return _FakeResp(200, {"id": "up-small"})
+            raise AssertionError(f"Unexpected {method} {url}")
+
+        def put(self, url, headers=None, data=None, timeout=180):
+            self.put_calls.append((url, headers, len(data)))
+            if len(self.put_calls) == 1:
+                return _FakeResp(308)
+            return _FakeResp(200, {"id": "up-large"})
+
+    sess = _FakeSession()
+    client = gdrive_api.GDriveClient("cid", "csec", "rtok", session=sess, max_workers=1)
+
+    # 1. list & ensure_folder & move_rename_folder
+    assert len(client.list_children("root")) == 1
+    assert client.ensure_folder("root", "sub") == "folder-new"
+    client.move_rename_folder("f-src", "p-old", "p-new", "NewName")
+    assert any(c[0] == "PATCH" and c[2].get("addParents") == "p-new" and c[2].get("removeParents") == "p-old" for c in sess.calls)
+
+    # 2. download_tree + skip if size matches
+    dl_dir = tmp_path / "dl"
+    assert client.download_tree("root", str(dl_dir)) == 1
+    assert (dl_dir / "a.txt").read_bytes() == b"hello"
+    assert client.download_tree("root", str(dl_dir)) == 0
+
+    # 3. resumable upload (> 5MB) handles 308 -> 200
+    old_limit = gdrive_api.SIMPLE_UPLOAD_LIMIT
+    old_chunk = gdrive_api.RESUMABLE_CHUNK_SIZE
+    try:
+        gdrive_api.SIMPLE_UPLOAD_LIMIT = 4
+        gdrive_api.RESUMABLE_CHUNK_SIZE = 4
+        big = tmp_path / "big.bin"
+        big.write_bytes(b"123456")
+        assert client.upload_file(str(big), "parent-1", existing_file={"id": "old-id", "md5Checksum": "diff"}) == "up-large"
+        assert len(sess.put_calls) == 2
+        assert sess.put_calls[0][1]["Content-Range"] == "bytes 0-3/6"
+        assert sess.put_calls[1][1]["Content-Range"] == "bytes 4-5/6"
+    finally:
+        gdrive_api.SIMPLE_UPLOAD_LIMIT = old_limit
+        gdrive_api.RESUMABLE_CHUNK_SIZE = old_chunk
+
+
+def test_drive_api_discover_select_and_push_with_rename(tmp_path):
+    class _FakeClient:
+        def __init__(self):
+            self.moved = []
+            self.uploaded = []
+
+        def find_child(self, parent_id, name, folders_only=False):
+            mapping = {
+                ("base", "input"): {"id": "in-root", "name": "input"},
+                ("base", "output"): {"id": "out-root", "name": "output"},
+                ("in-root", "ON-PROGRESS"): {"id": "in-onprog", "name": "ON-PROGRESS"},
+                ("in-root", "WAITING"): {"id": "in-wait", "name": "WAITING"},
+                ("out-root", "ON-PROGRESS"): {"id": "out-onprog", "name": "ON-PROGRESS"},
+            }
+            return mapping.get((parent_id, name))
+
+        def list_children(self, parent_id, folders_only=False):
+            if parent_id == "in-onprog":
+                return [{"id": "s-angin", "name": "Angin Laut"}]
+            if parent_id == "in-wait":
+                return [{"id": "s-star", "name": "7717693394352360472_偷藏一颗星星糖"}]
+            if parent_id == "out-onprog":
+                return [{"id": "o-angin", "name": "Angin Laut"}]
+            return []
+
+        def ensure_folder(self, parent_id, name):
+            return f"{parent_id}/{name}"
+
+        def move_rename_folder(self, folder_id, old_parent_id, new_parent_id, new_name):
+            self.moved.append((folder_id, old_parent_id, new_parent_id, new_name))
+
+        def upload_tree(self, local_dir, parent_id):
+            self.uploaded.append((local_dir, parent_id))
+            return 2
+
+    fc = _FakeClient()
+    entries = colab_cli_runner._drive_discover_remote_series(fc, "base")
     assert [e["name"] for e in entries] == ["Angin Laut", "7717693394352360472_偷藏一颗星星糖"]
 
-    picked = colab_cli_runner._rclone_select_targets(entries, ["7717693394352360472_偷藏一颗星星糖"])
+    picked = colab_cli_runner._drive_select_targets(entries, ["7717693394352360472_偷藏一颗星星糖"])
     assert len(picked) == 1 and picked[0]["in_status"] == "WAITING"
 
-    # Simulate local staging after calibrate + auto-rename to Permen Bintang Tersembunyi
     local_root = tmp_path / "duanju"
-    (local_root / "input" / "ON-PROGRESS" / "Permen Bintang Tersembunyi").mkdir(parents=True)
-    out_dir = local_root / "output" / "ON-PROGRESS" / "Permen Bintang Tersembunyi"
+    (local_root / "input" / "ON-PROGRESS" / "Menyembunyikan Permen Bintang").mkdir(parents=True)
+    out_dir = local_root / "output" / "ON-PROGRESS" / "Menyembunyikan Permen Bintang"
     out_dir.mkdir(parents=True)
     (out_dir / "drama_context.yaml").write_text('source_folder_name: "7717693394352360472_偷藏一颗星星糖"\n', encoding="utf-8")
 
     state_rec = {
         "orig_name": "7717693394352360472_偷藏一颗星星糖",
         "remote_in": ("WAITING", "7717693394352360472_偷藏一颗星星糖"),
+        "in_id": "s-star",
+        "in_parent_id": "in-wait",
         "remote_out": None,
+        "out_id": None,
+        "out_parent_id": None,
     }
-    colab_cli_runner._rclone_push_series_state("/tmp/.suba_rclone.conf", "gdrive:duanju", state_rec, str(local_root))
-
-    assert state_rec["remote_in"] == ("ON-PROGRESS", "Permen Bintang Tersembunyi")
-    assert state_rec["remote_out"] == ("ON-PROGRESS", "Permen Bintang Tersembunyi")
-    assert any(
-        c[:2] == ["rclone", "moveto"]
-        and c[-2] == "gdrive:duanju/input/WAITING/7717693394352360472_偷藏一颗星星糖"
-        and c[-1] == "gdrive:duanju/input/ON-PROGRESS/Permen Bintang Tersembunyi"
-        for c in calls
-    )
-    assert any(
-        c[:2] == ["rclone", "copy"]
-        and c[-1] == "gdrive:duanju/output/ON-PROGRESS/Permen Bintang Tersembunyi"
-        for c in calls
-    )
+    colab_cli_runner._drive_push_series_state(fc, "base", state_rec, str(local_root))
+    assert state_rec["remote_in"] == ("ON-PROGRESS", "Menyembunyikan Permen Bintang")
+    assert fc.moved == [("s-star", "in-wait", "base/input/ON-PROGRESS", "Menyembunyikan Permen Bintang")]
+    assert len(fc.uploaded) == 1
 
