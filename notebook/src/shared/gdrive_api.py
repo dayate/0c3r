@@ -310,6 +310,8 @@ class GDriveClient:
 
         with open(local_path, "rb") as f:
             offset = 0
+            last_log = time.monotonic()
+            total_mb = size / (1024.0 * 1024.0)
             while offset < size:
                 chunk = f.read(RESUMABLE_CHUNK_SIZE)
                 end = offset + len(chunk) - 1
@@ -330,13 +332,22 @@ class GDriveClient:
                         time.sleep(min(8, 2 ** attempt))
                         continue
                     break
-                if end + 1 < size and put_resp.status_code == 308:
-                    offset = end + 1
+                done_bytes = end + 1
+                now = time.monotonic()
+                if done_bytes >= size or (now - last_log) >= 10.0:
+                    pct = int(round(100.0 * done_bytes / size))
+                    print(
+                        f"[drive-api] upload {name}: {pct}% ({done_bytes / (1024.0 * 1024.0):.1f}/{total_mb:.1f} MB)",
+                        flush=True,
+                    )
+                    last_log = now
+                if done_bytes < size and put_resp.status_code == 308:
+                    offset = done_bytes
                     continue
                 if put_resp.status_code in (200, 201):
                     return put_resp.json()["id"]
                 put_resp.raise_for_status()
-                offset = end + 1
+                offset = done_bytes
         return existing_file["id"] if existing_file else ""
 
     def upload_tree(self, local_dir, parent_id):

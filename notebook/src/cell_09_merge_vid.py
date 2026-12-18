@@ -108,8 +108,8 @@ def _normalize_outlier_video(src_path, dst_path, src_sig, target_sig):
 def seragam(paths):
     if len(paths) <= 1:
         return True
-    ref = probe_streams(paths[0])
-    diff = [p for p in paths[1:] if probe_streams(p) != ref]
+    ref = _stream_sig(probe_streams(paths[0]))
+    diff = [p for p in paths[1:] if _stream_sig(probe_streams(p)) != ref]
     if diff:
         dlog("[merge] parameter tidak seragam, encode ulang: "
              + ", ".join(os.path.basename(p) for p in diff))
@@ -150,10 +150,17 @@ if MERGE_ALL_VIDEOS:
             os.makedirs(MERGED_DIR, exist_ok=True)
             list_path = os.path.join(WORK_DIR, "hardsub_concat.txt")
             _write_concat_list(list_path, hard_vids)
+            concat_done = False
             if seragam(hard_vids):
-                subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0",
-                                "-i", list_path, "-c", "copy", "-movflags", "+faststart",
-                                out_merged_mp4], check=True)
+                print(f"[merge] concat copy {len(hard_vids)} episode (seragam)...", flush=True)
+                _rc_c = subprocess.run([
+                    "ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0",
+                    "-i", list_path, "-c", "copy", "-movflags", "+faststart", out_merged_mp4,
+                ])
+                concat_done = (_rc_c.returncode == 0 and os.path.exists(out_merged_mp4)
+                               and os.path.getsize(out_merged_mp4) > 0)
+                if not concat_done:
+                    maj_sig, sig_by_path, _ = _pick_majority_sig(hard_vids)
             else:
                 maj_sig, sig_by_path, _ = _pick_majority_sig(hard_vids)
                 outliers = [p for p in hard_vids if sig_by_path[p] != maj_sig]
@@ -161,7 +168,9 @@ if MERGE_ALL_VIDEOS:
                 mapped_paths = []
                 norm_ok = bool(outliers) and len(outliers) < len(hard_vids)
                 if norm_ok:
-                    dlog(f"[merge] normalisasi {len(outliers)} outlier agar cocok mayoritas ({maj_sig[0]})")
+                    _nmsg = f"[merge] normalisasi {len(outliers)} outlier agar cocok mayoritas ({maj_sig[0]})"
+                    dlog(_nmsg)
+                    print(_nmsg, flush=True)
                     for p in hard_vids:
                         if sig_by_path[p] == maj_sig:
                             mapped_paths.append(p)
@@ -172,7 +181,6 @@ if MERGE_ALL_VIDEOS:
                             else:
                                 norm_ok = False
                                 break
-                concat_done = False
                 if norm_ok:
                     _write_concat_list(list_path, mapped_paths)
                     _rc_c = subprocess.run([
@@ -181,29 +189,30 @@ if MERGE_ALL_VIDEOS:
                     ])
                     concat_done = (_rc_c.returncode == 0 and os.path.exists(out_merged_mp4)
                                    and os.path.getsize(out_merged_mp4) > 0)
-                if not concat_done:
-                    _write_concat_list(list_path, hard_vids)
-                    _crf = str(globals().get("CRF", 26))
-                    _codec = str(globals().get("VIDEO_CODEC", "hevc")).lower()
-                    _aud_sigs = {sig_by_path[p][1] for p in hard_vids if sig_by_path[p][1] is not None}
-                    _aud_flags = ["-c:a", "copy"] if len(_aud_sigs) <= 1 else ["-c:a", "aac", "-b:a", "64k"]
-                    _base = ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", list_path]
-                    _done = False
-                    if has_nvenc():
-                        _nv = "hevc_nvenc" if _codec == "hevc" else "h264_nvenc"
-                        _cq = "32" if _codec == "hevc" else "26"
-                        _r = subprocess.run(
-                            _base + ["-c:v", _nv, "-preset", "p5", "-rc", "vbr",
-                                     "-cq", _cq, "-b:v", "0", "-maxrate", "2500k", "-bufsize", "5000k"]
-                            + _aud_flags + ["-movflags", "+faststart", out_merged_mp4]
-                        )
-                        _done = _r.returncode == 0
-                    if not _done:
-                        subprocess.run(
-                            _base + ["-c:v", "libx264", "-preset", "veryfast", "-crf", _crf]
-                            + _aud_flags + ["-movflags", "+faststart", out_merged_mp4],
-                            check=True,
-                        )
+            if not concat_done:
+                print(f"[merge] fallback re-encode penuh ({len(hard_vids)} episode)...", flush=True)
+                _write_concat_list(list_path, hard_vids)
+                _crf = str(globals().get("CRF", 26))
+                _codec = str(globals().get("VIDEO_CODEC", "hevc")).lower()
+                _aud_sigs = {sig_by_path[p][1] for p in hard_vids if sig_by_path[p][1] is not None}
+                _aud_flags = ["-c:a", "copy"] if len(_aud_sigs) <= 1 else ["-c:a", "aac", "-b:a", "64k"]
+                _base = ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", list_path]
+                _done = False
+                if has_nvenc():
+                    _nv = "hevc_nvenc" if _codec == "hevc" else "h264_nvenc"
+                    _cq = "32" if _codec == "hevc" else "26"
+                    _r = subprocess.run(
+                        _base + ["-c:v", _nv, "-preset", "p5", "-rc", "vbr",
+                                 "-cq", _cq, "-b:v", "0", "-maxrate", "2500k", "-bufsize", "5000k"]
+                        + _aud_flags + ["-movflags", "+faststart", out_merged_mp4]
+                    )
+                    _done = _r.returncode == 0
+                if not _done:
+                    subprocess.run(
+                        _base + ["-c:v", "libx264", "-preset", "veryfast", "-crf", _crf]
+                        + _aud_flags + ["-movflags", "+faststart", out_merged_mp4],
+                        check=True,
+                    )
             print("Video maraton hardsub selesai:", out_merged_mp4)
             if callable(globals().get("sync_active_series_done")):
                 sync_active_series_done("merge_vid")

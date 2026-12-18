@@ -364,3 +364,27 @@ def test_drive_api_discover_select_and_push_with_rename(tmp_path):
     assert fc.moved == [("s-star", "in-wait", "base/input/ON-PROGRESS", "Menyembunyikan Permen Bintang")]
     assert len(fc.uploaded) == 1
 
+
+def test_merge_vid_seragam_ignores_profile_and_stream_order(tmp_path, monkeypatch):
+    from build_colab_nb import expand_includes
+    with open(os.path.join(SRC, "cell_09_merge_vid.py"), encoding="utf-8") as f:
+        src_text = expand_includes(f.read())
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    ns = {"__name__": "__main__", "HARDSUB_EP_DIR": str(empty_dir), "MAX_EPISODES": 10}
+    exec(compile(src_text, "cell_09_merge_vid.py", "exec"), ns)
+
+    streams_by_path = {
+        "ep1.mp4": [
+            {"codec_type": "video", "codec_name": "hevc", "width": 1080, "height": 1920, "pix_fmt": "yuv420p", "r_frame_rate": "30/1", "profile": "Main"},
+            {"codec_type": "audio", "codec_name": "aac", "sample_rate": "44100", "channels": 2},
+        ],
+        "ep2.mp4": [
+            {"codec_type": "audio", "codec_name": "aac", "sample_rate": "44100", "channels": 2},
+            {"codec_type": "video", "codec_name": "hevc", "width": 1080, "height": 1920, "pix_fmt": "yuv420p", "r_frame_rate": "30/1", "profile": "Main 10"},
+        ],
+    }
+    monkeypatch.setitem(ns, "probe_streams", lambda p: streams_by_path[p])
+    assert ns["seragam"](["ep1.mp4", "ep2.mp4"]) is True
+
+
