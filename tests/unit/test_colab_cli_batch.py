@@ -6,9 +6,10 @@ import types
 import pytest
 
 BASE = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-SRC = os.path.join(BASE, "notebook", "src")
+NB = os.path.join(BASE, "notebook")
+SRC = os.path.join(NB, "src")
 SHARED = os.path.join(SRC, "shared")
-for p in (BASE, SRC, SHARED):
+for p in (BASE, NB, SRC, SHARED):
     if p not in sys.path:
         sys.path.insert(0, p)
 
@@ -156,7 +157,8 @@ def test_colab_batch_orchestration_mocked_cli(tmp_path, capsys, monkeypatch):
     assert all("super-secret-gemini" not in p and "super-secret-cf" not in p for p in exec_payloads)
     assert any(c[0] == "ensure_session" and c[2] == "T4" for c in fake.calls)
     assert any(c[0] == "upload" and c[2] == colab_batch.DEFAULT_REMOTE_RCLONE for c in fake.calls)
-    assert any("unmount_drive_rclone" in p for p in exec_payloads)
+    assert any("ensure_rclone_installed" in p for p in exec_payloads)
+    assert any("cleanup_rclone_conf" in p for p in exec_payloads)
     assert fake.calls[-1] == ("stop", "suba-batch")
 
     # 3. --keep skips stop
@@ -176,3 +178,83 @@ def test_colab_batch_list_reads_local_duanju(tmp_path, capsys):
     assert rc == 0
     out = capsys.readouterr().out
     assert "DramaCLI" in out and "WAITING" in out
+
+
+def test_discover_local_series_without_src_dir_on_sys_path(tmp_path, monkeypatch):
+    duanju = tmp_path / "duanju"
+    (duanju / "input" / "WAITING" / "DramaPath").mkdir(parents=True)
+    (duanju / "input" / "WAITING" / "DramaPath" / "001.mp4").write_bytes(b"mp4")
+    (duanju / "output").mkdir(parents=True)
+
+    monkeypatch.setattr(sys, "path", [p for p in sys.path if p != colab_batch.SRC_DIR and p != colab_batch.SHARED_DIR])
+    for mod_name in list(sys.modules):
+        if mod_name in ("series_sync", "shared") or mod_name.startswith("shared."):
+            monkeypatch.delitem(sys.modules, mod_name, raising=False)
+
+    entries = colab_batch._discover_local_series(str(duanju))
+    assert any(e["name"] == "DramaPath" for e in entries)
+
+
+def test_build_remote_run_code_is_pure_ascii_for_unicode_series():
+    target = "7717693394352360472_偷藏一颗星星糖"
+    code = colab_batch._build_remote_run_code({"selection": [target]})
+    assert code.isascii()
+    assert "\\u5077" in code
+    ns = {}
+    import json as _json
+    line = next(l for l in code.splitlines() if l.startswith("_cfg = "))
+    cfg = eval(line.split("= ", 1)[1], {"json": _json}, ns)
+    assert cfg["selection"] == [target]
+
+
+def test_rclone_discover_select_and_push_with_rename(tmp_path, monkeypatch):
+    calls = []
+
+    def _fake_run(cmd, capture_output=False, text=False, check=False):
+        calls.append(list(cmd))
+        if cmd[:2] == ["rclone", "lsd"]:
+            remote_dir = cmd[-1]
+            if remote_dir.endswith("/input/WAITING"):
+                return types.SimpleNamespace(returncode=0, stdout=" 0 2026-12-18 03:56:25 -1 7717693394352360472_偷藏一颗星星糖\n", stderr="")
+            if remote_dir.endswith("/input/ON-PROGRESS"):
+                return types.SimpleNamespace(returncode=0, stdout=" 0 2026-12-18 03:50:00 -1 Angin Laut\n", stderr="")
+            if remote_dir.endswith("/output/ON-PROGRESS"):
+                return types.SimpleNamespace(returncode=0, stdout=" 0 2026-12-18 03:50:00 -1 Angin Laut\n", stderr="")
+            return types.SimpleNamespace(returncode=1, stdout="", stderr="directory not found")
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(colab_cli_runner.subprocess, "run", _fake_run)
+    entries = colab_cli_runner._rclone_discover_remote_series("/tmp/.suba_rclone.conf", "gdrive:duanju")
+    assert [e["name"] for e in entries] == ["Angin Laut", "7717693394352360472_偷藏一颗星星糖"]
+
+    picked = colab_cli_runner._rclone_select_targets(entries, ["7717693394352360472_偷藏一颗星星糖"])
+    assert len(picked) == 1 and picked[0]["in_status"] == "WAITING"
+
+    # Simulate local staging after calibrate + auto-rename to Permen Bintang Tersembunyi
+    local_root = tmp_path / "duanju"
+    (local_root / "input" / "ON-PROGRESS" / "Permen Bintang Tersembunyi").mkdir(parents=True)
+    out_dir = local_root / "output" / "ON-PROGRESS" / "Permen Bintang Tersembunyi"
+    out_dir.mkdir(parents=True)
+    (out_dir / "drama_context.yaml").write_text('source_folder_name: "7717693394352360472_偷藏一颗星星糖"\n', encoding="utf-8")
+
+    state_rec = {
+        "orig_name": "7717693394352360472_偷藏一颗星星糖",
+        "remote_in": ("WAITING", "7717693394352360472_偷藏一颗星星糖"),
+        "remote_out": None,
+    }
+    colab_cli_runner._rclone_push_series_state("/tmp/.suba_rclone.conf", "gdrive:duanju", state_rec, str(local_root))
+
+    assert state_rec["remote_in"] == ("ON-PROGRESS", "Permen Bintang Tersembunyi")
+    assert state_rec["remote_out"] == ("ON-PROGRESS", "Permen Bintang Tersembunyi")
+    assert any(
+        c[:2] == ["rclone", "moveto"]
+        and c[-2] == "gdrive:duanju/input/WAITING/7717693394352360472_偷藏一颗星星糖"
+        and c[-1] == "gdrive:duanju/input/ON-PROGRESS/Permen Bintang Tersembunyi"
+        for c in calls
+    )
+    assert any(
+        c[:2] == ["rclone", "copy"]
+        and c[-1] == "gdrive:duanju/output/ON-PROGRESS/Permen Bintang Tersembunyi"
+        for c in calls
+    )
+

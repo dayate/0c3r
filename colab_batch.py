@@ -148,7 +148,7 @@ class ColabCli:
 
     def _run(self, args, input_text=None, capture=False, check=True):
         cmd = [self.exe] + list(args)
-        kwargs = {"text": True}
+        kwargs = {"text": True, "encoding": "utf-8", "errors": "replace"}
         if input_text is not None:
             kwargs["input"] = input_text
         if capture:
@@ -213,6 +213,8 @@ class ColabCli:
 
 
 def _discover_local_series(duanju_root):
+    if SRC_DIR not in sys.path:
+        sys.path.insert(0, SRC_DIR)
     if SHARED_DIR not in sys.path:
         sys.path.insert(0, SHARED_DIR)
     from series_sync import discover_series
@@ -292,16 +294,12 @@ def _build_bootstrap_code(branch, drive_mode, rclone_remote, rclone_subpath):
         f"colab_cli_runner.ensure_runtime_deps(repo_dir=REPO_DIR, branch=BRANCH)",
     ]
     if drive_mode == "rclone":
-        lines.append(
-            f"colab_cli_runner.mount_drive_rclone(remote={rclone_remote!r}, "
-            f"drive_subpath={rclone_subpath!r}, mount_point={DEFAULT_MOUNT_POINT!r}, "
-            f"conf_path={DEFAULT_REMOTE_RCLONE!r})"
-        )
+        lines.append("colab_cli_runner.ensure_rclone_installed()")
     return "\n".join(lines) + "\n"
 
 
 def _build_remote_run_code(cfg):
-    cfg_json = json.dumps(cfg, ensure_ascii=False)
+    cfg_json = json.dumps(cfg, ensure_ascii=True)
     return (
         "import json, sys\n"
         "src_dir = '/content/Suba/notebook/src'\n"
@@ -385,6 +383,10 @@ def cmd_run(args, cli=None):
         "OUTPUT_720P": bool(args.output_720p),
         "MAX_EPISODES": int(args.max_episodes),
         "secrets_path": DEFAULT_REMOTE_SECRETS,
+        "drive_mode": drive_mode,
+        "rclone_remote": rclone_remote,
+        "rclone_subpath": rclone_subpath,
+        "rclone_conf": DEFAULT_REMOTE_RCLONE,
     }
 
     try:
@@ -419,7 +421,7 @@ def cmd_run(args, cli=None):
                     cli.exec_code(
                         session,
                         "import sys; sys.path.insert(0, '/content/Suba/notebook/src'); "
-                        "import colab_cli_runner; colab_cli_runner.unmount_drive_rclone()",
+                        "import colab_cli_runner; colab_cli_runner.cleanup_rclone_conf()",
                         timeout=30,
                         capture=True,
                     )
@@ -508,6 +510,12 @@ def build_parser():
 
 
 def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     parser = build_parser()
     args = parser.parse_args(argv)
     if not args.command:
@@ -533,7 +541,7 @@ def main(argv=None):
             cli.exec_code(
                 session,
                 "import sys; sys.path.insert(0, '/content/Suba/notebook/src'); "
-                "import colab_cli_runner; colab_cli_runner.unmount_drive_rclone()",
+                "import colab_cli_runner; colab_cli_runner.cleanup_rclone_conf()",
                 timeout=20,
                 capture=True,
             )

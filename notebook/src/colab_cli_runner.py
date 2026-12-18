@@ -119,92 +119,255 @@ def _is_mounted(mount_point):
     return False
 
 
-def mount_drive_rclone(
-    remote="gdrive",
-    drive_subpath="duanju",
-    mount_point=DEFAULT_MOUNT_POINT,
-    conf_path=DEFAULT_RCLONE_CONF,
-    wait_s=20.0,
-):
-    """Mount a specific Google Drive folder via rclone FUSE without browser prompts."""
-    if _is_mounted(mount_point):
-        print(f"[drive-rclone] sudah ter-mount di {mount_point}", flush=True)
-        return True
-
-    if not os.path.isfile(conf_path):
-        raise FileNotFoundError(f"Config rclone tidak ditemukan di {conf_path}")
-    try:
-        os.chmod(conf_path, 0o600)
-    except OSError:
-        pass
-
-    if not shutil.which("rclone"):
-        print("[drive-rclone] menginstall rclone di VM...", flush=True)
-        r = subprocess.run("apt-get -qq update && apt-get -qq install -y rclone fuse3", shell=True)
-        if r.returncode != 0 or not shutil.which("rclone"):
-            subprocess.run("curl -fsSL https://rclone.org/install.sh | bash", shell=True, check=True)
-    if not os.path.exists("/dev/fuse"):
-        subprocess.run("apt-get -qq update && apt-get -qq install -y fuse3 || apt-get -qq install -y fuse", shell=True, check=False)
-    if not os.path.exists("/dev/fuse"):
-        raise RuntimeError("/dev/fuse tidak tersedia di VM Colab — gunakan --drive-mode drivemount")
-
-    os.makedirs(mount_point, exist_ok=True)
-    sub = str(drive_subpath or "").strip("/")
-    remote_spec = f"{remote}:{sub}" if sub else f"{remote}:"
-    log_path = "/tmp/suba_rclone.log"
-    cmd = [
-        "rclone", "mount",
-        "--config", conf_path,
-        remote_spec,
-        mount_point,
-        "--vfs-cache-mode", "writes",
-        "--dir-cache-time", "30s",
-        "--vfs-cache-max-age", "10m",
-        "--allow-non-empty",
-        "--daemon",
-        "--log-file", log_path,
-        "--log-level", "NOTICE",
-    ]
-    res = subprocess.run(cmd, capture_output=True, text=True)
-    if res.returncode != 0:
-        raise RuntimeError(f"rclone mount gagal ({res.returncode}): {res.stderr or res.stdout}")
-
-    deadline = time.monotonic() + float(wait_s or 20.0)
-    while time.monotonic() < deadline:
-        if _is_mounted(mount_point):
+def ensure_rclone_installed():
+    """Ensure rclone binary is available on the Colab VM without installing fuse3."""
+    existing = shutil.which("rclone")
+    if existing:
+        return existing
+    print("[drive-rclone] menginstall rclone statis di VM...", flush=True)
+    zip_path = "/tmp/rclone.zip"
+    url = "https://downloads.rclone.org/rclone-current-linux-amd64.zip"
+    r = subprocess.run(["curl", "-fsSL", "-A", "Mozilla/5.0", "-o", zip_path, url], capture_output=True, text=True)
+    if r.returncode == 0 and os.path.isfile(zip_path):
+        try:
+            import zipfile
+            with zipfile.ZipFile(zip_path) as zf:
+                member = next(n for n in zf.namelist() if n.endswith("/rclone"))
+                with zf.open(member) as src, open("/usr/local/bin/rclone", "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+            os.chmod("/usr/local/bin/rclone", 0o755)
+            return "/usr/local/bin/rclone"
+        finally:
             try:
-                os.listdir(mount_point)
-                print(f"[drive-rclone] mount aktif: {remote_spec} -> {mount_point}", flush=True)
-                return True
+                os.remove(zip_path)
             except OSError:
                 pass
-        time.sleep(0.5)
-    tail = ""
-    if os.path.isfile(log_path):
+    subprocess.run("apt-get -qq update && apt-get -qq install -y rclone", shell=True, check=True)
+    return shutil.which("rclone") or "rclone"
+
+
+def cleanup_rclone_conf(conf_path=DEFAULT_RCLONE_CONF):
+    """Remove temporary rclone config from the Colab VM."""
+    if conf_path and os.path.exists(conf_path):
         try:
-            tail = open(log_path, encoding="utf-8", errors="replace").read()[-500:]
+            os.remove(conf_path)
         except OSError:
             pass
-    raise RuntimeError(f"rclone mount timeout menunggu {mount_point}. Log: {tail}")
 
 
 def unmount_drive_rclone(mount_point=DEFAULT_MOUNT_POINT, conf_path=DEFAULT_RCLONE_CONF):
-    """Flush VFS writes, unmount rclone, and delete temporary rclone config."""
+    """Backward-compatible cleanup: unmount only if mounted, and delete temp rclone config."""
     try:
-        subprocess.run(["sync"], check=False)
         if _is_mounted(mount_point):
+            subprocess.run(["sync"], check=False)
             r = subprocess.run(["fusermount", "-u", mount_point], capture_output=True, text=True)
             if r.returncode != 0:
                 subprocess.run(["umount", mount_point], capture_output=True, text=True)
-            deadline = time.monotonic() + 10.0
-            while time.monotonic() < deadline and _is_mounted(mount_point):
-                time.sleep(0.3)
     finally:
-        if conf_path and os.path.exists(conf_path):
-            try:
-                os.remove(conf_path)
-            except OSError:
-                pass
+        cleanup_rclone_conf(conf_path)
+
+
+def _rclone_base_spec(remote="gdrive", drive_subpath="duanju"):
+    sub = str(drive_subpath or "").strip("/")
+    return f"{remote}:{sub}" if sub else f"{remote}:"
+
+
+def _rclone_lsd(conf_path, remote_dir):
+    res = subprocess.run(
+        ["rclone", "lsd", "--config", conf_path, remote_dir],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        return []
+    names = []
+    for line in (res.stdout or "").splitlines():
+        parts = line.strip().split(None, 4)
+        if len(parts) == 5 and parts[4]:
+            names.append(parts[4])
+    return names
+
+
+def _rclone_move_dir(conf_path, src_remote, dst_remote):
+    if src_remote == dst_remote:
+        return
+    res = subprocess.run(
+        ["rclone", "moveto", "--config", conf_path, src_remote, dst_remote],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        subprocess.run(
+            ["rclone", "move", "--config", conf_path, "--delete-empty-src-dirs", src_remote, dst_remote],
+            check=True,
+        )
+
+
+def _rclone_copy_dir(conf_path, src, dst):
+    subprocess.run(
+        ["rclone", "copy", "--config", conf_path, "--transfers", "4", "--checkers", "8", src, dst],
+        check=True,
+    )
+
+
+def _rclone_discover_remote_series(conf_path, base_spec):
+    in_map = {}
+    for status in ("ON-PROGRESS", "WAITING", "DONE"):
+        for name in _rclone_lsd(conf_path, f"{base_spec}/input/{status}"):
+            in_map.setdefault(name, status)
+    out_map = {}
+    for status in ("ON-PROGRESS", "DONE"):
+        for name in _rclone_lsd(conf_path, f"{base_spec}/output/{status}"):
+            out_map.setdefault(name, status)
+    order_rank = {"ON-PROGRESS": 0, "WAITING": 1, "DONE": 2}
+    entries = [
+        {"name": name, "in_status": in_st, "out_status": out_map.get(name)}
+        for name, in_st in in_map.items()
+    ]
+    entries.sort(key=lambda e: (order_rank.get(e["in_status"], 9), e["name"].lower()))
+    return entries
+
+
+def _rclone_select_targets(remote_entries, selection, include_done=False):
+    if selection == "ALL":
+        return list(remote_entries)
+    if selection == "ALL_ACTIVE" or not selection:
+        return [
+            e for e in remote_entries
+            if e["in_status"] in ("ON-PROGRESS", "WAITING") or e.get("out_status") == "ON-PROGRESS"
+        ]
+    wanted = list(selection) if isinstance(selection, (list, tuple, set)) else [str(selection)]
+    by_exact = {e["name"]: e for e in remote_entries}
+    by_lower = {e["name"].lower(): e for e in remote_entries}
+    picked = []
+    seen = set()
+    for w in wanted:
+        e = by_exact.get(w) or by_lower.get(str(w).lower())
+        if e and e["name"] not in seen:
+            if include_done or e["in_status"] != "DONE":
+                picked.append(e)
+                seen.add(e["name"])
+    return picked
+
+
+def _ensure_local_duanju_dirs(local_root):
+    for sub in (
+        "input/WAITING", "input/ON-PROGRESS", "input/DONE",
+        "output/ON-PROGRESS", "output/DONE",
+    ):
+        os.makedirs(os.path.join(local_root, sub), exist_ok=True)
+
+
+def _rclone_pull_series(conf_path, base_spec, entry, local_root):
+    _ensure_local_duanju_dirs(local_root)
+    name = entry["name"]
+    in_st = entry["in_status"]
+    dst_in = os.path.join(local_root, "input", in_st, name)
+    print(f"[drive-sync] pull input/{in_st}/{name} ...", flush=True)
+    _rclone_copy_dir(conf_path, f"{base_spec}/input/{in_st}/{name}", dst_in)
+    out_st = entry.get("out_status")
+    if out_st:
+        dst_out = os.path.join(local_root, "output", out_st, name)
+        print(f"[drive-sync] pull output/{out_st}/{name} ...", flush=True)
+        _rclone_copy_dir(conf_path, f"{base_spec}/output/{out_st}/{name}", dst_out)
+
+
+def _read_source_folder_from_yaml(series_dir):
+    ctx_path = os.path.join(series_dir, "drama_context.yaml")
+    if not os.path.isfile(ctx_path):
+        return None
+    try:
+        with open(ctx_path, encoding="utf-8") as f:
+            for line in f:
+                s = line.strip()
+                if s.startswith("source_folder_name:"):
+                    val = s.split(":", 1)[1].strip()
+                    return _strip_quotes(val)
+    except OSError:
+        pass
+    return None
+
+
+def _find_local_series_state(local_root, expected_name=None):
+    in_cands = []
+    for st in ("ON-PROGRESS", "WAITING", "DONE"):
+        base = os.path.join(local_root, "input", st)
+        if os.path.isdir(base):
+            for name in sorted(os.listdir(base)):
+                if os.path.isdir(os.path.join(base, name)):
+                    in_cands.append((st, name))
+    out_cands = []
+    for st in ("ON-PROGRESS", "DONE"):
+        base = os.path.join(local_root, "output", st)
+        if os.path.isdir(base):
+            for name in sorted(os.listdir(base)):
+                if os.path.isdir(os.path.join(base, name)):
+                    out_cands.append((st, name))
+
+    def _pick(cands, check_yaml_root=None):
+        if not cands:
+            return None
+        if expected_name:
+            for st, nm in cands:
+                if nm == expected_name:
+                    return (st, nm)
+            if check_yaml_root:
+                for st, nm in cands:
+                    if _read_source_folder_from_yaml(os.path.join(local_root, check_yaml_root, st, nm)) == expected_name:
+                        return (st, nm)
+        if len(cands) == 1:
+            return cands[0]
+        return None
+
+    out_pair = _pick(out_cands, check_yaml_root="output")
+    in_pair = _pick(in_cands)
+    if in_pair is None and out_pair is not None:
+        in_pair = _pick([(st, nm) for st, nm in in_cands if nm == out_pair[1]])
+    return in_pair, out_pair
+
+
+def _rclone_push_series_state(conf_path, base_spec, state_rec, local_root):
+    in_pair, out_pair = _find_local_series_state(local_root, expected_name=state_rec.get("orig_name"))
+    if in_pair is not None:
+        cur_in_st, cur_in_nm = in_pair
+        if (cur_in_st, cur_in_nm) != state_rec.get("remote_in"):
+            old_st, old_nm = state_rec["remote_in"]
+            _rclone_move_dir(
+                conf_path,
+                f"{base_spec}/input/{old_st}/{old_nm}",
+                f"{base_spec}/input/{cur_in_st}/{cur_in_nm}",
+            )
+            state_rec["remote_in"] = (cur_in_st, cur_in_nm)
+    if out_pair is not None:
+        cur_out_st, cur_out_nm = out_pair
+        old_out = state_rec.get("remote_out")
+        if old_out is not None and (cur_out_st, cur_out_nm) != old_out:
+            _rclone_move_dir(
+                conf_path,
+                f"{base_spec}/output/{old_out[0]}/{old_out[1]}",
+                f"{base_spec}/output/{cur_out_st}/{cur_out_nm}",
+            )
+        local_out_dir = os.path.join(local_root, "output", cur_out_st, cur_out_nm)
+        _rclone_copy_dir(conf_path, local_out_dir, f"{base_spec}/output/{cur_out_st}/{cur_out_nm}")
+        state_rec["remote_out"] = (cur_out_st, cur_out_nm)
+    label = (out_pair or in_pair or (None, state_rec.get("orig_name")))[1]
+    in_lbl = in_pair[0] if in_pair else "-"
+    out_lbl = out_pair[0] if out_pair else "-"
+    print(f"[drive-sync] pushed {label} (in={in_lbl}, out={out_lbl})", flush=True)
+    return in_pair, out_pair
+
+
+def _clear_local_series_dirs(local_root, in_pair=None, out_pair=None):
+    if in_pair:
+        shutil.rmtree(os.path.join(local_root, "input", in_pair[0], in_pair[1]), ignore_errors=True)
+    if out_pair:
+        shutil.rmtree(os.path.join(local_root, "output", out_pair[0], out_pair[1]), ignore_errors=True)
+
+
+def _wipe_local_duanju_staging(local_root):
+    if os.path.isdir(local_root):
+        shutil.rmtree(local_root, ignore_errors=True)
+    _ensure_local_duanju_dirs(local_root)
 
 
 def _fmt_eta(sec):
@@ -262,6 +425,165 @@ def make_cli_progress_printer(interval_s=3.0):
     return _progress_cb, _status_cb
 
 
+def _init_colab_ns(cfg, repo_dir, src_dir):
+    import nb_runtime
+    ns = {"__name__": "__main__"}
+    for key in ("BLUR_MODE", "TRANSLATE_PROVIDER", "OUTPUT_720P", "MAX_EPISODES", "DUANJU_ROOT", "EPISODES_DIR", "BASE_OUT_DIR"):
+        if key in cfg and cfg[key] is not None:
+            ns[key] = cfg[key]
+    ns["AUTO_SYNC_SERIES"] = True
+    nb_runtime.run_config(ns, profile="colab", repo_dir=repo_dir, src_dir=src_dir, shared_dir=os.path.join(src_dir, "shared"))
+    nb_runtime._exec_shared_once(ns, "batch_runner.py", shared_dir=os.path.join(src_dir, "shared"))
+    return ns
+
+
+def _upload_batch_summary_if_present(conf_path, base_spec, local_root):
+    sum_path = os.path.join(local_root, "output", "batch_summary_latest.json")
+    if os.path.isfile(sum_path):
+        subprocess.run(
+            ["rclone", "copyto", "--config", conf_path, sum_path, f"{base_spec}/output/batch_summary_latest.json"],
+            check=False,
+        )
+
+
+def _run_remote_batch_rclone(cfg, repo_dir, src_dir):
+    conf_path = cfg.get("rclone_conf") or DEFAULT_RCLONE_CONF
+    if not os.path.isfile(conf_path):
+        raise FileNotFoundError(f"Config rclone tidak ditemukan di {conf_path}")
+    ensure_rclone_installed()
+    base_spec = _rclone_base_spec(cfg.get("rclone_remote", "gdrive"), cfg.get("rclone_subpath", "duanju"))
+    local_root = cfg.get("DUANJU_ROOT") or DEFAULT_MOUNT_POINT
+    _wipe_local_duanju_staging(local_root)
+
+    remote_entries = _rclone_discover_remote_series(conf_path, base_spec)
+    selection = cfg.get("selection", "ALL_ACTIVE")
+    include_done = bool(cfg.get("include_done", False))
+    targets = _rclone_select_targets(remote_entries, selection, include_done=include_done)
+    if not targets:
+        print(f"[drive-sync] Tidak ada series cocok untuk selection={selection!r}.", flush=True)
+        return {"order": cfg.get("order", "series_first"), "stages": cfg.get("stages") or [], "series": [], "elapsed_s": 0.0}
+
+    order = cfg.get("order", "series_first")
+    stages = cfg.get("stages")
+    auto_retry = bool(cfg.get("auto_retry", True))
+    clean_local = bool(cfg.get("clean_local", True))
+    progress_cb, raw_status_cb = make_cli_progress_printer(interval_s=float(cfg.get("progress_interval_s", 3.0)))
+
+    if order == "stage_first":
+        state_recs = []
+        for entry in targets:
+            _rclone_pull_series(conf_path, base_spec, entry, local_root)
+            state_recs.append({
+                "orig_name": entry["name"],
+                "remote_in": (entry["in_status"], entry["name"]),
+                "remote_out": (entry["out_status"], entry["name"]) if entry.get("out_status") else None,
+            })
+        ns = _init_colab_ns(cfg, repo_dir, src_dir)
+        rec_by_orig = {r["orig_name"]: r for r in state_recs}
+        last_seen = {}
+
+        def _stage_status_cb(info):
+            raw_status_cb(info)
+            s_name = info.get("series") or ""
+            stg = info.get("stage") or ""
+            if s_name and stg and last_seen.get(s_name) != stg:
+                prev_stg = last_seen.get(s_name)
+                last_seen[s_name] = stg
+                if prev_stg:
+                    rec = rec_by_orig.get(s_name) or next((r for r in state_recs if r.get("cur_name") == s_name), None)
+                    if rec:
+                        try:
+                            _, out_p = _rclone_push_series_state(conf_path, base_spec, rec, local_root)
+                            if out_p:
+                                rec["cur_name"] = out_p[1]
+                        except Exception as ex:
+                            print(f"[drive-sync] PERINGATAN checkpoint {s_name}: {ex}", flush=True)
+
+        try:
+            return ns["run_batch_pipeline"](
+                ns,
+                selection=[e["name"] for e in targets],
+                order=order,
+                stages=stages,
+                auto_retry=auto_retry,
+                clean_local=clean_local,
+                include_done=include_done,
+                progress_cb=progress_cb,
+                status_cb=_stage_status_cb,
+            )
+        finally:
+            for rec in state_recs:
+                try:
+                    in_p, out_p = _rclone_push_series_state(conf_path, base_spec, rec, local_root)
+                    _clear_local_series_dirs(local_root, in_p, out_p)
+                except Exception as ex:
+                    print(f"[drive-sync] PERINGATAN final push {rec.get('orig_name')}: {ex}", flush=True)
+            _upload_batch_summary_if_present(conf_path, base_spec, local_root)
+
+    # series_first: pull & process one series at a time to minimize Colab SSD usage
+    t0 = time.monotonic()
+    combined_series = []
+    combined_warnings = []
+    last_stages = stages or []
+    for idx, entry in enumerate(targets, 1):
+        _wipe_local_duanju_staging(local_root)
+        _rclone_pull_series(conf_path, base_spec, entry, local_root)
+        ns = _init_colab_ns(cfg, repo_dir, src_dir)
+        state_rec = {
+            "orig_name": entry["name"],
+            "remote_in": (entry["in_status"], entry["name"]),
+            "remote_out": (entry["out_status"], entry["name"]) if entry.get("out_status") else None,
+        }
+        last_stg = {"v": ""}
+
+        def _series_status_cb(info):
+            patched = dict(info)
+            patched["series_idx"] = idx
+            patched["series_total"] = len(targets)
+            raw_status_cb(patched)
+            stg = info.get("stage") or ""
+            if stg and stg != last_stg["v"]:
+                prev = last_stg["v"]
+                last_stg["v"] = stg
+                if prev:
+                    try:
+                        _rclone_push_series_state(conf_path, base_spec, state_rec, local_root)
+                    except Exception as ex:
+                        print(f"[drive-sync] PERINGATAN checkpoint {entry['name']}: {ex}", flush=True)
+
+        try:
+            sub_res = ns["run_batch_pipeline"](
+                ns,
+                selection=[entry["name"]],
+                order="series_first",
+                stages=stages,
+                auto_retry=auto_retry,
+                clean_local=clean_local,
+                include_done=include_done,
+                progress_cb=progress_cb,
+                status_cb=_series_status_cb,
+            )
+            combined_series.extend(sub_res.get("series") or [])
+            combined_warnings.extend(sub_res.get("warnings") or [])
+            if sub_res.get("stages"):
+                last_stages = sub_res["stages"]
+        finally:
+            try:
+                in_p, out_p = _rclone_push_series_state(conf_path, base_spec, state_rec, local_root)
+                _clear_local_series_dirs(local_root, in_p, out_p)
+            except Exception as ex:
+                print(f"[drive-sync] PERINGATAN final push {entry['name']}: {ex}", flush=True)
+            _upload_batch_summary_if_present(conf_path, base_spec, local_root)
+
+    return {
+        "order": order,
+        "stages": last_stages,
+        "series": combined_series,
+        "warnings": combined_warnings,
+        "elapsed_s": time.monotonic() - t0,
+    }
+
+
 def run_remote_batch(cfg):
     """Execute Suba Batch Mode inside the remote Colab VM."""
     secrets_path = cfg.get("secrets_path", DEFAULT_SECRETS_PATH)
@@ -273,17 +595,11 @@ def run_remote_batch(cfg):
     src_dir = os.path.join(repo_dir, "notebook", "src")
     if src_dir not in sys.path:
         sys.path.insert(0, src_dir)
-    import nb_runtime
 
-    ns = {"__name__": "__main__"}
-    for key in ("BLUR_MODE", "TRANSLATE_PROVIDER", "OUTPUT_720P", "MAX_EPISODES", "DUANJU_ROOT", "EPISODES_DIR", "BASE_OUT_DIR"):
-        if key in cfg and cfg[key] is not None:
-            ns[key] = cfg[key]
-    ns["AUTO_SYNC_SERIES"] = True
+    if cfg.get("drive_mode") == "rclone":
+        return _run_remote_batch_rclone(cfg, repo_dir, src_dir)
 
-    nb_runtime.run_config(ns, profile="colab", repo_dir=repo_dir, src_dir=src_dir, shared_dir=os.path.join(src_dir, "shared"))
-    nb_runtime._exec_shared_once(ns, "batch_runner.py", shared_dir=os.path.join(src_dir, "shared"))
-
+    ns = _init_colab_ns(cfg, repo_dir, src_dir)
     progress_cb, status_cb = make_cli_progress_printer(interval_s=float(cfg.get("progress_interval_s", 3.0)))
     summary = ns["run_batch_pipeline"](
         ns,
