@@ -8,6 +8,7 @@ MULTI_SUBTITLE = False
 AUTO_DRAMA_CONTEXT = True
 TRANSLATE_PROVIDER = "auto"  # pilihan: "auto" (gemini -> cloudflare), "gemini", "cloudflare" (atau "llama")
 TIPROUTER_ENABLED = False
+ENABLE_FUNASR_VERIFY = True
 DUANJU_ROOT = "/content/drive/MyDrive/duanju"
 EPISODES_DIR = "/content/drive/MyDrive/duanju/input"
 BASE_OUT_DIR = "/content/drive/MyDrive/duanju/output"
@@ -179,7 +180,7 @@ _TEMPLATE_DEFAULTS = {
     "TRACK_FUZZY_MIN": 0.85,
     "WHISPER_ENABLED": False,
     "PARALLEL_OCR_WHISPER": False,
-    "ENABLE_FUNASR_VERIFY": False,
+    "ENABLE_FUNASR_VERIFY": True,
     "AUTO_PROBE_ROI": True,
     "AUTO_GLOSSARY": True,
     "AUTO_SYNC_SERIES": True,

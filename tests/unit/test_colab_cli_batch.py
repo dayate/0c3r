@@ -416,4 +416,17 @@ def test_linux_remote_list_and_pick_fallback(tmp_path, capsys, monkeypatch):
     assert picked == ["Drama Satu"]
 
 
+def test_colab_batch_no_asr_flag_in_dry_run(tmp_path, capsys, monkeypatch):
+    env_p = tmp_path / ".env.colab"
+    env_p.write_text("GEMINI_API_KEY=k1\n", encoding="utf-8")
+    rc_dry_default = colab_batch.main(["run", "--env-file", str(env_p), "--drive-mode", "drivemount", "--dry-run"])
+    assert rc_dry_default == 0
+    assert json.loads(capsys.readouterr().out)["enable_asr"] is True
+
+    rc_dry_no_asr = colab_batch.main(["run", "--env-file", str(env_p), "--drive-mode", "drivemount", "--no-asr", "--dry-run"])
+    assert rc_dry_no_asr == 0
+    assert json.loads(capsys.readouterr().out)["enable_asr"] is False
+
+
+
 

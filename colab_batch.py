@@ -364,7 +364,7 @@ def _write_temp_secrets_file(secrets_dict):
     return tmp_path
 
 
-def _build_bootstrap_code(branch, drive_mode, rclone_remote, rclone_subpath):
+def _build_bootstrap_code(branch, drive_mode, rclone_remote, rclone_subpath, enable_asr=True):
     lines = [
         "import os, subprocess, sys",
         f"REPO_DIR = '/content/Suba'",
@@ -377,7 +377,7 @@ def _build_bootstrap_code(branch, drive_mode, rclone_remote, rclone_subpath):
         "src_dir = os.path.join(REPO_DIR, 'notebook', 'src')",
         "if src_dir not in sys.path: sys.path.insert(0, src_dir)",
         "import colab_cli_runner",
-        f"colab_cli_runner.ensure_runtime_deps(repo_dir=REPO_DIR, branch=BRANCH)",
+        f"colab_cli_runner.ensure_runtime_deps(repo_dir=REPO_DIR, branch=BRANCH, enable_asr={bool(enable_asr)!r})",
     ]
     return "\n".join(lines) + "\n"
 
@@ -451,6 +451,7 @@ def cmd_run(args, cli=None):
         "stages": stages or ["calibrate", "ocr", "translate", "render", "merge_srt", "merge_vid"],
         "auto_retry": not args.no_retry,
         "clean_local": not args.no_clean_local,
+        "enable_asr": not args.no_asr,
         "provider": args.provider,
         "blur_mode": args.blur_mode,
         "output_720p": bool(args.output_720p),
@@ -474,6 +475,7 @@ def cmd_run(args, cli=None):
         "BLUR_MODE": args.blur_mode,
         "OUTPUT_720P": bool(args.output_720p),
         "MAX_EPISODES": int(args.max_episodes),
+        "ENABLE_FUNASR_VERIFY": not args.no_asr,
         "secrets_path": DEFAULT_REMOTE_SECRETS,
         "drive_mode": drive_mode,
         "rclone_remote": rclone_remote,
@@ -492,7 +494,7 @@ def cmd_run(args, cli=None):
 
         cli.exec_code(
             session,
-            _build_bootstrap_code(branch, drive_mode, rclone_remote, rclone_subpath),
+            _build_bootstrap_code(branch, drive_mode, rclone_remote, rclone_subpath, enable_asr=(not args.no_asr)),
             timeout=0,
         )
         if drive_mode == "drivemount":
@@ -565,6 +567,7 @@ def build_parser():
     p_run.add_argument("--stages", default=None, help="Subset stage dipisah koma (mis. ocr,translate,render)")
     p_run.add_argument("--no-retry", action="store_true", help="Matikan auto-retry 1x sebelum merge")
     p_run.add_argument("--no-clean-local", action="store_true", help="Jangan hapus cache lokal setelah render")
+    p_run.add_argument("--no-asr", action="store_true", help="Matikan FunASR paraformer-zh (mode OCR murni)")
     p_run.add_argument("--provider", choices=("auto", "gemini", "cloudflare"), default="auto")
     p_run.add_argument("--blur-mode", choices=("none", "static", "dynamic"), default="none")
     p_run.add_argument("--720p", dest="output_720p", action="store_true", help="Downscale output ke 720p")

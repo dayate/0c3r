@@ -622,33 +622,63 @@ if globals().get("WHISPER_ENABLED", False):
 elif globals().get("ENABLE_FUNASR_VERIFY", False):
     _n_fa_proc = 0
     _n_fa_skip = 0
+    _tot_ver = 0
+    _tot_gap = 0
     _t_fa0 = time.time()
-    _fa_bar = tqdm(videos, desc="[funasr]", total=len(videos), mininterval=1.0)
-    for vid_path in _fa_bar:
-        stem = os.path.splitext(os.path.basename(vid_path))[0]
-        ep_json = os.path.join(PER_EP_DIR, f"{stem}_ocr.json")
-        if not os.path.exists(ep_json):
-            _n_fa_skip += 1
-            continue
-        with open(ep_json, encoding="utf-8") as f:
-            payload = json.load(f)
-        if payload.get("funasr_applied"):
-            _n_fa_skip += 1
-            continue
-        dur = float(payload.get("duration") or probe(vid_path)[0])
-        new_segs, _fastats = verify_episode_funasr(
-            resolve_video_path(vid_path),
-            payload.get("segments", []),
-            dur,
-            drama_context=globals().get("DRAMA_CONTEXT"),
-            log_fn=dlog,
+    _funasr_ready = True
+    try:
+        _get_funasr_model()
+    except Exception as _fa_err:
+        _funasr_ready = False
+        _msg = f"[funasr] PERINGATAN: gagal memuat FunASR ({_fa_err}) — lanjut mode OCR murni"
+        dlog(_msg)
+        print(_msg, flush=True)
+
+    if _funasr_ready:
+        _fa_ver = globals().get("FUNASR_VERSION", "paraformer-zh-v2")
+        _fa_bar = tqdm(videos, desc="[funasr]", total=len(videos), mininterval=1.0)
+        for vid_path in _fa_bar:
+            stem = os.path.splitext(os.path.basename(vid_path))[0]
+            ep_json = os.path.join(PER_EP_DIR, f"{stem}_ocr.json")
+            if not os.path.exists(ep_json):
+                _n_fa_skip += 1
+                continue
+            with open(ep_json, encoding="utf-8") as f:
+                payload = json.load(f)
+            if payload.get("funasr_applied") and payload.get("funasr_version") == _fa_ver:
+                _n_fa_skip += 1
+                continue
+            dur = float(payload.get("duration") or probe(vid_path)[0])
+            try:
+                new_segs, _fastats = verify_episode_funasr(
+                    resolve_video_path(vid_path),
+                    payload.get("segments", []),
+                    dur,
+                    drama_context=globals().get("DRAMA_CONTEXT"),
+                    log_fn=dlog,
+                )
+            except Exception as _ep_err:
+                _wmsg = f"[funasr] {stem}: gagal ({_ep_err}), lanjut OCR apa adanya"
+                dlog(_wmsg)
+                print(_wmsg, flush=True)
+                _n_fa_skip += 1
+                continue
+            payload["segments"] = new_segs
+            payload["funasr_applied"] = True
+            payload["funasr_version"] = _fa_ver
+            write_json_atomic(ep_json, payload)
+            write_srt(new_segs, os.path.join(PER_EP_DIR, f"{stem}_zh.srt"), "text_zh")
+            _tot_ver += int((_fastats or {}).get("verified", 0))
+            _tot_gap += int((_fastats or {}).get("filled_gaps", 0))
+            _n_fa_proc += 1
+        _dt_fa = time.time() - _t_fa0
+        if isinstance(globals().get("STAGE_TIMES"), dict):
+            STAGE_TIMES["whisper"] = float(STAGE_TIMES.get("whisper", 0.0)) + _dt_fa
+        print(
+            f"[funasr] selesai: {_n_fa_proc} diverifikasi (koreksi={_tot_ver}, celah={_tot_gap}), "
+            f"{_n_fa_skip} dilewati, {_dt_fa:.1f} dtk",
+            flush=True,
         )
-        payload["segments"] = new_segs
-        payload["funasr_applied"] = True
-        write_json_atomic(ep_json, payload)
-        write_srt(new_segs, os.path.join(PER_EP_DIR, f"{stem}_zh.srt"), "text_zh")
-        _n_fa_proc += 1
-    print(f"[funasr] selesai: {_n_fa_proc} diverifikasi, {_n_fa_skip} dilewati, {time.time() - _t_fa0:.1f} dtk", flush=True)
 else:
     dlog("[whisper] dilewati (V3 pure OCR: WHISPER_ENABLED=False, ENABLE_FUNASR_VERIFY=False)")
     print("[whisper] dilewati (mode V3 OCR murni)", flush=True)

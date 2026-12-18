@@ -2,7 +2,18 @@ import os
 import re
 import subprocess
 
+FUNASR_VERSION = "paraformer-zh-v2"
+
 _CJK_FUNASR_RE = re.compile(r"[\u4e00-\u9fff]")
+_PUNCT_SPLIT_RE = re.compile(r"[。！？；，、…]")
+_EDGE_PUNCT_RE = re.compile(r"^[\s，。！？；：、…,.!?;:\"'“”‘’（）()【】\[\]—\-]+|[\s，。！？；：、…,.!?;:\"'“”‘’（）()【】\[\]—\-]+$")
+_COMMON_SINGLE_DIALOG = frozenset({
+    "对", "好", "行", "是", "不", "滚", "走", "来", "快", "慢",
+    "别", "等", "救", "停", "看", "听", "吃", "喝", "睡", "醒",
+    "懂", "会", "能", "要", "敢", "怕", "爱", "恨", "死", "活",
+    "错", "假", "真", "谁", "啥", "哪", "这", "那", "我", "你",
+    "他", "她",
+})
 _FUNASR_MODEL = None
 
 
@@ -16,10 +27,19 @@ def _get_funasr_model():
     global _FUNASR_MODEL
     if _FUNASR_MODEL is None:
         from funasr import AutoModel
+        device = "cpu"
+        try:
+            import torch
+            if torch.cuda.is_available():
+                device = "cuda:0"
+        except Exception:
+            pass
         _FUNASR_MODEL = AutoModel(
             model="paraformer-zh",
             vad_model="fsmn-vad",
             punc_model="ct-punc",
+            device=device,
+            disable_update=True,
         )
     return _FUNASR_MODEL
 
@@ -36,7 +56,152 @@ def _extract_wav_16k(vid_path, wav_path):
     return wav_path
 
 
-def _parse_funasr_result(res):
+def _clean_asr_text(txt):
+    s = re.sub(r"\s+", " ", str(txt or "")).strip()
+    return _EDGE_PUNCT_RE.sub("", s).strip()
+
+
+def _cjk_count(txt):
+    return len(_CJK_FUNASR_RE.findall(str(txt or "")))
+
+
+def _is_valid_asr_segment(txt, dur_s):
+    if float(dur_s or 0.0) < 0.35:
+        return False
+    cleaned = _clean_asr_text(txt)
+    if not cleaned:
+        return False
+    n_cjk = _cjk_count(cleaned)
+    if n_cjk >= 2:
+        return True
+    if n_cjk == 1 and cleaned in _COMMON_SINGLE_DIALOG:
+        return True
+    return False
+
+
+def _split_long_sentence(text, start_s, end_s, max_chars=18):
+    """Split a long sentence without per-token timestamps using punctuation and proportional time."""
+    raw = str(text or "").strip()
+    if not raw or end_s <= start_s:
+        return []
+    if _cjk_count(raw) <= max_chars:
+        cleaned = _clean_asr_text(raw)
+        return [{"start": round(start_s, 3), "end": round(end_s, 3), "text": cleaned}] if cleaned else []
+
+    # First split on sentence/clause punctuation while keeping pieces non-empty
+    clauses = []
+    cur = []
+    for ch in raw:
+        cur.append(ch)
+        if _PUNCT_SPLIT_RE.match(ch):
+            piece = _clean_asr_text("".join(cur))
+            if piece:
+                clauses.append(piece)
+            cur = []
+    if cur:
+        piece = _clean_asr_text("".join(cur))
+        if piece:
+            clauses.append(piece)
+    if not clauses:
+        return []
+
+    # Merge tiny adjacent clauses up to max_chars, and hard-wrap any clause > max_chars
+    packed = []
+    buf = ""
+    for cl in clauses:
+        if buf and (_cjk_count(buf) + _cjk_count(cl)) <= max_chars:
+            buf = f"{buf} {cl}"
+        else:
+            if buf:
+                packed.append(buf)
+            if _cjk_count(cl) > max_chars:
+                sub = []
+                for ch in cl:
+                    sub.append(ch)
+                    if _cjk_count("".join(sub)) >= max_chars:
+                        packed.append("".join(sub).strip())
+                        sub = []
+                buf = "".join(sub).strip()
+            else:
+                buf = cl
+    if buf:
+        packed.append(buf)
+
+    weights = [max(1, len(p)) for p in packed]
+    total_w = float(sum(weights))
+    span = float(end_s - start_s)
+    out = []
+    t_cur = float(start_s)
+    for idx, (p, w) in enumerate(zip(packed, weights)):
+        t_next = float(end_s) if idx == len(packed) - 1 else t_cur + span * (w / total_w)
+        out.append({"start": round(t_cur, 3), "end": round(t_next, 3), "text": p})
+        t_cur = t_next
+    return out
+
+
+def _split_timed_tokens(text, timestamps, max_chars=18, pause_split_s=0.6):
+    """Split text + FunASR millisecond timestamps into short readable segments."""
+    raw = str(text or "").strip()
+    if not raw or not timestamps:
+        return []
+
+    # Map non-whitespace/non-punctuation characters to token [start_ms, end_ms]
+    tokens = []
+    for ch in raw:
+        if ch.isspace() or _PUNCT_SPLIT_RE.match(ch):
+            if tokens and _PUNCT_SPLIT_RE.match(ch):
+                tokens[-1]["punct_after"] = True
+            continue
+        tokens.append({"ch": ch, "punct_after": False})
+
+    if not tokens:
+        return []
+    n_pair = min(len(tokens), len(timestamps))
+    pairs = []
+    for i in range(n_pair):
+        ts = timestamps[i]
+        if not isinstance(ts, (list, tuple)) or len(ts) < 2:
+            continue
+        st_s = float(ts[0]) / 1000.0
+        en_s = float(ts[1]) / 1000.0
+        pairs.append((tokens[i]["ch"], st_s, en_s, tokens[i]["punct_after"]))
+    if not pairs:
+        return []
+
+    out = []
+    buf_chars = []
+    seg_start = pairs[0][1]
+    prev_end = pairs[0][2]
+
+    for idx, (ch, st_s, en_s, punct_after) in enumerate(pairs):
+        if buf_chars and (st_s - prev_end) >= float(pause_split_s):
+            txt = _clean_asr_text("".join(buf_chars))
+            if txt:
+                out.append({"start": round(seg_start, 3), "end": round(prev_end, 3), "text": txt})
+            buf_chars = []
+            seg_start = st_s
+
+        if not buf_chars:
+            seg_start = st_s
+        buf_chars.append(ch)
+        prev_end = max(prev_end, en_s)
+
+        if punct_after or _cjk_count("".join(buf_chars)) >= int(max_chars):
+            txt = _clean_asr_text("".join(buf_chars))
+            if txt:
+                out.append({"start": round(seg_start, 3), "end": round(prev_end, 3), "text": txt})
+            buf_chars = []
+            if idx + 1 < len(pairs):
+                seg_start = pairs[idx + 1][1]
+
+    if buf_chars:
+        txt = _clean_asr_text("".join(buf_chars))
+        if txt:
+            out.append({"start": round(seg_start, 3), "end": round(prev_end, 3), "text": txt})
+    return out
+
+
+def _parse_funasr_result(res, max_chars=18, pause_split_s=0.6):
     segs = []
     items = res if isinstance(res, list) else [res]
     for item in items:
@@ -51,23 +216,29 @@ def _parse_funasr_result(res):
                 st_txt = str(s.get("text") or "").strip()
                 if not st_txt:
                     continue
-                segs.append({
-                    "start": round(float(s.get("start", 0.0)) / 1000.0, 3),
-                    "end": round(float(s.get("end", 0.0)) / 1000.0, 3),
-                    "text": st_txt,
-                })
+                s_ts = s.get("timestamp") or []
+                if s_ts and len(s_ts) >= 2 and _cjk_count(st_txt) > int(max_chars):
+                    segs.extend(_split_timed_tokens(st_txt, s_ts, max_chars=max_chars, pause_split_s=pause_split_s))
+                else:
+                    st_s = float(s.get("start", 0.0)) / 1000.0
+                    en_s = float(s.get("end", 0.0)) / 1000.0
+                    segs.extend(_split_long_sentence(st_txt, st_s, en_s, max_chars=max_chars))
             continue
         ts = item.get("timestamp") or []
         if ts and isinstance(ts[0], (list, tuple)) and len(ts[0]) >= 2:
-            st = round(float(ts[0][0]) / 1000.0, 3)
-            en = round(float(ts[-1][1]) / 1000.0, 3)
-            segs.append({"start": st, "end": en, "text": text})
+            if len(ts) > 1:
+                segs.extend(_split_timed_tokens(text, ts, max_chars=max_chars, pause_split_s=pause_split_s))
+            else:
+                st = float(ts[0][0]) / 1000.0
+                en = float(ts[-1][1]) / 1000.0
+                segs.extend(_split_long_sentence(text, st, en, max_chars=max_chars))
     return segs
 
 
 def verify_episode_funasr(vid_path, segs, dur, drama_context=None,
                           conf_thresh=0.75, gap_thresh=1.0,
-                          asr_fn=None, wav_dir=None, log_fn=None):
+                          asr_fn=None, wav_dir=None, log_fn=None,
+                          max_chars=18):
     _log = log_fn or globals().get("dlog") or (lambda _m: None)
     hotwords = build_funasr_hotwords(drama_context)
 
@@ -77,10 +248,21 @@ def verify_episode_funasr(vid_path, segs, dur, drama_context=None,
         stem = os.path.splitext(os.path.basename(vid_path))[0]
         base_dir = wav_dir or (globals().get("scratch_dir")("audio") if callable(globals().get("scratch_dir")) else os.path.dirname(vid_path))
         wav_path = os.path.join(base_dir, f"{stem}_funasr.wav")
+        created_wav = not os.path.exists(wav_path)
         _extract_wav_16k(vid_path, wav_path)
-        model = _get_funasr_model()
-        res = model.generate(input=wav_path, hotword=hotwords)
-        asr_segs = _parse_funasr_result(res)
+        try:
+            model = _get_funasr_model()
+            try:
+                res = model.generate(input=wav_path, batch_size_s=300, hotword=hotwords, sentence_timestamp=True)
+            except TypeError:
+                res = model.generate(input=wav_path, batch_size_s=300, hotword=hotwords)
+            asr_segs = _parse_funasr_result(res, max_chars=max_chars)
+        finally:
+            if created_wav and os.path.exists(wav_path):
+                try:
+                    os.remove(wav_path)
+                except OSError:
+                    pass
 
     if not asr_segs:
         return list(segs), {"verified": 0, "filled_gaps": 0}
@@ -94,13 +276,24 @@ def verify_episode_funasr(vid_path, segs, dur, drama_context=None,
         if conf >= float(conf_thresh):
             continue
         s0, s1 = float(s.get("start", 0.0)), float(s.get("end", 0.0))
+        ocr_dur = max(0.2, s1 - s0)
         ov = [a for a in asr_segs if min(s1, float(a["end"])) - max(s0, float(a["start"])) > 0.1]
-        if ov:
-            cand = " ".join(str(a["text"]).strip() for a in ov if str(a.get("text") or "").strip())
-            if cand and _CJK_FUNASR_RE.search(cand) and cand != s.get("text_zh"):
-                s["text_zh"] = cand
-                s["source"] = "funasr-verify"
-                verified += 1
+        if not ov:
+            continue
+        ov_total = sum(min(s1, float(a["end"])) - max(s0, float(a["start"])) for a in ov)
+        if ov_total < 0.45 * ocr_dur:
+            continue
+        cand = " ".join(_clean_asr_text(a.get("text")) for a in ov if _clean_asr_text(a.get("text")))
+        if not cand or not _CJK_FUNASR_RE.search(cand):
+            continue
+        ocr_cjk = _cjk_count(s.get("text_zh"))
+        cand_cjk = _cjk_count(cand)
+        if ocr_cjk > 0 and not (0.4 <= (cand_cjk / float(ocr_cjk)) <= 2.5):
+            continue
+        if cand != s.get("text_zh"):
+            s["text_zh"] = cand
+            s["source"] = "funasr-verify"
+            verified += 1
 
     dialog_segs = sorted(
         [s for s in out if (s.get("track") or "dialog") == "dialog"],
@@ -117,26 +310,33 @@ def verify_episode_funasr(vid_path, segs, dur, drama_context=None,
         gaps.append((cur, float(dur)))
 
     for g0, g1 in gaps:
+        left_bound = g0 + 0.04 if g0 > 0.0 else g0
+        right_bound = g1 - 0.04 if (float(dur or 0.0) <= 0.0 or g1 < float(dur)) else g1
+        if right_bound - left_bound < 0.35:
+            continue
         for a in asr_segs:
             a0, a1 = float(a["start"]), float(a["end"])
-            txt = str(a.get("text") or "").strip()
-            if not txt or not _CJK_FUNASR_RE.search(txt):
+            ov_start = max(left_bound, a0)
+            ov_end = min(right_bound, a1)
+            txt = _clean_asr_text(a.get("text"))
+            if not _is_valid_asr_segment(txt, ov_end - ov_start):
                 continue
-            ov_start = max(g0, a0)
-            ov_end = min(g1, a1)
-            if ov_end - ov_start >= 0.35:
-                out.append({
-                    "start": round(ov_start, 3),
-                    "end": round(ov_end, 3),
-                    "text_zh": txt,
-                    "bbox": None,
-                    "track": "dialog",
-                    "source": "funasr-gap",
-                })
-                filled_gaps += 1
+            out.append({
+                "start": round(ov_start, 3),
+                "end": round(ov_end, 3),
+                "text_zh": txt,
+                "bbox": None,
+                "track": "dialog",
+                "source": "funasr-gap",
+            })
+            filled_gaps += 1
 
     out.sort(key=lambda x: (float(x.get("start", 0.0)), float(x.get("end", 0.0))))
+    for i in range(len(out) - 1):
+        if float(out[i]["end"]) > float(out[i + 1]["start"]) - 0.04:
+            new_end = round(float(out[i + 1]["start"]) - 0.04, 3)
+            if new_end > float(out[i]["start"]):
+                out[i]["end"] = new_end
     if verified or filled_gaps:
         _log(f"[funasr] verifikasi={verified}, isi_celah={filled_gaps}")
     return out, {"verified": verified, "filled_gaps": filled_gaps}
-

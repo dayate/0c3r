@@ -57,6 +57,7 @@ profiles:
     upscale: 1
     text_gate: false
     whisper_enabled: false
+    enable_funasr_verify: true
     parallel_ocr_whisper: false
     ocr_workers: 1
     ocr_hwaccel: true
@@ -78,6 +79,7 @@ profiles:
     upscale: 1
     text_gate: false
     whisper_enabled: false
+    enable_funasr_verify: true
     parallel_ocr_whisper: false
     ocr_workers: 2
     ocr_hwaccel: true

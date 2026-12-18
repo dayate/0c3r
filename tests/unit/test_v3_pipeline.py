@@ -276,6 +276,68 @@ def test_v3_funasr_verify_and_preflight_no_ctranslate2(tmp_path):
     assert "ctranslate2" not in (SRC / "cell_02_preflight.py").read_text(encoding="utf-8")
 
 
+def test_funasr_splitting_guards_and_graceful_fallback(tmp_path):
+    from shared.funasr_verify import _parse_funasr_result
+
+    # 1. Token timestamps without sentence_info split on punctuation & pause >= 0.6s
+    txt = "你好世界，这是测试！下一句"
+    # 11 non-punct chars: 你好世界 这是测试 下一句
+    ts = [
+        [0, 200], [200, 400], [400, 600], [600, 800],  # 你好世界，
+        [900, 1100], [1100, 1300], [1300, 1500], [1500, 1700],  # 这是测试！
+        [2500, 2700], [2700, 2900], [2900, 3100],  # 下一句 (pause 0.8s)
+    ]
+    parsed = _parse_funasr_result([{"text": txt, "timestamp": ts}], max_chars=18)
+    assert [p["text"] for p in parsed] == ["你好世界", "这是测试", "下一句"]
+    assert parsed[0]["start"] == 0.0 and parsed[0]["end"] == 0.8
+
+    # 2. Long sentence_info without token timestamps splits <= max_chars
+    long_sent = "这是一个非常非常长的句子需要按照标点符号切分成适合竖屏阅读的短字幕"
+    parsed_long = _parse_funasr_result(
+        [{"text": long_sent, "sentence_info": [{"start": 0, "end": 6000, "text": long_sent}]}],
+        max_chars=18,
+    )
+    assert len(parsed_long) >= 2
+    assert all(len(p["text"]) <= 18 for p in parsed_long)
+
+    # 3. Overlap + length-ratio guard & 1-char noise filter & 0.04s margin
+    segs = [
+        {"start": 1.0, "end": 3.0, "text_zh": "一二三四五六七八", "conf": 0.60, "track": "dialog"},
+        {"start": 6.0, "end": 7.0, "text_zh": "正常台词", "conf": 0.95, "track": "dialog"},
+    ]
+    asr_mock = [
+        {"start": 1.0, "end": 1.2, "text": "短"},  # overlap 0.2s < 45% of 2.0s -> must NOT replace!
+        {"start": 3.5, "end": 4.2, "text": "啊"},  # 1-char non-dialog noise -> dropped
+        {"start": 4.5, "end": 6.02, "text": "补充台词"},  # clamped to <= 5.96
+    ]
+    verified, stats = verify_episode_funasr(
+        "dummy.mp4", segs, 8.0, asr_fn=lambda vp, hotwords="": asr_mock,
+    )
+    assert stats == {"verified": 0, "filled_gaps": 1}
+    assert verified[0]["text_zh"] == "一二三四五六七八"
+    assert verified[1]["text_zh"] == "补充台词" and verified[1]["end"] <= 5.96
+
+    # 4. Graceful fallback in cell_05_whisper.py when FunASR fails to load
+    per_ep = tmp_path / "per_ep"
+    per_ep.mkdir()
+    vid = tmp_path / "ep1.mp4"
+    _make_vid(vid, size="160x120", dur="2")
+    (per_ep / "ep1_ocr.json").write_text(json.dumps({"duration": 2.0, "segments": segs}), encoding="utf-8")
+    ns_fa = {
+        "__name__": "__main__",
+        "EPISODES_DIR": str(tmp_path),
+        "PER_EP_DIR": str(per_ep),
+        "MAX_EPISODES": 5,
+        "WHISPER_ENABLED": False,
+        "ENABLE_FUNASR_VERIFY": True,
+        "STAGE_TIMES": {},
+        "list_episode_videos": lambda *_a, **_kw: [str(vid)],
+        "_get_funasr_model": lambda: (_ for _ in ()).throw(RuntimeError("modelscope offline")),
+    }
+    _exec_cell("cell_05_whisper.py", ns_fa)
+    assert json.loads((per_ep / "ep1_ocr.json").read_text(encoding="utf-8"))["segments"] == segs
+
+
 def test_v3_multi_gpu_split_helper(tmp_path):
     ns = _load_cfg_ns(tmp_path, profile="kaggle")
     ns["MAX_EPISODES"] = 0

@@ -1,4 +1,4 @@
-!pip install -q rapidocr pyyaml Pillow numpy tqdm
+!pip install -q rapidocr pyyaml Pillow numpy tqdm funasr modelscope soundfile
 import glob
 _cuda_dirs = sorted(glob.glob('/usr/local/cuda-*/'))
 _cuda13 = any('cuda-13' in d for d in _cuda_dirs)

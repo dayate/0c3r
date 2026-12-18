@@ -120,6 +120,10 @@ python colab_batch.py run --pick
   python colab_batch.py run --series "Angin Laut" "Kolosal" --order series_first
   python colab_batch.py run --stages ocr,translate,render
   ```
+- **Jalankan tanpa FunASR ASR (mode OCR murni lebih cepat):**
+  ```powershell
+  python colab_batch.py run --no-asr
+  ```
 - **Pertahankan VM tetap hidup setelah selesai (`--keep`) & hentikan manual nanti:**
   ```powershell
   python colab_batch.py run --keep

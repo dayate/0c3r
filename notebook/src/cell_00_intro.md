@@ -18,7 +18,7 @@ Catatan blur (default `BLUR_MODE="none"`):
 2. **Konfigurasi Drama** — jalankan cell untuk auto-sync folder `WAITING` / `ON-PROGRESS` / `DONE`, lalu pilih series lewat dropdown interaktif (filter status + tombol *Sync & Refresh*, mulai dari `-- Pilih Series --` bila `DRAMA_NAME` kosong) atau isi `DRAMA_NAME` secara manual.
 3. **Kalibrasi Konteks & ROI** — ekstrak `drama_context.yaml`, kalibrasi ROI otomatis, lalu cek atau geser/ketik posisi ROI (`x0, y0, x1, y1`) serta ganti episode/frame preview langsung di widget interaktif sebelum OCR.
 3B. **Batch Mode Auto-Run (Opsional)** — pilih banyak atau seluruh series aktif sekaligus (`series_first` atau `stage_first`), auto-kalibrasi non-blocking (menghormati `roi_locked`), auto-retry 1x sebelum merge, *continue-on-error* per series, serta isolasi & pembersihan cache video lokal per series.
-4. **Extract & OCR Cepat V3 (+ Whisper/FunASR Opsional)** — `log-colab.txt` → Preflight → Extract → OCR Cepat V3.5 (+ Whisper/FunASR jika diaktifkan).
+4. **Extract & OCR Cepat V3 + FunASR Pelengkap** — `log-colab.txt` → Preflight → Extract → OCR Cepat V3.5 → **FunASR `paraformer-zh`** aktif default (`ENABLE_FUNASR_VERIFY=True`) untuk mengisi dialog Mandarin yang tidak punya hardsub di video asli serta mengoreksi OCR berconfidence rendah (`< 0.75`).
 5. **Translate per Episode** — Auto-Glossary → Translate kontekstual (*Gemini → Cloudflare/Llama*, dengan TipRouter opt-in), terpisah agar mudah di-retry atau di-debug tanpa mengulang OCR.
 6. **Render Hardsub Video** — burn subtitle Indonesia secara paralel via NVENC GPU.
 7. **Retry Episode Gagal / Belum Lengkap (Opsional)** — deteksi dan ulangi hanya episode yang OCR/translate/render-nya gagal atau belum lengkap.

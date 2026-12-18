@@ -38,7 +38,7 @@ Berdasarkan evaluasi notebook `colab-suba-hardsub-v2`:
 
 ### Optional / Opt-In
 * **Saklar `MULTI_SUBTITLE`:** Mode opsional untuk menangkap teks sekunder (berita TV / narasi di luar pita dialog) jika dibutuhkan.
-* **Layer Verifikasi ASR (`ENABLE_FUNASR_VERIFY` / `WHISPER_ENABLED`):** Jalur opsional (mati secara default) — FunASR `paraformer-zh` untuk verifikasi segmen berconfidence rendah atau celah dialog, maupun `faster-whisper` jika diaktifkan manual.
+* **Layer Pelengkap & Verifikasi ASR (`ENABLE_FUNASR_VERIFY=True` di Colab/Kaggle/CLI):** Jalur default untuk menangkap dialog Mandarin tanpa hardsub (`funasr-gap`) dan mengoreksi OCR berconfidence rendah (`< 0.75`) via FunASR `paraformer-zh` + `fsmn-vad` + `ct-punc` (dapat dimatikan dengan `ENABLE_FUNASR_VERIFY=False` / `--no-asr`; `WHISPER_ENABLED` tetap opt-in).
 * **TipRouter (`TIPROUTER_ENABLED`):** Cadangan LLM berbayar/eksternal (`step-3.7-flash`), nonaktif secara default.
 
 ### Out-of-Scope

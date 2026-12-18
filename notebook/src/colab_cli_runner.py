@@ -54,7 +54,7 @@ def _has_cuda_ep():
         return False
 
 
-def ensure_runtime_deps(repo_dir=DEFAULT_REPO_DIR, repo_url=DEFAULT_REPO_URL, branch="main"):
+def ensure_runtime_deps(repo_dir=DEFAULT_REPO_DIR, repo_url=DEFAULT_REPO_URL, branch="main", enable_asr=True):
     """Sync GitHub repo and install Suba GPU dependencies only if missing."""
     if os.path.isdir(os.path.join(repo_dir, ".git")):
         subprocess.run(["git", "-C", repo_dir, "fetch", "--depth", "1", "origin", branch], check=True)
@@ -70,21 +70,23 @@ def ensure_runtime_deps(repo_dir=DEFAULT_REPO_DIR, repo_url=DEFAULT_REPO_URL, br
     print(f"[cli-setup] repo siap di {repo_dir} ({branch}@{rev})", flush=True)
 
     need_pkgs = []
-    for mod in ("rapidocr", "yaml", "PIL", "numpy", "tqdm"):
+    check_mods = ["rapidocr", "yaml", "PIL", "numpy", "tqdm"]
+    if enable_asr:
+        check_mods.append("funasr")
+    for mod in check_mods:
         if importlib.util.find_spec(mod) is None:
             need_pkgs.append(mod)
     need_ort = not _has_cuda_ep()
 
     if need_pkgs or need_ort:
         print("[cli-setup] menginstall dependensi GPU Suba...", flush=True)
-        subprocess.run(
-            [
-                sys.executable, "-m", "pip", "install", "-q",
-                "rapidocr", "nvidia-cudnn-cu13", "nvidia-cublas-cu12",
-                "pyyaml", "Pillow", "numpy", "tqdm",
-            ],
-            check=True,
-        )
+        pkgs = [
+            "rapidocr", "nvidia-cudnn-cu13", "nvidia-cublas-cu12",
+            "pyyaml", "Pillow", "numpy", "tqdm",
+        ]
+        if enable_asr:
+            pkgs.extend(["funasr", "modelscope", "soundfile"])
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q"] + pkgs, check=True)
         subprocess.run(
             [
                 sys.executable, "-m", "pip", "install", "-q",
@@ -369,7 +371,7 @@ def make_cli_progress_printer(interval_s=3.0):
 def _init_colab_ns(cfg, repo_dir, src_dir):
     import nb_runtime
     ns = {"__name__": "__main__"}
-    for key in ("BLUR_MODE", "TRANSLATE_PROVIDER", "OUTPUT_720P", "MAX_EPISODES", "DUANJU_ROOT", "EPISODES_DIR", "BASE_OUT_DIR"):
+    for key in ("BLUR_MODE", "TRANSLATE_PROVIDER", "OUTPUT_720P", "MAX_EPISODES", "ENABLE_FUNASR_VERIFY", "DUANJU_ROOT", "EPISODES_DIR", "BASE_OUT_DIR"):
         if key in cfg and cfg[key] is not None:
             ns[key] = cfg[key]
     ns["AUTO_SYNC_SERIES"] = True

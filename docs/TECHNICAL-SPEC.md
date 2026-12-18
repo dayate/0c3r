@@ -86,7 +86,7 @@
 * **Platform:**
   * **Colab:** 1x Tesla T4 (15 GB VRAM), 2 vCPU, ~13 GB RAM. I/O kerja di `/content/suba_local`, hasil akhir disinkronkan ke Google Drive.
   * **Kaggle:** 2x Tesla T4 (paralel via `OCR_WORKERS=2` dengan pemisahan `CUDA_VISIBLE_DEVICES=0` dan `1`), 4 CPU, ~29 GB RAM, output di `/kaggle/working/suba_hardsub`.
-* **Dependensi Inti Notebook:** `rapidocr`, `onnxruntime-gpu` (`>= 1.27` di Colab / sesuai versi CUDA di Kaggle), `nvidia-cudnn-cu13` (+ `nvidia-cublas-cu12` di Colab), `tqdm`, `pyyaml`, `Pillow`, `numpy`, `ffmpeg`, `fonts-noto-core`, `fonts-dejavu-core`.
+* **Dependensi Inti Notebook:** `rapidocr`, `onnxruntime-gpu` (`>= 1.27` di Colab / sesuai versi CUDA di Kaggle), `nvidia-cudnn-cu13` (+ `nvidia-cublas-cu12` di Colab), `funasr`, `modelscope`, `soundfile`, `tqdm`, `pyyaml`, `Pillow`, `numpy`, `ffmpeg`, `fonts-noto-core`, `fonts-dejavu-core`.
 * **Catatan:** `faster-whisper` dan `ctranslate2` dihapus dari instalasi default V3.
 
 ### 3.2. Auto-Sync Series, Dropdown Pemilih & Kalibrasi ROI (`series_sync.py`, `cell_01_config.py`, `cell_02c_calibrate.py`)
@@ -128,6 +128,10 @@
   * Jika `dur > 45.0` detik dan jumlah segmen dialog `< 3`, otomatis jalankan ulang OCR episode tersebut memakai `WIDE_ROI = (0.05, 0.50, 0.95, 0.95)` (mengabaikan cache chunk lama) dan menandai `"roi_fallback": true`.
 * **Fingerprint OCR (`ocr_fingerprint`):**
   * Mengunci `profile`, `ocr`, `fps`, `roi`, `min_conf`, `upscale`, `max_width`, `gate`, `gate_min`, `dedupe`, `batch`, `multi_subtitle`, `namecard_mode`, `dialog_band`, `overlay_roi`, `dialog_band_strict`, `track_fuzzy_min`, `native_crop_v3: 1`, `coarse_stride`, `ocr_model_version`, `v31_opt: 1`, dan `det_limit: "max:960"`.
+
+* **FunASR Pelengkap & Verifikasi (`shared/funasr_verify.py`, `cell_05_whisper.py`):** aktif default di Colab/Kaggle/CLI (`ENABLE_FUNASR_VERIFY=True`, opt-out via `--no-asr`), memakai `paraformer-zh` + `fsmn-vad` + `ct-punc` + *hotword* nama tokoh (`drama_context.yaml`):
+  * Menjaga segmen OCR `conf >= 0.75` tetap utuh; hanya mengoreksi OCR `conf < 0.75` bila *overlap* `>= 45%` dan rasio panjang CJK `0.4..2.5` (`source="funasr-verify"`).
+  * Mengisi celah kosong OCR `>= 1.0s` yang memiliki dialog Mandarin `>= 0.35s` (`source="funasr-gap"`, `bbox=None`), memecah kalimat panjang menjadi `<= 18` huruf pada tanda baca/jeda `>= 0.6s`, membuang noise `<= 1` karakter non-dialog, serta *graceful fallback* ke OCR murni bila FunASR gagal dimuat.
 
 ### 3.4. Konteks & Translate (`translate_episode`)
 * **Auto-Glossary (Opsional, 1x per Drama):**

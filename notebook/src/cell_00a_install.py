@@ -1,4 +1,4 @@
-!pip install -q rapidocr nvidia-cudnn-cu13 nvidia-cublas-cu12 pyyaml Pillow numpy tqdm
+!pip install -q rapidocr nvidia-cudnn-cu13 nvidia-cublas-cu12 pyyaml Pillow numpy tqdm funasr modelscope soundfile
 !pip install -q --force-reinstall --no-deps "onnxruntime-gpu>=1.27"
 import onnxruntime as _ort
 assert "CUDAExecutionProvider" in _ort.get_available_providers(), \
