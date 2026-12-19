@@ -627,6 +627,11 @@ elif globals().get("ENABLE_FUNASR_VERIFY", False):
     _t_fa0 = time.time()
     _funasr_ready = True
     try:
+        import gc
+        globals()["_engine"] = None
+        globals()["_CALIB_ENGINE"] = None
+        globals()["_CALIB_ENGINE_KEY"] = None
+        gc.collect()
         _get_funasr_model()
     except Exception as _fa_err:
         _funasr_ready = False

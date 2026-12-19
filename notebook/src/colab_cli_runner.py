@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import sys
 import time
+import warnings
 
 DEFAULT_REPO_URL = "https://github.com/dayate/0c3r.git"
 DEFAULT_REPO_DIR = "/content/Suba"
@@ -674,6 +675,7 @@ def run_remote_batch(cfg):
     os.environ["SUBA_CLI_MODE"] = "1"
     os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
     os.environ.setdefault("PYTHONWARNINGS", "ignore::SyntaxWarning")
+    warnings.filterwarnings("ignore", category=SyntaxWarning)
     verbose = bool(cfg.get("verbose", False))
     os.environ["SUBA_VERBOSE"] = "1" if verbose else "0"
     live_progress = bool(cfg.get("live_progress", False)) and not verbose

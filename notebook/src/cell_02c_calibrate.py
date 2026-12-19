@@ -43,7 +43,14 @@ def _calib_engine():
         use_cuda = globals().get("OCR_ENGINE", "rapidocr3-gpu") == "rapidocr3-gpu"
         if use_cuda:
             import ctypes, glob as _g, sysconfig
+            _allow = (
+                "libcudnn", "libcublas", "libcudart", "libcufft",
+                "libcurand", "libcusolver", "libcusparse", "libnvrtc", "libnvjitlink",
+            )
             for p in sorted(_g.glob(sysconfig.get_paths()["purelib"] + "/nvidia/*/lib/lib*.so*")):
+                bn = os.path.basename(p)
+                if "nvblas" in bn or not bn.startswith(_allow):
+                    continue
                 try:
                     ctypes.CDLL(p, mode=ctypes.RTLD_GLOBAL)
                 except OSError:

@@ -92,6 +92,8 @@ def _load_funasr_model_quiet(factory_fn, label):
 def _get_vad_model():
     global _FUNASR_VAD_MODEL
     if _FUNASR_VAD_MODEL is None:
+        if os.environ.get("SUBA_CLI_MODE") == "1" and os.environ.get("SUBA_VERBOSE") != "1":
+            warnings.filterwarnings("ignore", category=SyntaxWarning)
         from funasr import AutoModel
         device = _detect_funasr_device()
 
@@ -113,6 +115,8 @@ def _get_vad_model():
 def _get_fa_model():
     global _FUNASR_FA_MODEL
     if _FUNASR_FA_MODEL is None:
+        if os.environ.get("SUBA_CLI_MODE") == "1" and os.environ.get("SUBA_VERBOSE") != "1":
+            warnings.filterwarnings("ignore", category=SyntaxWarning)
         from funasr import AutoModel
         device = _detect_funasr_device()
 
@@ -157,6 +161,8 @@ def _align_funasr_timestamps(fa_model, wav_path, text, txt_path):
 def _get_funasr_model():
     global _FUNASR_MODEL
     if _FUNASR_MODEL is None:
+        if os.environ.get("SUBA_CLI_MODE") == "1" and os.environ.get("SUBA_VERBOSE") != "1":
+            warnings.filterwarnings("ignore", category=SyntaxWarning)
         from funasr import AutoModel
         device = _detect_funasr_device()
         candidates = (

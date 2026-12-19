@@ -21,11 +21,20 @@ from PIL import Image
 _engine = None
 
 
+_CUDA_PRELOAD_ALLOW = (
+    "libcudnn", "libcublas", "libcudart", "libcufft",
+    "libcurand", "libcusolver", "libcusparse", "libnvrtc", "libnvjitlink",
+)
+
+
 def _preload_cuda_libs():
     import ctypes
     import glob
     import sysconfig
     for p in sorted(glob.glob(sysconfig.get_paths()["purelib"] + "/nvidia/*/lib/lib*.so*")):
+        bn = os.path.basename(p)
+        if "nvblas" in bn or not bn.startswith(_CUDA_PRELOAD_ALLOW):
+            continue
         try:
             ctypes.CDLL(p, mode=ctypes.RTLD_GLOBAL)
         except OSError:

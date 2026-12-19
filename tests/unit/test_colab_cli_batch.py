@@ -652,3 +652,30 @@ def test_colab_batch_dry_run_verbose_flag(tmp_path, capsys):
     assert rc == 0
     plan = json.loads(capsys.readouterr().out)
     assert plan["verbose"] is True
+
+
+def test_preload_cuda_libs_excludes_nvblas(tmp_path, monkeypatch):
+    import ctypes
+    import glob as _glob
+    from build_colab_nb import expand_includes
+
+    ocr_src = open(os.path.join(SRC, "cell_04_ocr.py"), encoding="utf-8").read()
+    ns = {"__name__": "__main__"}
+    exec(compile(ocr_src.split("def get_engine", 1)[0], "cell_04_ocr_preload", "exec"), ns)
+
+    fake_libs = [
+        "/usr/local/lib/python3.13/dist-packages/nvidia/cu13/lib/libcublas.so.13",
+        "/usr/local/lib/python3.13/dist-packages/nvidia/cu13/lib/libnvblas.so.13",
+        "/usr/local/lib/python3.13/dist-packages/nvidia/cublas/lib/libnvblas.so.12",
+        "/usr/local/lib/python3.13/dist-packages/nvidia/cudnn/lib/libcudnn.so.9",
+    ]
+    loaded = []
+    monkeypatch.setattr(_glob, "glob", lambda _pat: fake_libs)
+    monkeypatch.setattr(ctypes, "CDLL", lambda path, mode=None: loaded.append(os.path.basename(path)))
+
+    ns["_preload_cuda_libs"]()
+    assert loaded == ["libcublas.so.13", "libcudnn.so.9"]
+    assert not any("nvblas" in name for name in loaded)
+
+    cal_src = open(os.path.join(SRC, "cell_02c_calibrate.py"), encoding="utf-8").read()
+    assert "nvblas" in cal_src and "_allow" in cal_src
