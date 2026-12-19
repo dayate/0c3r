@@ -248,11 +248,17 @@ def render_hardsub(vid_path, out_mp4, segs, vw, vh, mode=None, bar=None, stem=""
     codec = str(globals().get("VIDEO_CODEC", "hevc")).lower()
     bfactor = float(globals().get("BITRATE_FACTOR", 0) or 0)
     cq_cfg = globals().get("NVENC_CQ", None)
-    cq = int(cq_cfg) if cq_cfg is not None else (32 if codec == "hevc" else 27)
-    nv_preset = str(globals().get("NVENC_PRESET", "p3") or "p3")
+    cq = int(cq_cfg) if cq_cfg is not None else (31 if codec == "hevc" else 27)
+    nv_preset = str(globals().get("NVENC_PRESET", "p5") or "p5")
     nv_hwaccel = bool(use_nvenc and globals().get("NVENC_HWACCEL", True))
-    maxrate_factor = float(globals().get("NVENC_MAXRATE_FACTOR", 1.35) or 0)
-    min_maxrate = int(globals().get("NVENC_MIN_MAXRATE", 550_000) or 550_000)
+    maxrate_factor = float(globals().get("NVENC_MAXRATE_FACTOR", 2.0) or 0)
+    min_maxrate = int(globals().get("NVENC_MIN_MAXRATE", 1_200_000) or 1_200_000)
+
+    def _nvenc_aq_flags(enc_name):
+        flags = ["-spatial-aq", "1", "-aq-strength", "8", "-rc-lookahead", "20", "-bf", "3", "-b_ref_mode", "middle"]
+        if enc_name == "h264_nvenc":
+            flags.extend(["-temporal-aq", "1"])
+        return flags
 
     variants = []
     if bfactor > 0:
@@ -263,7 +269,7 @@ def render_hardsub(vid_path, out_mp4, segs, vw, vh, mode=None, bar=None, stem=""
                     "-bufsize", str(int(target_br * 3))]
         if use_nvenc:
             nv_enc = "hevc_nvenc" if codec == "hevc" else "h264_nvenc"
-            enc_nv = ["-c:v", nv_enc, "-preset", nv_preset, "-rc", "vbr", "-cq", str(cq)] + br_flags
+            enc_nv = ["-c:v", nv_enc, "-preset", nv_preset, "-rc", "vbr", "-cq", str(cq)] + _nvenc_aq_flags(nv_enc) + br_flags
             if nv_hwaccel:
                 variants.append((True, enc_nv))
             variants.append((False, enc_nv))
@@ -276,7 +282,7 @@ def render_hardsub(vid_path, out_mp4, segs, vw, vh, mode=None, bar=None, stem=""
                 src_br = source_bitrate(src_vid)
                 cap_br = max(min_maxrate, int(src_br * maxrate_factor))
                 cap_flags = ["-maxrate", str(cap_br), "-bufsize", str(cap_br * 2)]
-            enc_nv = ["-c:v", nv_enc, "-preset", nv_preset, "-rc", "vbr", "-cq", str(cq), "-b:v", "0"] + cap_flags
+            enc_nv = ["-c:v", nv_enc, "-preset", nv_preset, "-rc", "vbr", "-cq", str(cq), "-b:v", "0"] + _nvenc_aq_flags(nv_enc) + cap_flags
             if nv_hwaccel:
                 variants.append((True, enc_nv))
             variants.append((False, enc_nv))

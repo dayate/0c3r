@@ -639,9 +639,18 @@ def can_drop_source_zh(zh, track="dialog"):
     return True
 
 
+_LATIN_DEVICE_UI_RE = re.compile(
+    r"^(?:MacBook(?:\s+(?:Pro|Air))?|iPhone(?:\s+\d+\w*(?:\s+(?:Pro(?:\s+Max)?|Plus|Mini))?)?|iPad(?:\s+\w+)?|"
+    r"ThinkPad|Surface\s+Pro|Galaxy\s+\w+|Wi-?Fi|Bluetooth|Settings|Loading\.{0,3})$",
+    re.IGNORECASE,
+)
+
+
 def is_latin_ocr_noise(text):
     s = str(text or "").strip()
     if not s:
+        return True
+    if _LATIN_DEVICE_UI_RE.fullmatch(s):
         return True
     if re.fullmatch(r"(?:\d+\s+)*\d{5,}(?:\s+\d+)*", s):
         return True

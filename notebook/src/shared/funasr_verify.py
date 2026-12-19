@@ -4,13 +4,16 @@ import re
 import subprocess
 import wave
 
-FUNASR_VERSION = "paraformer-zh-v4"
+FUNASR_VERSION = "paraformer-zh-v5"
 
 _CJK_FUNASR_RE = re.compile(r"[\u4e00-\u9fff]")
 _PUNCT_SPLIT_RE = re.compile(r"[。！？；，、…]")
 _EDGE_PUNCT_RE = re.compile(r"^[\s，。！？；：、…,.!?;:\"'“”‘’（）()【】\[\]—\-]+|[\s，。！？；：、…,.!?;:\"'“”‘’（）()【】\[\]—\-]+$")
+_ALIGN_SKIP_RE = re.compile(r"[\s，。！？；：、…,.!?;:\"'“”‘’（）()【】\[\]—\-]")
 _REPETITIVE_SFX_RE = re.compile(r"([啦啊哦呵哈嘎嗯哼呜哒哎呀哇嘿哟])\1{2,}")
+_PHRASE_REPEAT_RE = re.compile(r"([\u4e00-\u9fff]{2,6})\1{3,}")
 _FILLER_CHARS = frozenset("啦啊哦呵哈嘎嗯哼呜哒哎呀哇嘿哟喂噢呃")
+_WEAK_SHORT_CHARS = frozenset("我你他她它这那谁哪啥的了着过吧呢嘛啊呀嗯哦哈哼一二")
 _COMMON_SINGLE_DIALOG = frozenset({
     "对", "好", "行", "是", "不", "滚", "走", "来", "快", "慢",
     "别", "等", "救", "停", "看", "听", "吃", "喝", "睡", "醒",
@@ -19,6 +22,7 @@ _COMMON_SINGLE_DIALOG = frozenset({
 })
 _FUNASR_MODEL = None
 _FUNASR_VAD_MODEL = None
+_FUNASR_FA_MODEL = None
 
 
 def build_funasr_hotwords(drama_context):
@@ -68,6 +72,46 @@ def _get_vad_model():
             except Exception:
                 continue
     return _FUNASR_VAD_MODEL
+
+
+def _get_fa_model():
+    global _FUNASR_FA_MODEL
+    if _FUNASR_FA_MODEL is None:
+        from funasr import AutoModel
+        device = _detect_funasr_device()
+        for kwargs in (
+            {"model": "funasr/fa-zh", "hub": "hf", "device": device, "disable_update": True},
+            {"model": "fa-zh", "device": device, "disable_update": True},
+        ):
+            try:
+                _FUNASR_FA_MODEL = AutoModel(**kwargs)
+                break
+            except Exception:
+                continue
+    return _FUNASR_FA_MODEL
+
+
+def _align_funasr_timestamps(fa_model, wav_path, text, txt_path):
+    if fa_model is None:
+        return None
+    plain = _ALIGN_SKIP_RE.sub("", str(text or "")).strip()
+    if not plain:
+        return None
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(txt_path)), exist_ok=True)
+        with open(txt_path, "w", encoding="utf-8") as fh:
+            fh.write(f"{plain}\n")
+        try:
+            res = fa_model.generate(input=(wav_path, txt_path), data_type=("sound", "text"), disable_pbar=True)
+        except TypeError:
+            res = fa_model.generate(input=(wav_path, txt_path), data_type=("sound", "text"))
+        items = res if isinstance(res, list) else [res]
+        for item in items:
+            if isinstance(item, dict) and item.get("timestamp"):
+                return item.get("timestamp")
+    except Exception:
+        return None
+    return None
 
 
 def _get_funasr_model():
@@ -150,8 +194,9 @@ def _cjk_count(txt):
     return len(_CJK_FUNASR_RE.findall(str(txt or "")))
 
 
-def _is_valid_asr_segment(txt, dur_s):
-    if float(dur_s or 0.0) < 0.35:
+def _is_valid_asr_segment(txt, dur_s, for_gap=False):
+    dur = float(dur_s or 0.0)
+    if dur < 0.35:
         return False
     cleaned = _clean_asr_text(txt)
     if not cleaned:
@@ -161,11 +206,21 @@ def _is_valid_asr_segment(txt, dur_s):
     if n_cjk == 0:
         return False
     if n_cjk == 1:
+        if for_gap:
+            return False
         return cleaned in _COMMON_SINGLE_DIALOG
     non_filler = [ch for ch in cjk_chars if ch not in _FILLER_CHARS]
     if not non_filler:
         return False
+    if n_cjk <= 3 and len(set(cjk_chars)) == 1:
+        return False
+    if n_cjk <= 2 and all(ch in (_WEAK_SHORT_CHARS | _FILLER_CHARS) for ch in cjk_chars):
+        return False
     if _REPETITIVE_SFX_RE.search(cleaned) and len(non_filler) < 3:
+        return False
+    if _PHRASE_REPEAT_RE.search("".join(cjk_chars)):
+        return False
+    if for_gap and n_cjk <= 2 and (dur < 0.55 or dur > 2.5):
         return False
     return True
 
@@ -193,9 +248,14 @@ def _split_long_sentence(text, start_s, end_s, max_chars=20):
     raw = str(text or "").strip()
     if not raw or end_s <= start_s:
         return []
-    if _cjk_count(raw) <= max_chars:
+    cjk_n = _cjk_count(raw)
+    if cjk_n <= max_chars:
         cleaned = _clean_asr_text(raw)
-        return [{"start": round(start_s, 3), "end": round(end_s, 3), "text": cleaned}] if cleaned else []
+        if not cleaned:
+            return []
+        max_reasonable = max(1.8, min(6.0, cjk_n * 0.45 + 0.8)) if cjk_n > 0 else float(end_s - start_s)
+        en_clamped = min(float(end_s), float(start_s) + max_reasonable) if cjk_n <= 6 else float(end_s)
+        return [{"start": round(start_s, 3), "end": round(en_clamped, 3), "text": cleaned}]
 
     clauses = []
     cur = []
@@ -254,7 +314,7 @@ def _split_timed_tokens(text, timestamps, max_chars=20, pause_split_s=0.6):
 
     tokens = []
     for ch in raw:
-        if ch.isspace() or _PUNCT_SPLIT_RE.match(ch):
+        if _ALIGN_SKIP_RE.match(ch):
             if tokens and _PUNCT_SPLIT_RE.match(ch):
                 tokens[-1]["punct_after"] = True
             continue
@@ -307,7 +367,7 @@ def _split_timed_tokens(text, timestamps, max_chars=20, pause_split_s=0.6):
     return out
 
 
-def _parse_funasr_result(res, max_chars=20, pause_split_s=0.6, clip_dur=None):
+def _parse_funasr_result(res, max_chars=20, pause_split_s=0.45, clip_dur=None):
     segs = []
     items = res if isinstance(res, list) else [res]
     for item in items:
@@ -323,20 +383,21 @@ def _parse_funasr_result(res, max_chars=20, pause_split_s=0.6, clip_dur=None):
                 if not st_txt:
                     continue
                 s_ts = s.get("timestamp") or []
-                if s_ts and len(s_ts) >= 2 and _cjk_count(st_txt) > int(max_chars):
-                    segs.extend(_split_timed_tokens(st_txt, s_ts, max_chars=max_chars, pause_split_s=pause_split_s))
-                else:
-                    st_s = float(s.get("start", 0.0)) / 1000.0
-                    en_s = float(s.get("end", 0.0)) / 1000.0
-                    segs.extend(_split_long_sentence(st_txt, st_s, en_s, max_chars=max_chars))
+                if s_ts and len(s_ts) >= 1:
+                    parsed_toks = _split_timed_tokens(st_txt, s_ts, max_chars=max_chars, pause_split_s=pause_split_s)
+                    if parsed_toks:
+                        segs.extend(parsed_toks)
+                        continue
+                st_s = float(s.get("start", 0.0)) / 1000.0
+                en_s = float(s.get("end", 0.0)) / 1000.0
+                segs.extend(_split_long_sentence(st_txt, st_s, en_s, max_chars=max_chars))
             continue
         ts = item.get("timestamp") or []
         if ts and isinstance(ts[0], (list, tuple)) and len(ts[0]) >= 2:
-            if len(ts) > 1:
-                parsed_toks = _split_timed_tokens(text, ts, max_chars=max_chars, pause_split_s=pause_split_s)
-                if parsed_toks:
-                    segs.extend(parsed_toks)
-                    continue
+            parsed_toks = _split_timed_tokens(text, ts, max_chars=max_chars, pause_split_s=pause_split_s)
+            if parsed_toks:
+                segs.extend(parsed_toks)
+                continue
             st = float(ts[0][0]) / 1000.0
             en = float(ts[-1][1]) / 1000.0
             segs.extend(_split_long_sentence(text, st, en, max_chars=max_chars))
@@ -483,7 +544,7 @@ def verify_episode_funasr(vid_path, segs, dur, drama_context=None,
             if not best_gap or best_ov < 0.5 * a_dur:
                 continue
             st_f, en_f = best_gap
-            if not _is_valid_asr_segment(txt, en_f - st_f):
+            if not _is_valid_asr_segment(txt, en_f - st_f, for_gap=True):
                 continue
             if _is_adjacent_ocr_duplicate(txt, st_f, en_f, ocr_snapshot):
                 continue
@@ -520,6 +581,7 @@ def verify_episode_funasr(vid_path, segs, dur, drama_context=None,
     wav_path = os.path.join(base_dir, f"{stem}_funasr.wav")
     slice_path = os.path.join(base_dir, f"{stem}_funasr_slice.wav")
     sub_slice_path = os.path.join(base_dir, f"{stem}_funasr_subslice.wav")
+    fa_txt_path = os.path.join(base_dir, f"{stem}_funasr_fa.txt")
     created_wav = not os.path.exists(wav_path)
     _extract_wav_16k(vid_path, wav_path)
     try:
@@ -530,6 +592,10 @@ def verify_episode_funasr(vid_path, segs, dur, drama_context=None,
             vad_model = _get_vad_model()
         except Exception:
             vad_model = None
+        try:
+            fa_model = _get_fa_model()
+        except Exception:
+            fa_model = None
 
         for s in low_conf_items:
             s0, s1 = float(s.get("start", 0.0)), float(s.get("end", 0.0))
@@ -564,12 +630,17 @@ def verify_episode_funasr(vid_path, segs, dur, drama_context=None,
                 if not _write_wav_slice(sub_slice_path, pcm_bytes, sr, sw, nc, sub_c0, sub_c1):
                     continue
                 res = _generate_funasr(model, sub_slice_path, hotwords)
-                parsed = _parse_funasr_result(res, max_chars=max_chars, clip_dur=sub_c1 - sub_c0)
+                for item in (res if isinstance(res, list) else [res]):
+                    if isinstance(item, dict) and item.get("text") and not item.get("sentence_info") and not item.get("timestamp"):
+                        fa_ts = _align_funasr_timestamps(fa_model, sub_slice_path, item["text"], fa_txt_path)
+                        if fa_ts:
+                            item["timestamp"] = fa_ts
+                parsed = _parse_funasr_result(res, max_chars=max_chars, pause_split_s=0.45, clip_dur=sub_c1 - sub_c0)
                 for p in parsed:
                     st_f = max(sub_c0, min(sub_c1, sub_c0 + float(p["start"])))
                     en_f = max(st_f, min(sub_c1, sub_c0 + float(p["end"])))
                     txt = _clean_asr_text(p.get("text"))
-                    if not _is_valid_asr_segment(txt, en_f - st_f):
+                    if not _is_valid_asr_segment(txt, en_f - st_f, for_gap=True):
                         continue
                     if _is_adjacent_ocr_duplicate(txt, st_f, en_f, ocr_snapshot):
                         continue
@@ -583,7 +654,7 @@ def verify_episode_funasr(vid_path, segs, dur, drama_context=None,
                     })
                     filled_gaps += 1
     finally:
-        for p_rm in (sub_slice_path, slice_path, wav_path if created_wav else None):
+        for p_rm in (fa_txt_path, sub_slice_path, slice_path, wav_path if created_wav else None):
             if p_rm and os.path.exists(p_rm):
                 try:
                     os.remove(p_rm)

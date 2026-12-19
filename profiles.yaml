@@ -32,11 +32,11 @@ defaults:
   crf: 26
   video_codec: hevc
   render_workers: 1
-  nvenc_preset: p3
+  nvenc_preset: p5
   nvenc_hwaccel: true
   nvenc_cq: null
-  nvenc_maxrate_factor: 1.35
-  nvenc_min_maxrate: 550000
+  nvenc_maxrate_factor: 2.0
+  nvenc_min_maxrate: 1200000
   bitrate_factor: 0
   ocr_resize_filter: lanczos
   parallel_ocr_whisper: false

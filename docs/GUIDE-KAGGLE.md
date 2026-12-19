@@ -43,7 +43,7 @@ Kaggle → foto profil → **Settings** → **Phone Verification**. Tanpa ini, G
 3. **Kalibrasi Konteks & ROI** — ekstrak `drama_context.yaml` (dari metadata `.json`/`.txt` + screenshot), cek kelengkapan jumlah episode, jalankan `auto_probe_roi` pada sampel episode 1–2, lalu cek atau sesuaikan ROI & ganti episode/frame preview langsung di widget interaktif output cell (tanpa edit kode) agar kotak merah mencakup penuh subtitle.
 4. **Extract & OCR Cepat V3 (+ Whisper/FunASR Opsional)** — `log-colab.txt` → Preflight → Extract → OCR Cepat V3.5 (2x T4 paralel, `OCR_HWACCEL=True`, `2.5 fps`, `Det.limit=max:960`).
 5. **Translate per Episode** — Auto-Glossary (anti-Pinyin) → Translate per Episode (*Gemini → Cloudflare/Llama*, dengan shift-alignment guard).
-6. **Render Hardsub Video** — burn `.ass` (`below_zh`, default `BLUR_MODE="none"`) secara paralel (`RENDER_WORKERS=3`) via NVENC GPU (`-preset p3`, `-hwaccel cuda`).
+6. **Render Hardsub Video** — burn `.ass` (`below_zh`, default `BLUR_MODE="none"`) secara paralel (`RENDER_WORKERS=3`) via NVENC GPU (`-preset p5`, `-cq 31`, `-hwaccel cuda`).
 7. **Retry Episode Gagal / Belum Lengkap (Opsional)** — deteksi dan ulangi hanya episode yang OCR/translate/render-nya gagal atau masih punya `*_review.json`.
 8. **Merge SRT** — gabungkan semua `*_id.srt` + chapter timestamps.
 9. **Merge Video (Opsional)** — normalisasi *outlier-only* jika perlu, lalu gabungkan semua hardsub episode menjadi 1 MP4 utuh.

@@ -252,12 +252,17 @@ def test_render_constant_quality_default_no_bitrate_cap(monkeypatch, tmp_path):
     enc, _ = ns["render_hardsub"](str(vid), str(out), [{"start": 0.1, "end": 0.9, "text_zh": "你好", "text_id": "Halo"}], 640, 360, mode="none")
     assert enc == "hevc_nvenc"
     assert "-hwaccel" in cmds[0] and "cuda" in cmds[0]
-    assert "-preset" in cmds[0] and cmds[0][cmds[0].index("-preset") + 1] == "p3"
+    assert "-preset" in cmds[0] and cmds[0][cmds[0].index("-preset") + 1] == "p5"
     assert "-rc" in cmds[0] and "vbr" in cmds[0]
-    assert "-cq" in cmds[0] and "32" in cmds[0]
-    assert "-rc-lookahead" not in cmds[0] and "-spatial-aq" not in cmds[0]
+    assert "-cq" in cmds[0] and "31" in cmds[0]
+    assert "-spatial-aq" in cmds[0] and cmds[0][cmds[0].index("-spatial-aq") + 1] == "1"
+    assert "-aq-strength" in cmds[0] and cmds[0][cmds[0].index("-aq-strength") + 1] == "8"
+    assert "-rc-lookahead" in cmds[0] and cmds[0][cmds[0].index("-rc-lookahead") + 1] == "20"
+    assert "-bf" in cmds[0] and cmds[0][cmds[0].index("-bf") + 1] == "3"
+    assert "-b_ref_mode" in cmds[0] and cmds[0][cmds[0].index("-b_ref_mode") + 1] == "middle"
+    assert "-temporal-aq" not in cmds[0]  # Turing HEVC NVENC rejects temporal AQ
     assert "-b:v" in cmds[0] and cmds[0][cmds[0].index("-b:v") + 1] == "0"
-    assert "-maxrate" in cmds[0] and int(cmds[0][cmds[0].index("-maxrate") + 1]) >= 900_000
+    assert "-maxrate" in cmds[0] and int(cmds[0][cmds[0].index("-maxrate") + 1]) >= 1_200_000
 
     # CUDA decode failure falls back to CPU decode + hevc_nvenc
     cmds_fb = []

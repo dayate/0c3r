@@ -402,7 +402,7 @@ def test_funasr_v4_hotwords_vad_noise_and_asr_translate_tag(tmp_path, monkeypatc
         "dummy.wav",
         6.0,
     )
-    assert ivs == [(0.94, 3.06)]  # first two merged (<0.25s gap) & padded; third <0.30s dropped
+    assert ivs == [(0.94, 3.06)]  # first two merged (<0.25s gap) & padded 0.06s; third <0.30s dropped
     assert _extract_vad_speech_intervals(_FakeVad([{"value": []}]), "dummy.wav", 6.0) == []
     assert _extract_vad_speech_intervals(_FakeVad(RuntimeError("vad err")), "dummy.wav", 6.0) == [(0.0, 6.0)]
 
@@ -456,6 +456,72 @@ def test_funasr_v4_hotwords_vad_noise_and_asr_translate_tag(tmp_path, monkeypatc
     assert out_mix[3]["text_id"] == "Baris OCR selamat" and not out_mix[3].get("drop")
 
 
+def test_funasr_v5_short_token_timing_and_leak_filters():
+    from shared.funasr_verify import _parse_funasr_result, _is_valid_asr_segment
+
+    # 1. sentence_info with <=20 chars MUST still use token timestamps & split >=0.45s pauses
+    short_sent = "你好呀，你来了"  # 6 CJK chars <= 20
+    s_ts = [
+        [1200, 1450], [1450, 1700], [1700, 1950],  # 你好呀
+        [2700, 2900], [2900, 3150], [3150, 3400],  # 你来了 (0.75s pause)
+    ]
+    parsed = _parse_funasr_result(
+        [{"text": short_sent, "sentence_info": [{"start": 0, "end": 8000, "text": short_sent, "timestamp": s_ts}]}],
+        max_chars=20,
+    )
+    assert len(parsed) == 2
+    assert parsed[0] == {"start": 1.2, "end": 1.95, "text": "你好呀"}
+    assert parsed[1] == {"start": 2.7, "end": 3.4, "text": "你来了"}
+
+    # 2. for_gap=True rejects 1-char, repeated 2-char, weak pairs, phrase-repeat hallucination, and bad 2-char durations
+    for bad in ("是", "好", "我我", "我嗯", "一呀", "的，我", "还给我还给我还给我还给我"):
+        assert _is_valid_asr_segment(bad, 1.0, for_gap=True) is False, bad
+    assert _is_valid_asr_segment("给你", 0.45, for_gap=True) is False  # <0.55s 2-char
+    assert _is_valid_asr_segment("灭口", 4.88, for_gap=True) is False  # >2.5s 2-char
+    assert _is_valid_asr_segment("给你", 0.90, for_gap=True) is True
+    assert _is_valid_asr_segment("不愧是书香门第", 2.8, for_gap=True) is True
+
+    # 3. Latin device/UI bezel filter
+    assert is_latin_ocr_noise("MacBook Pro") is True
+    assert is_latin_ocr_noise("iPhone 15 Pro") is True
+    assert is_latin_ocr_noise("Pride and Prejudice") is False
+
+
+def test_funasr_fa_zh_alignment_splits_merged_utterance(tmp_path):
+    from shared.funasr_verify import _align_funasr_timestamps, _parse_funasr_result
+
+    txt_out = tmp_path / "fa_align.txt"
+    seen_txt = []
+
+    class _FakeFa:
+        def generate(self, input=None, data_type=None, **_kw):
+            wav_p, t_p = input
+            seen_txt.append(Path(t_p).read_text(encoding="utf-8"))
+            assert data_type == ("sound", "text")
+            return [{
+                "timestamp": [
+                    [2000, 2300], [2300, 2600], [2600, 2900], [2900, 3200],  # 这个腰背
+                    [11000, 11300], [11300, 11600], [11600, 11900], [11900, 12200], [12200, 12600],  # 哪来的声音
+                ]
+            }]
+
+    text = "这个腰背，哪来的声音？"
+    ts = _align_funasr_timestamps(_FakeFa(), "dummy.wav", text, str(txt_out))
+    assert seen_txt == ["这个腰背哪来的声音\n"]
+    assert ts is not None and len(ts) == 9
+
+    parsed = _parse_funasr_result([{"text": text, "timestamp": ts}], max_chars=20, pause_split_s=0.45, clip_dur=13.6)
+    assert len(parsed) == 2
+    assert parsed[0] == {"start": 2.0, "end": 3.2, "text": "这个腰背"}
+    assert parsed[1] == {"start": 11.0, "end": 12.6, "text": "哪来的声音"}
+
+    class _BadFa:
+        def generate(self, **_kw):
+            raise RuntimeError("fa offline")
+
+    assert _align_funasr_timestamps(_BadFa(), "dummy.wav", text, str(txt_out)) is None
+
+
 def test_v3_multi_gpu_split_helper(tmp_path):
     ns = _load_cfg_ns(tmp_path, profile="kaggle")
     ns["MAX_EPISODES"] = 0
@@ -481,7 +547,7 @@ def test_v31_roi_padding_latin_noise_overlap_dedupe_and_flash_filter(tmp_path):
         return _run
 
     roi, _ = auto_probe_roi([str(vid)], str(out_dir), _eng, n_frames=15)
-    assert roi[1] >= 0.648, roi
+    assert roi[1] >= 0.625, roi
 
     for noisy in (
         "PA-GS0908", "ZEGNA", "V ZEGNA", "C ZEGNA", "SINGE 1876",

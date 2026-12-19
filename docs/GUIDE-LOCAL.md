@@ -56,7 +56,7 @@ Profil tersedia di `profiles.yaml`: `pc` (default lokal V3.5: `fps=2.5`, `upscal
 | `TRANSLATE_ON_ERR` | `"continue"` | Non-blocking; episode gagal dicatat ke `*_review.json` |
 | `BLUR_MODE` | `"none"` | `none` (`below_zh`), `static` (1 band blur), atau `dynamic` |
 | `RENDER_WORKERS` | `2` (`3` di Kaggle) | Jumlah worker paralel render episode |
-| `NVENC_PRESET` / `NVENC_HWACCEL` | `"p3"` / `True` | Preset NVENC & decode CUDA saat render |
+| `NVENC_PRESET` / `NVENC_HWACCEL` | `"p5"` / `True` | Preset NVENC (`CQ 31` HEVC) & decode CUDA saat render |
 | `CRF` / `VIDEO_CODEC` | `26` / `"hevc"` | Kualitas `libx264` lokal; di GPU memakai `hevc_nvenc`/`h264_nvenc` |
 
 ## UI Gradio Lokal & Verifikasi Render

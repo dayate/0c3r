@@ -2,6 +2,19 @@
 
 Semua perubahan penting proyek ini, terbaru dulu. Tanggal WIB.
 
+## v3.7 (2026-12-19)
+
+Optimalisasi kualitas/ukuran render NVENC, sinkronisasi timestamp karakter `fa-zh`, serta pengetatan filter kebocoran ASR & OCR lintas judul:
+- **Sweet-Spot Kualitas & Ukuran NVENC (`profiles.yaml`, `cell_01_config.py`, `cell_07_render.py`):**
+  - Naikkan preset `NVENC_PRESET="p5"`, `CQ=31` (HEVC) / `27` (H.264), `NVENC_MAXRATE_FACTOR=2.0`, `NVENC_MIN_MAXRATE=1_200_000`, serta aktifkan `-spatial-aq 1 -aq-strength 8 -rc-lookahead 20 -bf 3 -b_ref_mode middle` (`-temporal-aq 1` khusus `h264_nvenc` agar aman di GPU T4 Turing).
+  - Verifikasi Episode 001 Colab T4: ukuran `21.26 MB` (tepat `2.00x` source `10.61 MB`), PSNR `47.16 dB` avg / `33.47 dB` min (vs lama `43.07` / `30.19 dB`), SSIM `0.9919`, tanpa macroblocking di frame transisi.
+- **Forced Alignment `funasr/fa-zh` & Filter Kebocoran ASR (`shared/funasr_verify.py`):**
+  - Bump ke `paraformer-zh-v5`: tambah `_get_fa_model()` & `_align_funasr_timestamps()` (`funasr/fa-zh`) untuk menghasilkan timestamp karakter 10ms saat `paraformer-zh` tidak mengembalikan `timestamp`/`sentence_info`, hilangkan syarat `_cjk_count > max_chars` di `_parse_funasr_result()`, turunkan `pause_split_s=0.45`, dan kembalikan `fsmn-vad` natural (`pad_s=0.06`, `merge_gap_s=0.25`) agar kalimat panjang & lirik BGM utuh.
+  - Tambah `for_gap=True` di `_is_valid_asr_segment()`: tolak 1-char tunggal, pasangan lemah (`_WEAK_SHORT_CHARS`), pengulangan identik (`我我`), fragmen 2-char `< 0.55s` atau `> 2.5s`, serta loop halusinasi `_PHRASE_REPEAT_RE` (`>= 4x`).
+- **Filter Perangkat/UI Latin & Padding ROI (`shared/multisub.py`, `shared/roi_probe.py`):**
+  - Tambah `_LATIN_DEVICE_UI_RE` di `is_latin_ocr_noise()` untuk menyaring teks bezel/UI seperti `MacBook Pro` / `iPhone 15 Pro` tanpa mengganggu dialog Inggris valid, serta lebarkan tipis `pad_top = min(0.055, 1.15 * med_h_val)` di `auto_probe_roi`.
+- **Pengujian (`tests/unit/test_plan_features.py`, `tests/unit/test_v3_pipeline.py`):** tambah `test_funasr_v5_short_token_timing_and_leak_filters` & `test_funasr_fa_zh_alignment_splits_merged_utterance` (**125 passed**).
+
 ## v3.6 (2026-12-18)
 
 Peningkatan akurasi transkripsi & terjemahan celah suara tanpa hardsub (`paraformer-zh-v4` + `[ASR]` contextual translate):

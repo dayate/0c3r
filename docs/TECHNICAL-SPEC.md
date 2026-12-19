@@ -20,7 +20,7 @@
   ├── Fuzzy Tracking (zh_match_score >= 0.85) + Majority Voting
   ├── Per-Episode Auto-Fallback (dur > 45s & dialog < 3 ──► re-run WIDE_ROI)
   ├── Kaggle 2x T4 Parallelism (OCR_WORKERS=2, round-robin CUDA_VISIBLE_DEVICES=0/1)
-  └── FunASR paraformer-zh-v4 + explicit fsmn-vad (default ON di Colab/Kaggle/CLI: ENABLE_FUNASR_VERIFY=True; opt-out --no-asr; WHISPER_ENABLED=False)
+  └── FunASR paraformer-zh-v5 + explicit fsmn-vad + fa-zh forced alignment (default ON di Colab/Kaggle/CLI: ENABLE_FUNASR_VERIFY=True; opt-out --no-asr; WHISPER_ENABLED=False)
         │
         ├──► Output: per_episode/{stem}_ocr.json & {stem}_zh.srt
         │
@@ -37,7 +37,7 @@
         ▼
 [Cell 6–9: Render, Retry & Merge]
   ├── ASS Generator (PlayResX/Y native, balanced 2-line, below_zh / static / dynamic blur)
-  ├── Parallel FFmpeg NVENC (RENDER_WORKERS=2/3, -preset p3, -hwaccel cuda, fallback libx264)
+  ├── Parallel FFmpeg NVENC (RENDER_WORKERS=2/3, -preset p5, -cq 31, -spatial-aq 1, -rc-lookahead 20, -bf 3 -b_ref_mode middle, maxrate 2.0x/min 1.2M, -hwaccel cuda, fallback libx264)
   ├── (Optional) Cell 7 Retry Failed Only (cell_07b_retry_failed.py: OCR/Translate/Render yang gagal)
   ├── Merge SRT + Chapter Timestamps + QA Density Report
   └── (Optional) Outlier-Only Merge Normalization + concat -c copy -movflags +faststart
@@ -102,7 +102,7 @@
   2. Ekstrak *frame* dengan `WIDE_ROI = (0.05, 0.50, 0.95, 0.95)` melalui `compute_crop_rect` (koordinat genap).
   3. Jalankan RapidOCR GPU (`Det.limit_type="max"`, `Det.limit_side_len=960`) dan hitung pita dialog utama (`detect_dialog_band`).
   4. Hitung batas atas/bawah memakai persentil P10–P90 (bila `>= 4` deteksi) dan padding rapat:
-     * Atas: `pad_top = min(0.04, 0.75 * med_h_val)`, `y_top = max(0.0, y_min - pad_top)`.
+     * Atas: `pad_top = min(0.055, 1.15 * med_h_val)`, `y_top = max(0.0, y_min - pad_top)`.
      * Bawah: `pad_bot = 0.55 * med_h_val`, `y_bot = min(1.0, y_max + pad_bot)`.
      * Kiri/Kanan: `x: [0.04, 0.96]`.
   5. Simpan `roi` dan `roi_locked` ke `drama_context.yaml` beserta gambar `roi_preview.jpg` (kotak ROI merah pada frame sampel terbaik).
@@ -129,9 +129,9 @@
 * **Fingerprint OCR (`ocr_fingerprint`):**
   * Mengunci `profile`, `ocr`, `fps`, `roi`, `min_conf`, `upscale`, `max_width`, `gate`, `gate_min`, `dedupe`, `batch`, `multi_subtitle`, `namecard_mode`, `dialog_band`, `overlay_roi`, `dialog_band_strict`, `track_fuzzy_min`, `native_crop_v3: 1`, `coarse_stride`, `ocr_model_version`, `v31_opt: 1`, dan `det_limit: "max:960"`.
 
-* **FunASR Pelengkap & Verifikasi (`shared/funasr_verify.py`, `cell_05_whisper.py`):** aktif default di Colab/Kaggle/CLI (`ENABLE_FUNASR_VERIFY=True`, opt-out via `--no-asr`), memakai `paraformer-zh-v4` (`hub="hf"`) + `fsmn-vad` + `ct-punc` + *hotword* (`names`, `terms`, `characters[].zh` dari `drama_context.yaml`):
+* **FunASR Pelengkap & Verifikasi (`shared/funasr_verify.py`, `cell_05_whisper.py`):** aktif default di Colab/Kaggle/CLI (`ENABLE_FUNASR_VERIFY=True`, opt-out via `--no-asr`), memakai `paraformer-zh-v5` (`hub="hf"`) + `fsmn-vad` + `ct-punc` + `funasr/fa-zh` (*forced alignment*) + *hotword* (`names`, `terms`, `characters[].zh` dari `drama_context.yaml`):
   * Menjaga segmen OCR `conf >= 0.75` tetap utuh; hanya mengoreksi OCR `conf < 0.75` bila *overlap* `>= 45%` dan rasio panjang CJK `0.4..2.5` (`source="funasr-verify"`).
-  * Mengisi celah kosong OCR `>= 1.0s` lewat *explicit* `fsmn-vad` speech-interval slicing (`_extract_vad_speech_intervals`: merge jeda `< 0.25s`, padding `0.06s`, min `0.30s`) + `sentence_timestamp=True` (`source="funasr-gap"`, `bbox=None`), memecah kalimat panjang menjadi `<= 20` huruf pada tanda baca/jeda `>= 0.6s`, membuang pronoun tunggal (`我/你/他/她/这/那/...`) & pengulangan senandung/SFX (`啦啦啦`, `嘎嘎嘎`), serta *graceful fallback* ke OCR murni bila FunASR gagal dimuat.
+  * Mengisi celah kosong OCR `>= 1.0s` lewat *explicit* `fsmn-vad` speech-interval slicing (`_extract_vad_speech_intervals`: merge jeda `< 0.25s`, padding `0.06s`, min `0.30s`), *forced alignment* karakter 10ms (`_get_fa_model`, `_align_funasr_timestamps` via `funasr/fa-zh`), serta pemecahan token tanpa syarat (`pause_split_s=0.45`, `max_chars=20`, `source="funasr-gap"`, `bbox=None`). Filter `for_gap=True` membuang 1-char tunggal, pasangan lemah (`_WEAK_SHORT_CHARS`), fragmen 2-char `< 0.55s` atau `> 2.5s`, pengulangan senandung/SFX, serta loop halusinasi `_PHRASE_REPEAT_RE` (`>= 4x`), sementara `is_latin_ocr_noise` menyaring label UI/perangkat (`_LATIN_DEVICE_UI_RE`). *Graceful fallback* ke OCR murni bila FunASR gagal dimuat.
 
 ### 3.4. Konteks & Translate (`translate_episode`)
 * **Auto-Glossary (Opsional, 1x per Drama):**
@@ -148,7 +148,7 @@
 
 ### 3.5. Render Hardsub, Retry & Merge
 * **ASS Styling:** `build_ass_content` (`PlayResX/Y` native, balanced 2-line `_wrap_text`, mode `SUB_POS_MODE="below_zh"` berbasis `_median_dialog_band`, default `BLUR_MODE="none"`, tersedia juga `static` dan `dynamic` dengan batas aman `BLUR_MAX_SEGMENTS=120`).
-* **Encoding Paralel & Penamaan Output:** `render_episodes` menjalankan `RENDER_WORKERS` (`2` di Colab/PC, `3` di Kaggle) dengan 1x `probe()` per episode, prioritas `hevc_nvenc` / `h264_nvenc` (`NVENC_PRESET="p3"`, `NVENC_HWACCEL=True`), fallback `libx264` (`CRF=26`), serta penamaan output otomatis sesuai judul (`001 - <Judul>.mp4` via `rendered_episode_filename`, kompatibel mundur dengan `*_id_hardsub.mp4` via `find_rendered_episode_path`).
+* **Encoding Paralel & Penamaan Output:** `render_episodes` menjalankan `RENDER_WORKERS` (`2` di Colab/PC, `3` di Kaggle) dengan 1x `probe()` per episode, prioritas `hevc_nvenc` / `h264_nvenc` (`NVENC_PRESET="p5"`, `CQ 31` HEVC / `27` H.264, `-spatial-aq 1 -aq-strength 8 -rc-lookahead 20 -bf 3 -b_ref_mode middle`, `NVENC_MAXRATE_FACTOR=2.0`, `NVENC_MIN_MAXRATE=1_200_000`, `NVENC_HWACCEL=True`), fallback `libx264` (`CRF=26`), serta penamaan output otomatis sesuai judul (`001 - <Judul>.mp4` via `rendered_episode_filename`, kompatibel mundur dengan `*_id_hardsub.mp4` via `find_rendered_episode_path`).
 * **Retry Gagal-Saja (`cell_07b_retry_failed.py`):** `find_failed_episodes` mendeteksi episode yang kehilangan `*_ocr.json`, memiliki `*_review.json` / `*_id.srt` belum lengkap, atau belum punya video hardsub (baru maupun lama), lalu mereset cooldown API (`_DOWN_UNTIL`, `_COUNT_429`) dan mengulang hanya episode gagal.
 * **Merge & Fast-Skip Resume:** Merge SRT (`<Judul> - Full ID.srt`, `<Judul> - Full ZH.srt`, `<Judul> - Chapters.txt`) beserta laporan kepadatan (`qa_density.py`). Untuk video maraton (`cell_09_merge_vid.py`), output `<Judul> - Full ID Hardsub.mp4` otomatis dilewati saat resume bila sudah ada & lebih baru dari episode render; fungsi `seragam()` membandingkan `_stream_sig()` (mengabaikan `profile` dan urutan stream) sehingga episode seragam langsung digabung via `concat -c copy -movflags +faststart`, dan jika parameter stream berbeda antarepisode, hanya *outlier* yang dinormalisasi ke `work/merge_norm/` sebelum `concat`. Di `cell_03_extract.py`, episode yang sudah valid di `*_ocr.json` dilewati tanpa memanggil `ffprobe`.
 
@@ -175,4 +175,4 @@
 | `TRANSLATE_MODE` | Line-cache | `episode` | Konteks penuh (`chunk=80`, `LLAMA_CHUNK=25`, `bisect_min=10`) |
 | `TRANSLATE_ON_ERR` | `raise` | `continue` | Non-blocking batch dengan `*_review.json` + Cell Retry |
 | `OCR_WORKERS` | `1` | `1` (Colab) / `2` (Kaggle) | Paralel 2x T4 di Kaggle |
-| `RENDER_WORKERS` | `1` | `2` (Colab/PC) / `3` (Kaggle) | Render NVENC paralel (`p3`, `hwaccel=True`) |
+| `RENDER_WORKERS` | `1` | `2` (Colab/PC) / `3` (Kaggle) | Render NVENC paralel (`p5`, `CQ 31`, `hwaccel=True`) |

@@ -209,7 +209,7 @@ def auto_probe_roi(videos, base_out_dir, engine_fn, n_frames=18,
             else:
                 y_min = min(b[1] for b in dialog_boxes)
                 y_max = max(b[3] for b in dialog_boxes)
-            pad_top = min(0.04, 0.75 * med_h_val)
+            pad_top = min(0.055, 1.15 * med_h_val)
             pad_bot = 0.55 * med_h_val
             y_top = round(max(0.0, float(y_min) - pad_top), 4)
             y_bot = round(min(1.0, float(y_max) + pad_bot), 4)
