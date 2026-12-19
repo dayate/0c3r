@@ -211,16 +211,31 @@ def _fmt_bytes(num_bytes):
     return f"{int(num_bytes)} B"
 
 
+def _fmt_dur(sec):
+    s = max(0.0, float(sec or 0.0))
+    if s < 60.0:
+        return f"{s:.1f}s"
+    total_s = int(round(s))
+    m, rem_s = divmod(total_s, 60)
+    if m < 60:
+        return f"{m}m {rem_s:02d}s"
+    h, m = divmod(m, 60)
+    return f"{h}h {m:02d}m {rem_s:02d}s"
+
+
 def _print_batch_summary(summary):
-    print("\n=== Ringkasan Batch Mode ===", flush=True)
+    print("\n" + "=" * 70, flush=True)
+    print("RINGKASAN BATCH MODE", flush=True)
     print(
         f"Order: {summary.get('order')} | Stages: {', '.join(summary.get('stages') or ())} | "
-        f"Total waktu: {summary.get('elapsed_s', 0.0):.1f}s",
+        f"Total waktu: {_fmt_dur(summary.get('elapsed_s', 0.0))}",
         flush=True,
     )
+    print("=" * 70, flush=True)
     for w in summary.get("warnings") or ():
         print(f"[batch] PERINGATAN: {w}", flush=True)
-    print("Series | Status | Stages | Waktu | Local Freed | Catatan", flush=True)
+    headers = ("Series", "Status", "Stages", "Waktu", "Local Freed", "Catatan")
+    rows = []
     for rec in summary.get("series") or ():
         note = rec.get("error") or ""
         if not note and rec.get("status") == "INCOMPLETE":
@@ -228,14 +243,23 @@ def _print_batch_summary(summary):
             note = f"sisa ocr={rem.get('ocr', 0)}, tr={rem.get('translate', 0)}, render={rem.get('render', 0)}"
         elif rec.get("retry_ran") and not note:
             note = "auto-retry OK"
-        print(
-            f"{rec.get('name')} | {rec.get('status')} | "
-            f"{','.join(rec.get('stages_done') or ()) or '-'} | "
-            f"{rec.get('elapsed_s', 0.0):.1f}s | "
-            f"{_fmt_bytes(rec.get('freed_local_bytes', 0))} | "
-            f"{note or '-'}",
-            flush=True,
-        )
+        rows.append((
+            str(rec.get("name") or "-"),
+            str(rec.get("status") or "-"),
+            ",".join(rec.get("stages_done") or ()) or "-",
+            _fmt_dur(rec.get("elapsed_s", 0.0)),
+            _fmt_bytes(rec.get("freed_local_bytes", 0)),
+            note or "-",
+        ))
+    widths = [max([len(headers[i])] + [len(r[i]) for r in rows]) for i in range(len(headers))]
+    fmt_row = lambda cols: " | ".join(cols[i].ljust(widths[i]) if i not in (3, 4) else cols[i].rjust(widths[i]) for i in range(len(headers)))
+    print(fmt_row(headers), flush=True)
+    print("-+-".join("-" * w for w in widths), flush=True)
+    for r in rows:
+        print(fmt_row(r), flush=True)
+
+
+_SUBA_TQDM_PREFIXES = ("[extract]", "[ocr]", "[whisper]", "[funasr]", "[tr]", "[render", "[retry-", "[uji]")
 
 
 class _BatchTqdm:
@@ -258,7 +282,8 @@ class _BatchTqdm:
         self._last_emit = 0.0
         self._closed = False
         self._lock = threading.Lock()
-        self._emit(force=True, done=False)
+        if self.total > 0:
+            self._emit(force=True, done=False)
 
     def _emit(self, force=False, done=False):
         cb = self._on_progress
@@ -299,8 +324,7 @@ class _BatchTqdm:
     def update(self, n=1):
         with self._lock:
             self.n += int(n or 0)
-            force = self.total > 0 and self.n >= self.total
-            self._emit(force=force, done=False)
+            self._emit(force=False, done=False)
 
     def set_postfix_str(self, s="", refresh=False):
         with self._lock:
@@ -341,7 +365,13 @@ def _patch_tqdm_for_batch(ns, progress_cb):
     # saat import, dan fungsi | None meledak dengan TypeError.
     class _BatchBar(_BatchTqdm):
         def __init__(self, *args, **kwargs):
-            kwargs.setdefault("on_progress", progress_cb)
+            desc = kwargs.get("desc")
+            if desc is None and len(args) >= 2:
+                desc = args[1]
+            if str(desc or "").strip().startswith(_SUBA_TQDM_PREFIXES):
+                kwargs.setdefault("on_progress", progress_cb)
+            else:
+                kwargs["on_progress"] = None
             super().__init__(*args, **kwargs)
 
     _tqdm_mod.tqdm = _BatchBar
@@ -392,6 +422,10 @@ def run_batch_pipeline(
     summary_path=None,
     progress_cb=None,
     status_cb=None,
+    print_summary=True,
+    emit_done=True,
+    series_index_offset=0,
+    series_total_override=None,
 ):
     """Run selected Suba pipeline stages across multiple series sequentially."""
     if order not in BATCH_VALID_ORDERS:
@@ -532,11 +566,14 @@ def run_batch_pipeline(
     try:
         with _patch_tqdm_for_batch(ns, progress_cb):
             if order == "series_first":
+                disp_tot = int(series_total_override or len(queue))
                 for idx, entry in enumerate(queue, 1):
+                    disp_idx = int(series_index_offset or 0) + idx
                     rec = rec_by_key[entry["key"]]
                     t_s0 = time.time()
                     _stop_active_debug_log(ns)
-                    print(f"\n[batch {idx}/{len(queue)}] === Series: {entry['name']} ===", flush=True)
+                    bar = "=" * 70
+                    print(f"\n{bar}\n[{disp_idx}/{disp_tot}] Series: {entry['name']}\n{bar}", flush=True)
                     try:
                         _prepare_series(entry)
                         merge_checked = False
@@ -550,8 +587,8 @@ def run_batch_pipeline(
                             if stg == "merge_vid" and not merge_ok:
                                 continue
                             _emit_status(status_cb, {
-                                "series_idx": idx,
-                                "series_total": len(queue),
+                                "series_idx": disp_idx,
+                                "series_total": disp_tot,
                                 "series": entry["name"],
                                 "stage": stg,
                                 "order": order,
@@ -624,9 +661,11 @@ def run_batch_pipeline(
                         rec["status"] = "DONE"
     finally:
         ns["_BATCH_NON_INTERACTIVE"] = prev_non_interactive
-        _emit_status(status_cb, {"series_idx": len(queue), "series_total": len(queue), "series": "", "stage": "done", "order": order})
+        if emit_done:
+            _emit_status(status_cb, {"series_idx": len(queue), "series_total": len(queue), "series": "", "stage": "done", "order": order})
 
     _stop_active_debug_log(ns)
     summary = _build_and_save_summary(in_progress=False)
-    _print_batch_summary(summary)
+    if print_summary:
+        _print_batch_summary(summary)
     return summary

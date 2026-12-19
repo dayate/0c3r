@@ -361,7 +361,8 @@ def apply_notebook_profile(name, preserve_overrides=False):
         _apply_val("NAMECARD_MODE", "namecard_mode", str)
         _apply_val("SUB_POS_MODE", "sub_pos_mode", str)
         _apply_val("LLAMA_CHUNK", "llama_chunk", int)
-        print("Profil:", PROFILE, "|", _p.get("note", ""))
+        if not (os.environ.get("SUBA_CLI_MODE") == "1" and os.environ.get("SUBA_VERBOSE") != "1"):
+            print("Profil:", PROFILE, "|", _p.get("note", ""))
 
     _dn = str(globals().get("DRAMA_NAME") or "").strip()
     _plat = _p.get("platform") or (
@@ -1074,7 +1075,8 @@ if not _MANUAL_EP_OVERRIDE and MAX_EPISODES != 0 and os.path.isdir(_in_root_cfg)
 _n_vid_cfg = len(list_episode_videos(EPISODES_DIR, MAX_EPISODES)) if (MAX_EPISODES != 0 and not _SERIES_NEEDS_SELECTION) else 0
 _n_img_cfg = len(find_context_images(EPISODES_DIR)) if not _SERIES_NEEDS_SELECTION else 0
 _n_meta_cfg = len(find_context_metadata_files(EPISODES_DIR)) if (not _SERIES_NEEDS_SELECTION and "find_context_metadata_files" in globals()) else 0
-if _picker_ui_cfg is None:
+_cli_quiet_cfg = (os.environ.get("SUBA_CLI_MODE") == "1" and os.environ.get("SUBA_VERBOSE") != "1")
+if _picker_ui_cfg is None and not _cli_quiet_cfg:
     if _SERIES_NEEDS_SELECTION:
         print(f"Series terdeteksi    : {len(_SERIES_ENTRIES)} folder di {_in_root_cfg}")
         print("Status pilihan       : BELUM DIPILIH — pilih series di dropdown di atas sebelum lanjut ke Cell 3–9.")

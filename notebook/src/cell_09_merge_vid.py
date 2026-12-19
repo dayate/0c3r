@@ -142,7 +142,7 @@ if MERGE_ALL_VIDEOS:
             except OSError:
                 _skip_merged = False
         if _skip_merged:
-            print("Video maraton hardsub sudah ada (skip):", out_merged_mp4)
+            print("[merge-vid] Video maraton hardsub sudah ada (skip):", out_merged_mp4)
             if callable(globals().get("sync_active_series_done")):
                 sync_active_series_done("merge_vid")
         else:
@@ -213,6 +213,6 @@ if MERGE_ALL_VIDEOS:
                         + _aud_flags + ["-movflags", "+faststart", out_merged_mp4],
                         check=True,
                     )
-            print("Video maraton hardsub selesai:", out_merged_mp4)
+            print("[merge-vid] Video maraton hardsub selesai:", out_merged_mp4)
             if callable(globals().get("sync_active_series_done")):
                 sync_active_series_done("merge_vid")

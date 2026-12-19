@@ -145,7 +145,9 @@ class _TeeWriter:
         return getattr(object.__getattribute__(self, "_stream"), name)
 
 
-def _install_debug_log(lazy=False, announce=True):
+def _install_debug_log(lazy=False, announce=None):
+    if announce is None:
+        announce = not (os.environ.get("SUBA_CLI_MODE") == "1" and os.environ.get("SUBA_VERBOSE") != "1")
     global _LOG_PATH
     base = globals().get("BASE_OUT_DIR")
     if getattr(sys.stdout, "_suba_debug_tee", False):

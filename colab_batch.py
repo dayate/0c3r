@@ -1,3 +1,4 @@
+from collections import deque
 import argparse
 import configparser
 import json
@@ -168,24 +169,122 @@ def find_colab_executable():
     )
 
 
+class _CliStreamRenderer:
+    """Render remote @@SUBA_PROG@@ ticks as a live single-line TTY bar and filter CLI banner noise."""
+
+    PROG_PREFIX = "@@SUBA_PROG@@"
+    PROG_CLEAR = "@@SUBA_PROG_CLEAR@@"
+
+    def __init__(self, stream=None, is_tty=None, verbose=False):
+        self.stream = sys.stdout if stream is None else stream
+        if is_tty is None:
+            try:
+                is_tty = bool(self.stream.isatty())
+            except Exception:
+                is_tty = False
+        self.is_tty = bool(is_tty)
+        self.verbose = bool(verbose)
+        self._live_len = 0
+        self._in_update_banner = False
+
+    def _is_colab_update_banner(self, line):
+        s = line.strip()
+        if "A new version of Colab CLI is available" in s:
+            self._in_update_banner = True
+            return True
+        if self._in_update_banner:
+            if not s or "google-colab-cli" in s or "pip install" in s or "uv tool upgrade" in s:
+                if "google-colab-cli" in s:
+                    self._in_update_banner = False
+                return True
+            self._in_update_banner = False
+        return False
+
+    def clear_live(self):
+        if self.is_tty and self._live_len > 0:
+            self.stream.write("\r" + (" " * self._live_len) + "\r")
+            self.stream.flush()
+            self._live_len = 0
+
+    def feed_line(self, raw_line):
+        line = str(raw_line).rstrip("\r\n")
+        if line.startswith(self.PROG_PREFIX):
+            payload = line[len(self.PROG_PREFIX):]
+            if self.is_tty:
+                try:
+                    cols = shutil.get_terminal_size((100, 24)).columns
+                except Exception:
+                    cols = 100
+                max_w = max(40, int(cols) - 1)
+                if len(payload) > max_w:
+                    payload = payload[: max_w - 3] + "..."
+                pad = " " * max(0, self._live_len - len(payload))
+                self.stream.write("\r" + payload + pad)
+                self.stream.flush()
+                self._live_len = len(payload)
+            return
+        if line.strip() == self.PROG_CLEAR:
+            self.clear_live()
+            return
+        if not self.verbose and self._is_colab_update_banner(line):
+            return
+        self.clear_live()
+        self.stream.write(line + "\n")
+        self.stream.flush()
+
+    def finish(self):
+        self.clear_live()
+
+
 class ColabCli:
     """Thin wrapper around the google-colab-cli executable."""
 
-    def __init__(self, exe=None):
+    def __init__(self, exe=None, verbose=False):
         self.exe = exe or find_colab_executable()
+        self.verbose = bool(verbose)
 
     def _run(self, args, input_text=None, capture=False, check=True):
         cmd = [self.exe] + list(args)
-        kwargs = {"text": True, "encoding": "utf-8", "errors": "replace"}
-        if input_text is not None:
-            kwargs["input"] = input_text
         if capture:
-            kwargs["capture_output"] = True
-        res = subprocess.run(cmd, **kwargs)
-        if check and res.returncode != 0:
-            err = (res.stderr or res.stdout or "").strip() if capture else f"exit code {res.returncode}"
+            res = subprocess.run(cmd, input=input_text, text=True, encoding="utf-8", errors="replace", capture_output=True)
+            if check and res.returncode != 0:
+                err = (res.stderr or res.stdout or "").strip()
+                raise RuntimeError(f"Perintah `{' '.join(cmd)}` gagal: {err}")
+            return res
+
+        env = dict(os.environ)
+        env["PYTHONUNBUFFERED"] = "1"
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE if input_text is not None else None,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            env=env,
+        )
+        if input_text is not None and proc.stdin is not None:
+            try:
+                proc.stdin.write(input_text)
+                proc.stdin.close()
+            except OSError:
+                pass
+        renderer = _CliStreamRenderer(verbose=self.verbose)
+        tail = deque(maxlen=25)
+        try:
+            if proc.stdout is not None:
+                for raw_line in proc.stdout:
+                    tail.append(raw_line.rstrip("\r\n"))
+                    renderer.feed_line(raw_line)
+            rc = proc.wait()
+        finally:
+            renderer.finish()
+        if check and rc != 0:
+            err = "\n".join(tail).strip() or f"exit code {rc}"
             raise RuntimeError(f"Perintah `{' '.join(cmd)}` gagal: {err}")
-        return res
+        return subprocess.CompletedProcess(cmd, rc)
 
     def sessions_output(self):
         return self._run(["sessions"], capture=True, check=False)
@@ -339,16 +438,33 @@ def print_series_table(duanju_root, env_map=None, rclone_remote=None, rclone_sub
         print(f"[list] Tidak ada series terdeteksi di {source_label}")
         return entries
     print(f"\nSeries di {source_label} ({len(entries)} total):")
-    print(" # | Status      | Series | Ep | OCR | TR | Render | SRT | Video")
+    headers = ("#", "Status", "Series", "Ep", "OCR", "TR", "Render", "SRT", "Video")
+    rows = []
     for idx, e in enumerate(entries, 1):
         conf = " [KONFLIK]" if e.get("conflict") else ""
         srt_lbl = "-" if e.get("merged_srt") is None else ("Ya" if e["merged_srt"] else "-")
         vid_lbl = "-" if e.get("merged_video") is None else ("Ya" if e["merged_video"] else "-")
-        print(
-            f"{idx:2d} | {e['status']:<11} | {e['name']}{conf} | "
-            f"{e['total_eps']} | {e['ocr_done']} | {e['tr_done']} | "
-            f"{e['render_done']} | {srt_lbl} | {vid_lbl}"
-        )
+        rows.append((
+            str(idx),
+            str(e["status"]),
+            f"{e['name']}{conf}",
+            str(e["total_eps"]),
+            str(e["ocr_done"]),
+            str(e["tr_done"]),
+            str(e["render_done"]),
+            srt_lbl,
+            vid_lbl,
+        ))
+    widths = [max([len(headers[i])] + [len(r[i]) for r in rows]) for i in range(len(headers))]
+    right_cols = {0, 3, 4, 5, 6}
+    fmt_row = lambda cols: " | ".join(
+        cols[i].rjust(widths[i]) if i in right_cols else cols[i].ljust(widths[i])
+        for i in range(len(headers))
+    )
+    print(fmt_row(headers))
+    print("-+-".join("-" * w for w in widths))
+    for r in rows:
+        print(fmt_row(r))
     return entries
 
 
@@ -392,16 +508,20 @@ def _write_temp_secrets_file(secrets_dict):
     return tmp_path
 
 
-def _build_bootstrap_code(branch, drive_mode, rclone_remote, rclone_subpath, enable_asr=True):
+def _build_bootstrap_code(branch, drive_mode, rclone_remote, rclone_subpath, enable_asr=True, verbose=False):
     lines = [
         "import os, subprocess, sys",
+        "os.environ['SUBA_CLI_MODE'] = '1'",
+        "os.environ['HF_HUB_DISABLE_PROGRESS_BARS'] = '1'",
+        "os.environ['PYTHONWARNINGS'] = 'ignore::SyntaxWarning'",
+        f"os.environ['SUBA_VERBOSE'] = {'1' if verbose else '0'!r}",
         f"REPO_DIR = '/content/Suba'",
         f"BRANCH = {branch!r}",
         f"if os.path.isdir(os.path.join(REPO_DIR, '.git')):",
-        f"    subprocess.run(['git', '-C', REPO_DIR, 'fetch', '--depth', '1', 'origin', BRANCH], check=True)",
-        f"    subprocess.run(['git', '-C', REPO_DIR, 'reset', '--hard', 'FETCH_HEAD'], check=True)",
+        f"    subprocess.run(['git', '-C', REPO_DIR, 'fetch', '-q', '--depth', '1', 'origin', BRANCH], check=True)",
+        f"    subprocess.run(['git', '-C', REPO_DIR, 'reset', '-q', '--hard', 'FETCH_HEAD'], check=True)",
         f"else:",
-        f"    subprocess.run(['git', 'clone', '--depth', '1', '--branch', BRANCH, {DEFAULT_REPO_URL!r}, REPO_DIR], check=True)",
+        f"    subprocess.run(['git', 'clone', '-q', '--depth', '1', '--branch', BRANCH, {DEFAULT_REPO_URL!r}, REPO_DIR], check=True)",
         "src_dir = os.path.join(REPO_DIR, 'notebook', 'src')",
         "if src_dir not in sys.path: sys.path.insert(0, src_dir)",
         "import colab_cli_runner",
@@ -483,15 +603,17 @@ def cmd_run(args, cli=None):
         "provider": args.provider,
         "blur_mode": args.blur_mode,
         "output_720p": bool(args.output_720p),
+        "verbose": bool(args.verbose),
         "secret_keys_loaded": sorted(secrets.keys()),
     }
     if args.dry_run:
         print(json.dumps(plan_summary, ensure_ascii=False, indent=2), flush=True)
         return 0
 
-    cli = cli or ColabCli()
+    cli = cli or ColabCli(verbose=bool(args.verbose))
     cli.ensure_session(session, gpu=gpu, high_mem=bool(args.high_mem))
 
+    live_progress = bool(sys.stdout.isatty() and not args.verbose)
     remote_cfg = {
         "selection": selection,
         "order": args.order,
@@ -504,6 +626,8 @@ def cmd_run(args, cli=None):
         "OUTPUT_720P": bool(args.output_720p),
         "MAX_EPISODES": int(args.max_episodes),
         "ENABLE_FUNASR_VERIFY": not args.no_asr,
+        "verbose": bool(args.verbose),
+        "live_progress": live_progress,
         "secrets_path": DEFAULT_REMOTE_SECRETS,
         "drive_mode": drive_mode,
         "rclone_remote": rclone_remote,
@@ -522,7 +646,14 @@ def cmd_run(args, cli=None):
 
         cli.exec_code(
             session,
-            _build_bootstrap_code(branch, drive_mode, rclone_remote, rclone_subpath, enable_asr=(not args.no_asr)),
+            _build_bootstrap_code(
+                branch,
+                drive_mode,
+                rclone_remote,
+                rclone_subpath,
+                enable_asr=(not args.no_asr),
+                verbose=bool(args.verbose),
+            ),
             timeout=0,
         )
         if drive_mode == "drivemount":
@@ -608,6 +739,7 @@ def build_parser():
     p_run.add_argument("--rclone-subpath", default=None, help=f"Subfolder Drive untuk di-mount (default: {DEFAULT_RCLONE_SUBPATH})")
     p_run.add_argument("--duanju-root", default=None, help="Path duanju lokal untuk --pick")
     p_run.add_argument("--branch", default=None, help=f"Branch repo GitHub (default: {DEFAULT_BRANCH})")
+    p_run.add_argument("-v", "--verbose", action="store_true", help="Tampilkan log penuh tanpa filter atau live progress bar")
     p_run.add_argument("--dry-run", action="store_true", help="Validasi config, Drive mode, dan secrets tanpa menyewa VM")
 
     p_list = sub.add_parser("list", help="Lihat daftar & progres series (lokal atau Drive API) tanpa menyewa GPU")

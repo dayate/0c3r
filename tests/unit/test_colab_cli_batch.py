@@ -532,3 +532,90 @@ def test_cli_retry_md5_cache_skip_filters_and_uv_setup(tmp_path, monkeypatch):
     colab_cli_runner.ensure_runtime_deps(repo_dir=BASE, branch="main", enable_asr=True)
     assert any(c[0] == "/usr/bin/uv" and "funasr" in c and "modelscope" not in c for c in cmds)
     assert popen_cmds and "fonts-noto-core" in popen_cmds[0]
+
+
+def test_cli_stream_renderer_live_tty_and_banner_filter():
+    import io
+
+    # 1. TTY mode: live ticks overwrite with \r, cleared on normal line & PROG_CLEAR, banner suppressed
+    buf_tty = io.StringIO()
+    r_tty = colab_batch._CliStreamRenderer(stream=buf_tty, is_tty=True, verbose=False)
+    r_tty.feed_line("A new version of Colab CLI is available (0.2.0 -> 0.3.0)")
+    r_tty.feed_line("Run `uv tool upgrade google-colab-cli` to upgrade.")
+    r_tty.feed_line("@@SUBA_PROG@@  [ocr]      [####----------------]  20%  16/80")
+    r_tty.feed_line("@@SUBA_PROG@@  [ocr]      [########------------]  40%  32/80")
+    r_tty.feed_line("@@SUBA_PROG_CLEAR@@")
+    r_tty.feed_line("[ocr] selesai: 80 diproses")
+    r_tty.finish()
+    out_tty = buf_tty.getvalue()
+    assert "A new version of Colab CLI" not in out_tty
+    assert "uv tool upgrade" not in out_tty
+    assert "\r  [ocr]" in out_tty
+    assert "[ocr] selesai: 80 diproses\n" in out_tty
+
+    # 2. verbose=True preserves Colab CLI update banner
+    buf_v = io.StringIO()
+    r_v = colab_batch._CliStreamRenderer(stream=buf_v, is_tty=False, verbose=True)
+    r_v.feed_line("A new version of Colab CLI is available (0.2.0 -> 0.3.0)")
+    r_v.feed_line("Run `uv tool upgrade google-colab-cli` to upgrade.")
+    assert "A new version of Colab CLI" in buf_v.getvalue()
+
+
+def test_make_cli_progress_printer_live_mode_skips_log_file(tmp_path, capsys):
+    from build_colab_nb import expand_includes
+
+    log_dir = tmp_path / "out_live"
+    log_dir.mkdir()
+    dbg_src = expand_includes(open(os.path.join(SRC, "cell_01c_debug_log.py"), encoding="utf-8").read(), SHARED)
+    ns_dbg = {"__name__": "__main__", "BASE_OUT_DIR": str(log_dir)}
+    orig_out, orig_err = sys.stdout, sys.stderr
+    try:
+        exec(compile(dbg_src, "dbg_live", "exec"), ns_dbg)
+        prog_cb, stat_cb = colab_cli_runner.make_cli_progress_printer(interval_s=0.0, live_progress=True)
+        stat_cb({"series_idx": 1, "series_total": 2, "series": "S1", "stage": "ocr"})
+        prog_cb({"desc": "[ocr]", "n": 1, "total": 2, "postfix": "ep01.mp4", "rate": 1.0, "eta": 1.0, "done": False})
+        prog_cb({"desc": "[ocr]", "n": 2, "total": 2, "postfix": "ep02.mp4", "rate": 1.0, "eta": 0.0, "done": True})
+        ns_dbg["stop_debug_log"](quiet=True)
+    finally:
+        sys.stdout, sys.stderr = orig_out, orig_err
+
+    out = capsys.readouterr().out
+    assert "@@SUBA_PROG@@" in out
+    assert "@@SUBA_PROG_CLEAR@@" in out
+    assert "-> stage: ocr" in out
+    log_txt = (log_dir / "log-colab.txt").read_text(encoding="utf-8")
+    assert "@@SUBA_PROG@@" not in log_txt
+    assert "-> stage: ocr" in log_txt
+
+
+def test_cli_quiet_mode_suppresses_config_and_debug_log_banners(tmp_path, capsys, monkeypatch):
+    from build_colab_nb import expand_includes
+
+    cfg_src = expand_includes(open(os.path.join(SRC, "cell_01_config.py"), encoding="utf-8").read(), SHARED)
+    dbg_src = expand_includes(open(os.path.join(SRC, "cell_01c_debug_log.py"), encoding="utf-8").read(), SHARED)
+    out_dir = tmp_path / "out_q"
+    out_dir.mkdir()
+
+    monkeypatch.setenv("SUBA_CLI_MODE", "1")
+    monkeypatch.setenv("SUBA_VERBOSE", "0")
+    ns = {"__name__": "__main__", "MAX_EPISODES": 0, "BASE_OUT_DIR": str(out_dir)}
+    orig_out, orig_err = sys.stdout, sys.stderr
+    try:
+        exec(compile(cfg_src, "cfg_q", "exec"), ns)
+        ns["BASE_OUT_DIR"] = str(out_dir)
+        exec(compile(dbg_src, "dbg_q", "exec"), ns)
+        ns["stop_debug_log"](quiet=True)
+    finally:
+        sys.stdout, sys.stderr = orig_out, orig_err
+    out = capsys.readouterr().out
+    assert "Profil:" not in out
+    assert "[debug-log] aktif" not in out
+
+
+def test_colab_batch_dry_run_verbose_flag(tmp_path, capsys):
+    env_p = tmp_path / ".env.colab"
+    env_p.write_text("GEMINI_API_KEY=k1\n", encoding="utf-8")
+    rc = colab_batch.main(["run", "--env-file", str(env_p), "--drive-mode", "drivemount", "--verbose", "--dry-run"])
+    assert rc == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["verbose"] is True

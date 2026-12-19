@@ -64,9 +64,9 @@ with open(merged_id_srt, "w", encoding="utf-8") as f_id, open(merged_zh_srt, "w"
 with open(chapter_txt, "w", encoding="utf-8") as fc:
     fc.write("\n".join(chapters))
 
-print(f"Total durasi: {fmt_hms(offset)} | Total baris: {len(merged_segs)}")
-print("SRT ID gabungan:", merged_id_srt)
-print("SRT ZH gabungan:", merged_zh_srt)
+print(f"[merge-srt] Total durasi: {fmt_hms(offset)} | Total baris: {len(merged_segs)}")
+print("[merge-srt] SRT ID:", merged_id_srt)
+print("[merge-srt] SRT ZH:", merged_zh_srt)
 
 
 def print_summary(stage_times, wall_total):

@@ -351,12 +351,23 @@ class GDriveClient:
                     break
                 done_bytes = end + 1
                 now = time.monotonic()
-                if done_bytes >= size or (now - last_log) >= 10.0:
-                    pct = int(round(100.0 * done_bytes / size))
-                    print(
-                        f"[drive-api] upload {name}: {pct}% ({done_bytes / (1024.0 * 1024.0):.1f}/{total_mb:.1f} MB)",
-                        flush=True,
-                    )
+                done_mb = done_bytes / (1024.0 * 1024.0)
+                pct = int(round(100.0 * done_bytes / size))
+                live_mode = os.environ.get("SUBA_LIVE_PROGRESS") == "1"
+                if live_mode and done_bytes < size and (now - last_log) >= 1.0:
+                    stream = sys.stdout._stream if getattr(sys.stdout, "_suba_debug_tee", False) else sys.stdout
+                    stream.write(f"@@SUBA_PROG@@  [drive] upload {name}: {pct:3d}% ({done_mb:.1f}/{total_mb:.1f} MB)\n")
+                    stream.flush()
+                    last_log = now
+                elif done_bytes >= size:
+                    if live_mode:
+                        stream = sys.stdout._stream if getattr(sys.stdout, "_suba_debug_tee", False) else sys.stdout
+                        stream.write("@@SUBA_PROG_CLEAR@@\n")
+                        stream.flush()
+                    print(f"  [drive] upload {name}: 100% ({total_mb:.1f} MB)", flush=True)
+                    last_log = now
+                elif not live_mode and (now - last_log) >= 15.0:
+                    print(f"  [drive] upload {name}: {pct}% ({done_mb:.1f}/{total_mb:.1f} MB)", flush=True)
                     last_log = now
                 if done_bytes < size and put_resp.status_code == 308:
                     offset = done_bytes

@@ -10,6 +10,8 @@ DEFAULT_REPO_DIR = "/content/Suba"
 DEFAULT_SECRETS_PATH = "/content/.suba_secrets.env"
 DEFAULT_RCLONE_CONF = "/tmp/.suba_rclone.conf"
 DEFAULT_MOUNT_POINT = "/content/drive/MyDrive/duanju"
+PROG_PREFIX = "@@SUBA_PROG@@"
+PROG_CLEAR = "@@SUBA_PROG_CLEAR@@"
 
 
 def _strip_quotes(val):
@@ -56,11 +58,12 @@ def _has_cuda_ep():
 
 def ensure_runtime_deps(repo_dir=DEFAULT_REPO_DIR, repo_url=DEFAULT_REPO_URL, branch="main", enable_asr=True):
     """Sync GitHub repo and install Suba GPU dependencies only if missing."""
+    quiet_cli = os.environ.get("SUBA_VERBOSE") != "1"
     if os.path.isdir(os.path.join(repo_dir, ".git")):
-        subprocess.run(["git", "-C", repo_dir, "fetch", "--depth", "1", "origin", branch], check=True)
-        subprocess.run(["git", "-C", repo_dir, "reset", "--hard", "FETCH_HEAD"], check=True)
+        subprocess.run(["git", "-C", repo_dir, "fetch", "-q", "--depth", "1", "origin", branch], check=True)
+        subprocess.run(["git", "-C", repo_dir, "reset", "-q", "--hard", "FETCH_HEAD"], check=True)
     else:
-        subprocess.run(["git", "clone", "--depth", "1", "--branch", branch, repo_url, repo_dir], check=True)
+        subprocess.run(["git", "clone", "-q", "--depth", "1", "--branch", branch, repo_url, repo_dir], check=True)
 
     rev = subprocess.check_output(["git", "-C", repo_dir, "rev-parse", "--short", "HEAD"], text=True).strip()
     os.environ["SUBA_REPO_DIR"] = repo_dir
@@ -88,9 +91,13 @@ def ensure_runtime_deps(repo_dir=DEFAULT_REPO_DIR, repo_url=DEFAULT_REPO_URL, br
 
     apt_proc = None
     if not os.path.isdir("/usr/share/fonts/truetype/noto"):
+        apt_kwargs = {"shell": True}
+        if quiet_cli:
+            apt_kwargs["stdout"] = subprocess.DEVNULL
+            apt_kwargs["stderr"] = subprocess.DEVNULL
         apt_proc = subprocess.Popen(
             "apt-get -qq update && apt-get -qq install -y fonts-noto-core fonts-dejavu-core",
-            shell=True,
+            **apt_kwargs,
         )
 
     try:
@@ -108,7 +115,9 @@ def ensure_runtime_deps(repo_dir=DEFAULT_REPO_DIR, repo_url=DEFAULT_REPO_URL, br
                 raise RuntimeError("CUDAExecutionProvider tidak terdaftar setelah install onnxruntime-gpu")
     finally:
         if apt_proc is not None:
-            apt_proc.wait()
+            rc_apt = apt_proc.wait()
+            if rc_apt not in (0, None):
+                print(f"[cli-setup] PERINGATAN: apt-get font exit code {rc_apt}", flush=True)
     return rev
 
 
@@ -200,10 +209,11 @@ def _drive_pull_series(client, entry, local_root, stages=None):
     _ensure_local_duanju_dirs(local_root)
     name = entry["name"]
     in_st = entry["in_status"]
+    t0 = time.monotonic()
     dst_in = os.path.join(local_root, "input", in_st, name)
-    print(f"[drive-api] pull input/{in_st}/{name} ...", flush=True)
+    print(f"  [drive] pull {in_st}/{name} ...", flush=True)
     n_in = client.download_tree(entry["in_id"], dst_in)
-    print(f"[drive-api] pull input selesai ({n_in} file)", flush=True)
+    n_out = 0
     out_st = entry.get("out_status")
     if out_st and entry.get("out_id"):
         dst_out = os.path.join(local_root, "output", out_st, name)
@@ -212,12 +222,12 @@ def _drive_pull_series(client, entry, local_root, stages=None):
             st_set = set(stages)
             if not ({"render", "merge_vid"} & st_set):
                 skip_out_dirs = {"episodes_hardsub_id", "merged"}
-        print(f"[drive-api] pull output/{out_st}/{name} ...", flush=True)
         try:
             n_out = client.download_tree(entry["out_id"], dst_out, skip_dirs=skip_out_dirs)
         except TypeError:
             n_out = client.download_tree(entry["out_id"], dst_out)
-        print(f"[drive-api] pull output selesai ({n_out} file)", flush=True)
+    dt = time.monotonic() - t0
+    print(f"  [drive] pull selesai: {n_in} input, {n_out} output ({_fmt_dur(dt)})", flush=True)
 
 
 def _read_source_folder_from_yaml(series_dir):
@@ -290,6 +300,7 @@ def _drive_push_series_state(client, base_folder_id, state_rec, local_root):
             state_rec["remote_in"] = (cur_in_st, cur_in_nm)
             state_rec["in_parent_id"] = dst_parent_id
 
+    t0 = time.monotonic()
     uploaded = 0
     if out_pair is not None:
         cur_out_st, cur_out_nm = out_pair
@@ -310,7 +321,8 @@ def _drive_push_series_state(client, base_folder_id, state_rec, local_root):
     label = (out_pair or in_pair or (None, state_rec.get("orig_name")))[1]
     in_lbl = in_pair[0] if in_pair else "-"
     out_lbl = out_pair[0] if out_pair else "-"
-    print(f"[drive-api] pushed {label} (in={in_lbl}, out={out_lbl}, uploaded={uploaded})", flush=True)
+    dt = time.monotonic() - t0
+    print(f"  [drive] push {label} -> in={in_lbl}, out={out_lbl} ({uploaded} file, {_fmt_dur(dt)})", flush=True)
     return in_pair, out_pair
 
 
@@ -334,14 +346,53 @@ def _fmt_eta(sec):
     return f"{h:d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
 
 
-def make_cli_progress_printer(interval_s=3.0):
-    """Create clean single-line status/progress callbacks without raw \\r spam."""
-    last_emit = {"t": 0.0, "desc": "", "n": -1}
+def _fmt_dur(sec):
+    s = max(0.0, float(sec or 0.0))
+    if s < 60.0:
+        return f"{s:.1f}s"
+    total_s = int(round(s))
+    m, rem_s = divmod(total_s, 60)
+    if m < 60:
+        return f"{m}m {rem_s:02d}s"
+    h, m = divmod(m, 60)
+    return f"{h}h {m:02d}m {rem_s:02d}s"
+
+
+def _render_progress_bar(cur, tot, width=20, ascii_only=False):
+    ratio = (float(cur) / float(tot)) if tot > 0 else 0.0
+    ratio = max(0.0, min(1.0, ratio))
+    filled = int(round(ratio * width))
+    fill_ch = "#" if ascii_only else "█"
+    empty_ch = "-" if ascii_only else "░"
+    return "[" + (fill_ch * filled) + (empty_ch * (width - filled)) + "]"
+
+
+def _write_stream_only(line):
+    stream = sys.stdout
+    if getattr(stream, "_suba_debug_tee", False):
+        stream = getattr(stream, "_stream", stream)
+    stream.write(line)
+    stream.flush()
+
+
+def _truncate_postfix(post, limit=36):
+    s = str(post or "").strip()
+    if len(s) <= limit:
+        return s
+    return s[: max(1, limit - 3)] + "..."
+
+
+def make_cli_progress_printer(interval_s=3.0, live_progress=False, milestone_interval_s=15.0):
+    """Create clean live-bar (TTY) or milestone-log (non-TTY) status/progress callbacks."""
+    state_by_desc = {}
 
     def _status_cb(info):
         stg = info.get("stage") or ""
         if stg == "done":
             print("[cli] Batch selesai.", flush=True)
+            return
+        if live_progress:
+            print(f"  -> stage: {stg}", flush=True)
             return
         print(
             f"[cli] [{info.get('series_idx', 0)}/{info.get('series_total', 0)}] "
@@ -351,31 +402,64 @@ def make_cli_progress_printer(interval_s=3.0):
 
     def _progress_cb(ev):
         now = time.monotonic()
-        desc = str(ev.get("desc") or "")
+        desc = str(ev.get("desc") or "").strip()
         cur = int(ev.get("n") or 0)
         tot = int(ev.get("total") or 0)
         done = bool(ev.get("done"))
         if done and cur == 0 and tot == 0:
             return
-        if not done:
-            if cur == last_emit["n"] and desc == last_emit["desc"]:
+        st = state_by_desc.setdefault(desc, {"t": 0.0, "n": -1, "done": False, "milestone": -1})
+        if done:
+            if st["done"]:
                 return
-            if desc == last_emit["desc"] and (now - last_emit["t"]) < float(interval_s or 0.0):
-                return
-        last_emit["t"] = now
-        last_emit["desc"] = desc
-        last_emit["n"] = cur
+            st["done"] = True
+        elif cur == st["n"]:
+            return
+
         pct = int(round(100.0 * cur / tot)) if tot > 0 else 0
-        post = str(ev.get("postfix") or "").strip()
+        post = _truncate_postfix(ev.get("postfix"))
         rate = float(ev.get("rate") or 0.0)
         spd = f"{(1.0 / rate):.1f}s/ep" if 0.0 < rate < 1.0 else (f"{rate:.1f} ep/s" if rate >= 1.0 else "")
         eta = f"ETA {_fmt_eta(ev.get('eta'))}" if (tot > cur and rate > 0.0) else ""
+
+        if live_progress:
+            if done:
+                _write_stream_only(f"{PROG_CLEAR}\n")
+                return
+            min_dt = float(interval_s if interval_s is not None else 1.0)
+            if min_dt > 0.0 and (now - st["t"]) < min_dt:
+                return
+            st["t"] = now
+            st["n"] = cur
+            bar = _render_progress_bar(cur, tot, width=20, ascii_only=False)
+            tail = [x for x in (spd, eta, post) if x]
+            line = f"{PROG_PREFIX}  {desc:<10} {bar} {pct:3d}%  {cur}/{tot}"
+            if tail:
+                line += " | " + " | ".join(tail)
+            _write_stream_only(line + "\n")
+            return
+
+        if not done:
+            if cur == 0 and float(interval_s or 0.0) > 0.0:
+                return
+            min_dt = float(interval_s or 0.0)
+            if min_dt > 0.0:
+                gate_dt = max(min_dt, float(milestone_interval_s or 15.0))
+                ms = pct // 25
+                if ms <= st["milestone"] and (now - st["t"]) < gate_dt:
+                    return
+                st["milestone"] = max(st["milestone"], ms)
+
+        st["t"] = now
+        st["n"] = cur
         parts = [f"[cli] {desc} {cur}/{tot} ({pct}%)"]
-        if post:
+        if post and not done:
             parts.append(post)
-        if spd:
+        if done and ev.get("elapsed") is not None:
+            parts.append(_fmt_dur(ev.get("elapsed")))
+        elif spd:
             parts.append(spd)
-        if eta:
+        if eta and not done:
             parts.append(eta)
         print(" | ".join(parts), flush=True)
 
@@ -441,7 +525,20 @@ def _run_remote_batch_drive_api(cfg, repo_dir, src_dir):
     stages = cfg.get("stages")
     auto_retry = bool(cfg.get("auto_retry", True))
     clean_local = bool(cfg.get("clean_local", True))
-    progress_cb, raw_status_cb = make_cli_progress_printer(interval_s=float(cfg.get("progress_interval_s", 3.0)))
+    live_progress = os.environ.get("SUBA_LIVE_PROGRESS") == "1"
+    default_iv = 1.0 if live_progress else 15.0
+    progress_cb, raw_status_cb = make_cli_progress_printer(
+        interval_s=float(cfg.get("progress_interval_s", default_iv)),
+        live_progress=live_progress,
+    )
+    stage_lbl = ", ".join(stages) if stages else "calibrate, ocr, translate, render, merge_srt, merge_vid"
+    asr_lbl = "ON" if cfg.get("ENABLE_FUNASR_VERIFY", True) else "OFF"
+    print(
+        f"\n[cli] Suba Batch CLI | {len(targets)} series | order={order} | "
+        f"provider={cfg.get('TRANSLATE_PROVIDER', 'auto')} | ASR={asr_lbl}",
+        flush=True,
+    )
+    print(f"[cli] Stages: {stage_lbl}", flush=True)
 
     def _init_rec(entry):
         return {
@@ -539,6 +636,10 @@ def _run_remote_batch_drive_api(cfg, repo_dir, src_dir):
                 include_done=include_done,
                 progress_cb=progress_cb,
                 status_cb=_series_status_cb,
+                print_summary=False,
+                emit_done=False,
+                series_index_offset=idx - 1,
+                series_total_override=len(targets),
             )
             combined_series.extend(sub_res.get("series") or [])
             combined_warnings.extend(sub_res.get("warnings") or [])
@@ -552,17 +653,32 @@ def _run_remote_batch_drive_api(cfg, repo_dir, src_dir):
                 print(f"[drive-api] PERINGATAN final push {entry['name']}: {ex}", flush=True)
             _upload_batch_summary_if_present(client, base_folder_id, local_root)
 
-    return {
+    raw_status_cb({"series_idx": len(targets), "series_total": len(targets), "series": "", "stage": "done", "order": order})
+    summary = {
         "order": order,
         "stages": last_stages,
         "series": combined_series,
         "warnings": combined_warnings,
         "elapsed_s": time.monotonic() - t0,
     }
+    try:
+        import batch_runner as _br
+        _br._print_batch_summary(summary)
+    except Exception:
+        pass
+    return summary
 
 
 def run_remote_batch(cfg):
     """Execute Suba Batch Mode inside the remote Colab VM."""
+    os.environ["SUBA_CLI_MODE"] = "1"
+    os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+    os.environ.setdefault("PYTHONWARNINGS", "ignore::SyntaxWarning")
+    verbose = bool(cfg.get("verbose", False))
+    os.environ["SUBA_VERBOSE"] = "1" if verbose else "0"
+    live_progress = bool(cfg.get("live_progress", False)) and not verbose
+    os.environ["SUBA_LIVE_PROGRESS"] = "1" if live_progress else "0"
+
     secrets_path = cfg.get("secrets_path", DEFAULT_SECRETS_PATH)
     loaded = load_and_delete_secrets_file(secrets_path)
     if loaded:
@@ -577,7 +693,11 @@ def run_remote_batch(cfg):
         return _run_remote_batch_drive_api(cfg, repo_dir, src_dir)
 
     ns = _init_colab_ns(cfg, repo_dir, src_dir)
-    progress_cb, status_cb = make_cli_progress_printer(interval_s=float(cfg.get("progress_interval_s", 3.0)))
+    default_iv = 1.0 if live_progress else 15.0
+    progress_cb, status_cb = make_cli_progress_printer(
+        interval_s=float(cfg.get("progress_interval_s", default_iv)),
+        live_progress=live_progress,
+    )
     summary = ns["run_batch_pipeline"](
         ns,
         selection=cfg.get("selection", "ALL_ACTIVE"),

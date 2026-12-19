@@ -511,3 +511,45 @@ def test_tqdm_patch_uses_class_not_function():
         bar.close()
     assert tqdm_mod.tqdm is orig
     assert events and events[-1]["done"] is True
+
+
+def test_patch_tqdm_filters_third_party_and_dedups_done():
+    import tqdm as tqdm_mod
+
+    events = []
+    ns = {}
+    with batch_runner._patch_tqdm_for_batch(ns, events.append):
+        hf_bar = tqdm_mod.tqdm(total=10, desc="Fetching 10 files")
+        hf_bar.update(10)
+        hf_bar.close()
+        assert events == []
+
+        ocr_bar = tqdm_mod.tqdm(total=2, desc="[ocr]")
+        ocr_bar.update(2)
+        ocr_bar.close()
+        ocr_bar.close()
+    assert [e["done"] for e in events] == [False, True]
+    assert events[-1]["n"] == 2 and events[-1]["total"] == 2
+
+
+def test_run_batch_pipeline_offset_and_suppressed_summary(tmp_path, capsys):
+    ns, _entries, _out_root, _local_root = _setup_mock_series_env(tmp_path / "off", names=("S1",))
+
+    def runner_ok(target_ns, stg):
+        if stg == "render":
+            _write_complete_artifacts(target_ns, include_render=True)
+
+    run_batch_pipeline(
+        ns,
+        selection="ALL_ACTIVE",
+        order="series_first",
+        stages=["ocr", "render"],
+        stage_runner=runner_ok,
+        print_summary=False,
+        emit_done=False,
+        series_index_offset=1,
+        series_total_override=5,
+    )
+    out = capsys.readouterr().out
+    assert "[2/5] Series: S1" in out
+    assert "RINGKASAN BATCH MODE" not in out

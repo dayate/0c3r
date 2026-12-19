@@ -1,7 +1,12 @@
 from difflib import SequenceMatcher
+import contextlib
+import io
+import logging
 import os
 import re
 import subprocess
+import sys
+import warnings
 import wave
 
 FUNASR_VERSION = "paraformer-zh-v5"
@@ -57,20 +62,51 @@ def _detect_funasr_device():
     return "cpu"
 
 
+def _load_funasr_model_quiet(factory_fn, label):
+    if not (os.environ.get("SUBA_CLI_MODE") == "1" and os.environ.get("SUBA_VERBOSE") != "1"):
+        return factory_fn()
+    print(f"  [funasr] memuat model {label}...", flush=True)
+    os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+    logger_names = ("", "funasr", "modelscope", "huggingface_hub", "urllib3")
+    saved_levels = {}
+    for name in logger_names:
+        lg = logging.getLogger(name)
+        saved_levels[name] = lg.level
+        lg.setLevel(logging.ERROR)
+    buf = io.StringIO()
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                return factory_fn()
+    except Exception:
+        tail = [ln for ln in buf.getvalue().splitlines() if ln.strip()][-15:]
+        if tail:
+            print("\n".join(tail), file=sys.stderr, flush=True)
+        raise
+    finally:
+        for name, lvl in saved_levels.items():
+            logging.getLogger(name).setLevel(lvl)
+
+
 def _get_vad_model():
     global _FUNASR_VAD_MODEL
     if _FUNASR_VAD_MODEL is None:
         from funasr import AutoModel
         device = _detect_funasr_device()
-        for kwargs in (
-            {"model": "funasr/fsmn-vad", "hub": "hf", "device": device, "disable_update": True},
-            {"model": "fsmn-vad", "device": device, "disable_update": True},
-        ):
-            try:
-                _FUNASR_VAD_MODEL = AutoModel(**kwargs)
-                break
-            except Exception:
-                continue
+
+        def _build():
+            for kwargs in (
+                {"model": "funasr/fsmn-vad", "hub": "hf", "device": device, "disable_update": True},
+                {"model": "fsmn-vad", "device": device, "disable_update": True},
+            ):
+                try:
+                    return AutoModel(**kwargs)
+                except Exception:
+                    continue
+            return None
+
+        _FUNASR_VAD_MODEL = _load_funasr_model_quiet(_build, "fsmn-vad")
     return _FUNASR_VAD_MODEL
 
 
@@ -79,15 +115,19 @@ def _get_fa_model():
     if _FUNASR_FA_MODEL is None:
         from funasr import AutoModel
         device = _detect_funasr_device()
-        for kwargs in (
-            {"model": "funasr/fa-zh", "hub": "hf", "device": device, "disable_update": True},
-            {"model": "fa-zh", "device": device, "disable_update": True},
-        ):
-            try:
-                _FUNASR_FA_MODEL = AutoModel(**kwargs)
-                break
-            except Exception:
-                continue
+
+        def _build():
+            for kwargs in (
+                {"model": "funasr/fa-zh", "hub": "hf", "device": device, "disable_update": True},
+                {"model": "fa-zh", "device": device, "disable_update": True},
+            ):
+                try:
+                    return AutoModel(**kwargs)
+                except Exception:
+                    continue
+            return None
+
+        _FUNASR_FA_MODEL = _load_funasr_model_quiet(_build, "fa-zh")
     return _FUNASR_FA_MODEL
 
 
@@ -123,15 +163,19 @@ def _get_funasr_model():
             {"model": "funasr/paraformer-zh", "hub": "hf", "punc_model": "funasr/ct-punc"},
             {"model": "paraformer-zh", "punc_model": "ct-punc"},
         )
-        last_err = None
-        for cfg in candidates:
-            try:
-                _FUNASR_MODEL = AutoModel(**cfg, device=device, disable_update=True)
-                break
-            except Exception as exc:
-                last_err = exc
-        if _FUNASR_MODEL is None and last_err is not None:
-            raise last_err
+
+        def _build():
+            last_err = None
+            for cfg in candidates:
+                try:
+                    return AutoModel(**cfg, device=device, disable_update=True)
+                except Exception as exc:
+                    last_err = exc
+            if last_err is not None:
+                raise last_err
+            return None
+
+        _FUNASR_MODEL = _load_funasr_model_quiet(_build, "paraformer-zh")
     return _FUNASR_MODEL
 
 
