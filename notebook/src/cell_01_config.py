@@ -1070,7 +1070,7 @@ if not _MANUAL_EP_OVERRIDE and MAX_EPISODES != 0 and os.path.isdir(_in_root_cfg)
         _SERIES_NEEDS_SELECTION = False
     elif _SERIES_ENTRIES:
         _SERIES_NEEDS_SELECTION = True
-    _picker_ui_cfg = build_series_picker_ui()
+    _picker_ui_cfg = None if os.environ.get("SUBA_CLI_MODE") == "1" else build_series_picker_ui()
 
 _n_vid_cfg = len(list_episode_videos(EPISODES_DIR, MAX_EPISODES)) if (MAX_EPISODES != 0 and not _SERIES_NEEDS_SELECTION) else 0
 _n_img_cfg = len(find_context_images(EPISODES_DIR)) if not _SERIES_NEEDS_SELECTION else 0

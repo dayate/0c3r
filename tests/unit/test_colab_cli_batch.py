@@ -542,6 +542,10 @@ def test_cli_stream_renderer_live_tty_and_banner_filter():
     r_tty = colab_batch._CliStreamRenderer(stream=buf_tty, is_tty=True, verbose=False)
     r_tty.feed_line("A new version of Colab CLI is available (0.2.0 -> 0.3.0)")
     r_tty.feed_line("Run `uv tool upgrade google-colab-cli` to upgrade.")
+    r_tty.feed_line("")
+    r_tty.feed_line("[colab] Run 'colab update' to update.")
+    r_tty.feed_line('[colab] To silence this check, set "enable_update_check": false in ~/.config/colab-cli/settings.json')
+    r_tty.feed_line("")
     r_tty.feed_line("@@SUBA_PROG@@  [ocr]      [####----------------]  20%  16/80")
     r_tty.feed_line("@@SUBA_PROG@@  [ocr]      [########------------]  40%  32/80")
     r_tty.feed_line("@@SUBA_PROG_CLEAR@@")
@@ -550,6 +554,8 @@ def test_cli_stream_renderer_live_tty_and_banner_filter():
     out_tty = buf_tty.getvalue()
     assert "A new version of Colab CLI" not in out_tty
     assert "uv tool upgrade" not in out_tty
+    assert "Run 'colab update'" not in out_tty
+    assert "enable_update_check" not in out_tty
     assert "\r  [ocr]" in out_tty
     assert "[ocr] selesai: 80 diproses\n" in out_tty
 
@@ -557,8 +563,9 @@ def test_cli_stream_renderer_live_tty_and_banner_filter():
     buf_v = io.StringIO()
     r_v = colab_batch._CliStreamRenderer(stream=buf_v, is_tty=False, verbose=True)
     r_v.feed_line("A new version of Colab CLI is available (0.2.0 -> 0.3.0)")
-    r_v.feed_line("Run `uv tool upgrade google-colab-cli` to upgrade.")
+    r_v.feed_line("[colab] Run 'colab update' to update.")
     assert "A new version of Colab CLI" in buf_v.getvalue()
+    assert "Run 'colab update'" in buf_v.getvalue()
 
 
 def test_make_cli_progress_printer_live_mode_skips_log_file(tmp_path, capsys):
@@ -610,6 +617,32 @@ def test_cli_quiet_mode_suppresses_config_and_debug_log_banners(tmp_path, capsys
     out = capsys.readouterr().out
     assert "Profil:" not in out
     assert "[debug-log] aktif" not in out
+    assert ns.get("_picker_ui_cfg") is None
+
+
+def test_colab_cli_forces_utf8_env_and_suppresses_bootstrap_repr(monkeypatch):
+    seen_envs = []
+
+    class _FakeProc:
+        returncode = 0
+        stdin = None
+        stdout = iter(["ok\n"])
+
+        def wait(self):
+            return 0
+
+    def _fake_popen(cmd, **kwargs):
+        seen_envs.append(kwargs.get("env") or {})
+        return _FakeProc()
+
+    monkeypatch.setattr(colab_batch.subprocess, "Popen", _fake_popen)
+    cli = colab_batch.ColabCli(exe="colab")
+    cli._run(["sessions"], capture=False)
+    assert seen_envs and seen_envs[0]["PYTHONUTF8"] == "1"
+    assert seen_envs[0]["PYTHONIOENCODING"] == "utf-8:replace"
+
+    boot = colab_batch._build_bootstrap_code("main", "rclone", "gdrive", "duanju")
+    assert "_ = colab_cli_runner.ensure_runtime_deps(" in boot
 
 
 def test_colab_batch_dry_run_verbose_flag(tmp_path, capsys):

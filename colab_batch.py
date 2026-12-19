@@ -185,19 +185,23 @@ class _CliStreamRenderer:
         self.is_tty = bool(is_tty)
         self.verbose = bool(verbose)
         self._live_len = 0
-        self._in_update_banner = False
+        self._drop_next_blank = False
 
     def _is_colab_update_banner(self, line):
         s = line.strip()
-        if "A new version of Colab CLI is available" in s:
-            self._in_update_banner = True
+        if (
+            "A new version of Colab CLI is available" in s
+            or "Run 'colab update' to update" in s
+            or "enable_update_check" in s
+            or "uv tool upgrade google-colab-cli" in s
+            or "pip install --upgrade google-colab-cli" in s
+        ):
+            self._drop_next_blank = True
             return True
-        if self._in_update_banner:
-            if not s or "google-colab-cli" in s or "pip install" in s or "uv tool upgrade" in s:
-                if "google-colab-cli" in s:
-                    self._in_update_banner = False
-                return True
-            self._in_update_banner = False
+        if self._drop_next_blank and not s:
+            self._drop_next_blank = False
+            return True
+        self._drop_next_blank = False
         return False
 
     def clear_live(self):
@@ -245,15 +249,25 @@ class ColabCli:
 
     def _run(self, args, input_text=None, capture=False, check=True):
         cmd = [self.exe] + list(args)
+        env = dict(os.environ)
+        env["PYTHONUNBUFFERED"] = "1"
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8:replace"
         if capture:
-            res = subprocess.run(cmd, input=input_text, text=True, encoding="utf-8", errors="replace", capture_output=True)
+            res = subprocess.run(
+                cmd,
+                input=input_text,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                capture_output=True,
+                env=env,
+            )
             if check and res.returncode != 0:
                 err = (res.stderr or res.stdout or "").strip()
                 raise RuntimeError(f"Perintah `{' '.join(cmd)}` gagal: {err}")
             return res
 
-        env = dict(os.environ)
-        env["PYTHONUNBUFFERED"] = "1"
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE if input_text is not None else None,
@@ -525,7 +539,7 @@ def _build_bootstrap_code(branch, drive_mode, rclone_remote, rclone_subpath, ena
         "src_dir = os.path.join(REPO_DIR, 'notebook', 'src')",
         "if src_dir not in sys.path: sys.path.insert(0, src_dir)",
         "import colab_cli_runner",
-        f"colab_cli_runner.ensure_runtime_deps(repo_dir=REPO_DIR, branch=BRANCH, enable_asr={bool(enable_asr)!r})",
+        f"_ = colab_cli_runner.ensure_runtime_deps(repo_dir=REPO_DIR, branch=BRANCH, enable_asr={bool(enable_asr)!r})",
     ]
     return "\n".join(lines) + "\n"
 
