@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 REPO_DIR = os.path.dirname(os.path.abspath(__file__))
 SRC_DIR = os.path.join(REPO_DIR, "notebook", "src")
@@ -207,15 +208,42 @@ class ColabCli:
         self._run(args)
         return True
 
-    def upload(self, session_name, local_path, remote_path):
-        self._run(["upload", "-s", session_name, local_path, remote_path])
+    @staticmethod
+    def _is_transient_err(msg):
+        low = str(msg or "").lower()
+        return any(tok in low for tok in (
+            "read timed out", "readtimeout", "connectionerror",
+            "connection reset", "remote disconnected", "sslerror",
+            "502", "503", "504",
+        ))
 
-    def exec_code(self, session_name, code, timeout=0, capture=False):
-        return self._run(
-            ["exec", "-s", session_name, "--timeout", str(timeout)],
-            input_text=code,
-            capture=capture,
-        )
+    def upload(self, session_name, local_path, remote_path, retries=3):
+        last_err = None
+        for attempt in range(1, max(1, int(retries)) + 1):
+            try:
+                return self._run(["upload", "-s", session_name, local_path, remote_path])
+            except RuntimeError as exc:
+                last_err = exc
+                if attempt >= retries:
+                    raise
+                time.sleep(2.0 * attempt)
+        raise last_err
+
+    def exec_code(self, session_name, code, timeout=0, capture=False, retries=2):
+        last_err = None
+        for attempt in range(1, max(1, int(retries)) + 1):
+            try:
+                return self._run(
+                    ["exec", "-s", session_name, "--timeout", str(timeout)],
+                    input_text=code,
+                    capture=capture,
+                )
+            except RuntimeError as exc:
+                last_err = exc
+                if attempt >= retries or (not capture and not self._is_transient_err(exc)):
+                    raise
+                time.sleep(2.0 * attempt)
+        raise last_err
 
     def drivemount(self, session_name, path="/content/drive"):
         chk = self.exec_code(

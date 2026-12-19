@@ -442,3 +442,93 @@ def test_init_colab_ns_preserves_funasr_override(tmp_path):
         }
         ns = colab_cli_runner._init_colab_ns(cfg, BASE, SRC)
         assert ns["ENABLE_FUNASR_VERIFY"] is enabled
+
+
+def test_cli_retry_md5_cache_skip_filters_and_uv_setup(tmp_path, monkeypatch):
+    from shared import gdrive_api
+    import types
+
+    # 1. GDriveClient._cached_md5 avoids re-hashing unchanged files & invalidates on change
+    f1 = tmp_path / "a.txt"
+    f1.write_text("hello", encoding="utf-8")
+    gd = gdrive_api.GDriveClient("cid", "csec", "rtok")
+    hash_calls = []
+    orig_md5 = gdrive_api._file_md5
+
+    def _counting_md5(p):
+        hash_calls.append(p)
+        return orig_md5(p)
+
+    monkeypatch.setattr(gdrive_api, "_file_md5", _counting_md5)
+    h1 = gd._cached_md5(str(f1))
+    h2 = gd._cached_md5(str(f1))
+    assert h1 == h2 and len(hash_calls) == 1
+    f1.write_text("hello world!", encoding="utf-8")
+    h3 = gd._cached_md5(str(f1))
+    assert h3 != h1 and len(hash_calls) == 2
+
+    # 2. upload_tree skips .tmp/.part/.wav/__pycache__ and download_tree skips skip_dirs
+    up_dir = tmp_path / "up"
+    (up_dir / "__pycache__").mkdir(parents=True)
+    (up_dir / "__pycache__" / "x.pyc").write_bytes(b"1")
+    (up_dir / "keep.json").write_text("{}", encoding="utf-8")
+    (up_dir / "temp.wav").write_bytes(b"0")
+    (up_dir / "dl.part").write_bytes(b"0")
+    uploaded_names = []
+    monkeypatch.setattr(gd, "list_children", lambda fid, folders_only=False: [])
+    monkeypatch.setattr(gd, "upload_file", lambda lp, pid, remote_name=None, existing_file=None: uploaded_names.append(remote_name or os.path.basename(lp)) or "id1")
+    assert gd.upload_tree(str(up_dir), "root-up") == 1
+    assert uploaded_names == ["keep.json"]
+
+    monkeypatch.setattr(
+        gd,
+        "list_children",
+        lambda fid, folders_only=False: [
+            {"id": "d_hard", "name": "episodes_hardsub_id", "mimeType": gdrive_api.FOLDER_MIME},
+            {"id": "f_ctx", "name": "drama_context.yaml", "mimeType": "text/yaml", "size": "2", "md5Checksum": "xx"},
+        ] if fid == "root-dl" else [],
+    )
+    dl_ids = []
+    monkeypatch.setattr(gd, "download_file", lambda fid, dst, expected_size=None, expected_md5=None: dl_ids.append(fid) or True)
+    assert gd.download_tree("root-dl", str(tmp_path / "dl"), skip_dirs={"episodes_hardsub_id"}) == 1
+    assert dl_ids == ["f_ctx"]
+
+    # 3. ColabCli.upload retries transient errors and succeeds
+    cli = colab_batch.ColabCli(exe="colab")
+    attempts = []
+    monkeypatch.setattr(colab_batch.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        cli,
+        "_run",
+        lambda args, **_kw: attempts.append(args) or (
+            (_ for _ in ()).throw(RuntimeError("Read timed out")) if len(attempts) < 2 else types.SimpleNamespace(returncode=0)
+        ),
+    )
+    cli.upload("suba-batch", "a", "/tmp/a", retries=3)
+    assert len(attempts) == 2
+
+    # 4. ensure_runtime_deps uses uv when present, omits modelscope, and runs apt async
+    cmds = []
+    popen_cmds = []
+    monkeypatch.setattr(colab_cli_runner.shutil, "which", lambda name: "/usr/bin/uv" if name == "uv" else None)
+    monkeypatch.setattr(colab_cli_runner, "_has_cuda_ep", lambda: True)
+    monkeypatch.setattr(colab_cli_runner.importlib.util, "find_spec", lambda name: None if name == "funasr" else object())
+    monkeypatch.setattr(colab_cli_runner.os.path, "isdir", lambda p: False if "noto" in p else os.path.exists(p))
+    monkeypatch.setattr(
+        colab_cli_runner.subprocess,
+        "check_output",
+        lambda cmd, **_kw: "abc1234",
+    )
+    monkeypatch.setattr(
+        colab_cli_runner.subprocess,
+        "run",
+        lambda cmd, **_kw: cmds.append(cmd) or types.SimpleNamespace(returncode=0),
+    )
+    monkeypatch.setattr(
+        colab_cli_runner.subprocess,
+        "Popen",
+        lambda cmd, **_kw: popen_cmds.append(cmd) or types.SimpleNamespace(wait=lambda: 0),
+    )
+    colab_cli_runner.ensure_runtime_deps(repo_dir=BASE, branch="main", enable_asr=True)
+    assert any(c[0] == "/usr/bin/uv" and "funasr" in c and "modelscope" not in c for c in cmds)
+    assert popen_cmds and "fonts-noto-core" in popen_cmds[0]

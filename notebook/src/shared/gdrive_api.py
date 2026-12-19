@@ -60,6 +60,20 @@ class GDriveClient:
         self._lock = threading.Lock()
         self._access_token = None
         self._token_expiry = 0.0
+        self._md5_cache = {}
+
+    def _cached_md5(self, local_path):
+        abs_p = os.path.abspath(local_path)
+        st = os.stat(abs_p)
+        sig = (st.st_size, st.st_mtime_ns)
+        with self._lock:
+            cached = self._md5_cache.get(abs_p)
+            if cached and cached[0] == sig:
+                return cached[1]
+        digest = _file_md5(abs_p)
+        with self._lock:
+            self._md5_cache[abs_p] = (sig, digest)
+        return digest
 
     def _get_token(self, force=False):
         with self._lock:
@@ -199,7 +213,7 @@ class GDriveClient:
 
     def download_file(self, file_id, local_path, expected_size=None, expected_md5=None):
         if os.path.isfile(local_path):
-            if expected_md5 and _file_md5(local_path) == expected_md5:
+            if expected_md5 and self._cached_md5(local_path) == expected_md5:
                 return False
             if not expected_md5 and expected_size is not None and os.path.getsize(local_path) == int(expected_size):
                 return False
@@ -227,8 +241,9 @@ class GDriveClient:
                     pass
         return True
 
-    def download_tree(self, folder_id, local_dir):
+    def download_tree(self, folder_id, local_dir, skip_dirs=None):
         os.makedirs(local_dir, exist_ok=True)
+        skip_set = set(skip_dirs or ())
         tasks = []
 
         def _walk(fid, cur_dir):
@@ -236,6 +251,8 @@ class GDriveClient:
             for item in self.list_children(fid):
                 dst = os.path.join(cur_dir, item["name"])
                 if item.get("mimeType") == FOLDER_MIME:
+                    if item["name"] in skip_set:
+                        continue
                     _walk(item["id"], dst)
                 else:
                     tasks.append((item["id"], dst, item.get("size"), item.get("md5Checksum")))
@@ -253,7 +270,7 @@ class GDriveClient:
 
     def upload_file(self, local_path, parent_id, remote_name=None, existing_file=None):
         name = remote_name or os.path.basename(local_path)
-        local_md5 = _file_md5(local_path)
+        local_md5 = self._cached_md5(local_path)
         if existing_file is None:
             existing_file = self.find_child(parent_id, name, folders_only=False)
         if existing_file and existing_file.get("md5Checksum") == local_md5:
@@ -350,9 +367,11 @@ class GDriveClient:
                 offset = done_bytes
         return existing_file["id"] if existing_file else ""
 
-    def upload_tree(self, local_dir, parent_id):
+    def upload_tree(self, local_dir, parent_id, skip_dirs=None, skip_suffixes=(".tmp", ".part", ".wav", ".pyc")):
         if not os.path.isdir(local_dir):
             return 0
+        skip_dir_set = set(skip_dirs or ()) | {"__pycache__"}
+        skip_suf = tuple(s.lower() for s in (skip_suffixes or ()))
         small_tasks = []
         large_tasks = []
 
@@ -360,6 +379,8 @@ class GDriveClient:
             existing_by_name = {item["name"]: item for item in self.list_children(fid)}
             for entry in sorted(os.scandir(cur_dir), key=lambda e: e.name):
                 if entry.is_dir():
+                    if entry.name in skip_dir_set:
+                        continue
                     ex = existing_by_name.get(entry.name)
                     if ex and ex.get("mimeType") == FOLDER_MIME:
                         sub_id = ex["id"]
@@ -367,9 +388,11 @@ class GDriveClient:
                         sub_id = self.ensure_folder(fid, entry.name)
                     _walk(entry.path, sub_id)
                 elif entry.is_file():
+                    if skip_suf and entry.name.lower().endswith(skip_suf):
+                        continue
                     ex = existing_by_name.get(entry.name)
                     sz = entry.stat().st_size
-                    if ex and ex.get("md5Checksum") == _file_md5(entry.path):
+                    if ex and ex.get("md5Checksum") == self._cached_md5(entry.path):
                         continue
                     item = (entry.path, fid, entry.name, ex)
                     if sz > PARALLEL_UPLOAD_LIMIT:

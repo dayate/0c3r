@@ -1605,5 +1605,45 @@ def test_multikey_is_down_round_robin_reasoning_cache_and_real_shift_guard(tmp_p
     ) is None
 
 
+def test_render_episode_auto_invalidates_when_id_srt_newer(tmp_path):
+    ns = _load_cfg_ns(tmp_path)
+    ns["MAX_EPISODES"] = 0
+    _exec_cell("cell_01b_validate.py", ns)
+    _exec_cell("cell_07_render.py", ns)
+
+    ep = Path(ns["EPISODES_DIR"]) / "ep1.mp4"
+    ep.write_bytes(b"mp4")
+    per_ep = Path(ns["PER_EP_DIR"])
+    hard_dir = Path(ns["HARDSUB_EP_DIR"])
+    per_ep.mkdir(parents=True, exist_ok=True)
+    hard_dir.mkdir(parents=True, exist_ok=True)
+
+    (per_ep / "ep1_ocr.json").write_text(json.dumps({
+        "episode": "ep1",
+        "segments": [{"start": 0.2, "end": 1.2, "text_zh": "你好", "text_id": "Halo", "track": "dialog"}],
+    }), encoding="utf-8")
+    srt_p = per_ep / "ep1_id.srt"
+    srt_p.write_text("1\n00:00:00,200 --> 00:00:01,200\nHalo\n", encoding="utf-8")
+    out_mp4 = hard_dir / "ep1_id_hardsub.mp4"
+    out_mp4.write_bytes(b"old-render")
+
+    # 1. Existing hardsub newer than id.srt -> skip
+    import time as _time
+    now = _time.time()
+    os.utime(srt_p, (now - 10, now - 10))
+    os.utime(out_mp4, (now, now))
+    render_calls = []
+    ns["probe"] = lambda _p: (2.0, 360, 640)
+    ns["render_hardsub"] = lambda *a, **kw: render_calls.append(a[1]) or ("hevc_nvenc", 0.1)
+    assert ns["render_episode"](str(ep), 1, 1) is None
+    assert render_calls == []
+
+    # 2. id.srt newer than hardsub (+5s) -> auto re-render
+    os.utime(srt_p, (now + 5, now + 5))
+    res = ns["render_episode"](str(ep), 1, 1)
+    assert res == ("hevc_nvenc", 0.1)
+    assert len(render_calls) == 1
+
+
 
 

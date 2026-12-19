@@ -78,31 +78,37 @@ def ensure_runtime_deps(repo_dir=DEFAULT_REPO_DIR, repo_url=DEFAULT_REPO_URL, br
             need_pkgs.append(mod)
     need_ort = not _has_cuda_ep()
 
-    if need_pkgs or need_ort:
-        print("[cli-setup] menginstall dependensi GPU Suba...", flush=True)
-        pkgs = [
-            "rapidocr", "nvidia-cudnn-cu13", "nvidia-cublas-cu12",
-            "pyyaml", "Pillow", "numpy", "tqdm",
-        ]
-        if enable_asr:
-            pkgs.extend(["funasr", "modelscope", "soundfile"])
-        subprocess.run([sys.executable, "-m", "pip", "install", "-q"] + pkgs, check=True)
-        subprocess.run(
-            [
-                sys.executable, "-m", "pip", "install", "-q",
-                "--force-reinstall", "--no-deps", "onnxruntime-gpu>=1.27",
-            ],
-            check=True,
-        )
-        if not _has_cuda_ep():
-            raise RuntimeError("CUDAExecutionProvider tidak terdaftar setelah install onnxruntime-gpu")
+    def _pip_install(pkg_args):
+        uv_bin = shutil.which("uv")
+        if uv_bin:
+            res = subprocess.run([uv_bin, "pip", "install", "--system", "-q"] + list(pkg_args))
+            if res.returncode == 0:
+                return
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q"] + list(pkg_args), check=True)
 
+    apt_proc = None
     if not os.path.isdir("/usr/share/fonts/truetype/noto"):
-        subprocess.run(
+        apt_proc = subprocess.Popen(
             "apt-get -qq update && apt-get -qq install -y fonts-noto-core fonts-dejavu-core",
             shell=True,
-            check=False,
         )
+
+    try:
+        if need_pkgs or need_ort:
+            print("[cli-setup] menginstall dependensi GPU Suba...", flush=True)
+            pkgs = [
+                "rapidocr", "nvidia-cudnn-cu13", "nvidia-cublas-cu12",
+                "pyyaml", "Pillow", "numpy", "tqdm",
+            ]
+            if enable_asr:
+                pkgs.extend(["funasr", "soundfile"])
+            _pip_install(pkgs)
+            _pip_install(["--force-reinstall", "--no-deps", "onnxruntime-gpu>=1.27"])
+            if not _has_cuda_ep():
+                raise RuntimeError("CUDAExecutionProvider tidak terdaftar setelah install onnxruntime-gpu")
+    finally:
+        if apt_proc is not None:
+            apt_proc.wait()
     return rev
 
 
@@ -190,7 +196,7 @@ def _ensure_local_duanju_dirs(local_root):
         os.makedirs(os.path.join(local_root, sub), exist_ok=True)
 
 
-def _drive_pull_series(client, entry, local_root):
+def _drive_pull_series(client, entry, local_root, stages=None):
     _ensure_local_duanju_dirs(local_root)
     name = entry["name"]
     in_st = entry["in_status"]
@@ -201,8 +207,16 @@ def _drive_pull_series(client, entry, local_root):
     out_st = entry.get("out_status")
     if out_st and entry.get("out_id"):
         dst_out = os.path.join(local_root, "output", out_st, name)
+        skip_out_dirs = None
+        if stages:
+            st_set = set(stages)
+            if not ({"render", "merge_vid"} & st_set):
+                skip_out_dirs = {"episodes_hardsub_id", "merged"}
         print(f"[drive-api] pull output/{out_st}/{name} ...", flush=True)
-        n_out = client.download_tree(entry["out_id"], dst_out)
+        try:
+            n_out = client.download_tree(entry["out_id"], dst_out, skip_dirs=skip_out_dirs)
+        except TypeError:
+            n_out = client.download_tree(entry["out_id"], dst_out)
         print(f"[drive-api] pull output selesai ({n_out} file)", flush=True)
 
 
@@ -443,7 +457,7 @@ def _run_remote_batch_drive_api(cfg, repo_dir, src_dir):
     if order == "stage_first":
         state_recs = []
         for entry in targets:
-            _drive_pull_series(client, entry, local_root)
+            _drive_pull_series(client, entry, local_root, stages=stages)
             state_recs.append(_init_rec(entry))
         ns = _init_colab_ns(cfg, repo_dir, src_dir)
         rec_by_orig = {r["orig_name"]: r for r in state_recs}
@@ -456,7 +470,7 @@ def _run_remote_batch_drive_api(cfg, repo_dir, src_dir):
             if s_name and stg and last_seen.get(s_name) != stg:
                 prev_stg = last_seen.get(s_name)
                 last_seen[s_name] = stg
-                if prev_stg:
+                if prev_stg and prev_stg != "extract":
                     rec = rec_by_orig.get(s_name) or next((r for r in state_recs if r.get("cur_name") == s_name), None)
                     if rec:
                         try:
@@ -494,7 +508,7 @@ def _run_remote_batch_drive_api(cfg, repo_dir, src_dir):
     last_stages = stages or []
     for idx, entry in enumerate(targets, 1):
         _wipe_local_duanju_staging(local_root)
-        _drive_pull_series(client, entry, local_root)
+        _drive_pull_series(client, entry, local_root, stages=stages)
         ns = _init_colab_ns(cfg, repo_dir, src_dir)
         state_rec = _init_rec(entry)
         last_stg = {"v": ""}
@@ -508,7 +522,7 @@ def _run_remote_batch_drive_api(cfg, repo_dir, src_dir):
             if stg and stg != last_stg["v"]:
                 prev = last_stg["v"]
                 last_stg["v"] = stg
-                if prev:
+                if prev and prev != "extract":
                     try:
                         _drive_push_series_state(client, base_folder_id, state_rec, local_root)
                     except Exception as ex:

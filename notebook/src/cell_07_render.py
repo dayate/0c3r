@@ -334,11 +334,17 @@ def render_episode(vid_path, i=None, total=None, bar=None, use_nvenc=None):
         if bar is not None:
             bar.set_postfix_str(f"{stem} skip", refresh=False)
         return None
-    if find_rendered_episode_path(HARDSUB_EP_DIR, stem, title=_series_title, index=i):
-        dlog(f"[render] {tag}{stem}: skip (hardsub ada)")
-        if bar is not None:
-            bar.set_postfix_str(f"{stem} skip", refresh=False)
-        return None
+    existing_mp4 = find_rendered_episode_path(HARDSUB_EP_DIR, stem, title=_series_title, index=i)
+    if existing_mp4:
+        srt_newer = bool(
+            os.path.exists(id_srt) and (os.path.getmtime(id_srt) > os.path.getmtime(existing_mp4) + 1.0)
+        )
+        if not srt_newer:
+            dlog(f"[render] {tag}{stem}: skip (hardsub ada)")
+            if bar is not None:
+                bar.set_postfix_str(f"{stem} skip", refresh=False)
+            return None
+        dlog(f"[render] {tag}{stem}: subtitle lebih baru dari hardsub, render ulang")
     with open(ep_json, encoding="utf-8") as f:
         payload = json.load(f)
     segs = payload.get("segments", [])

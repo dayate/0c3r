@@ -2,6 +2,15 @@
 
 Semua perubahan penting proyek ini, terbaru dulu. Tanggal WIB.
 
+## v3.8 (2026-12-19)
+
+Optimalisasi kecepatan setup, stabilitas, I/O Drive API, dan auto-invalidasi render untuk jalur Colab CLI:
+- **Setup Colab CLI Lebih Cepat (`notebook/src/colab_cli_runner.py`):** pakai `uv pip install --system` bila tersedia (fallback `pip`), hapus `modelscope` dari daftar install default (karena semua model FunASR memakai `hub="hf"`), dan jalankan `apt-get` font secara paralel di background bersamaan dengan instalasi Python.
+- **Retry Error Jaringan Transien (`colab_batch.py`):** tambah auto-retry dengan backoff di `ColabCli.upload()` (3×) dan `ColabCli.exec_code()` (2× untuk `capture=True` / error koneksi transien seperti `Read timed out`).
+- **Sync Drive API v3 Lebih Hemat I/O (`shared/gdrive_api.py`, `colab_cli_runner.py`):** tambah cache MD5 berbasis `(size, mtime_ns)` (`_cached_md5`), pengecualian file sementara (`.tmp`, `.part`, `.wav`, `.pyc`, `__pycache__`) di `upload_tree()`, `skip_dirs` di `download_tree()` agar `--stages` tanpa `render`/`merge_vid` tidak mengunduh MP4 hardsub/merged, serta skip *checkpoint* push setelah `extract`.
+- **Auto-Invalidasi Render (`notebook/src/cell_07_render.py`):** `render_episode()` otomatis me-render ulang bila `*_id.srt` lebih baru (`> 1.0s`) daripada file hardsub MP4 yang sudah ada.
+- **Pengujian (`tests/unit/test_colab_cli_batch.py`, `tests/unit/test_v3_pipeline.py`):** tambah `test_cli_retry_md5_cache_skip_filters_and_uv_setup` dan `test_render_episode_auto_invalidates_when_id_srt_newer` (**127 passed**).
+
 ## v3.7 (2026-12-19)
 
 Optimalisasi kualitas/ukuran render NVENC, sinkronisasi timestamp karakter `fa-zh`, serta pengetatan filter kebocoran ASR & OCR lintas judul:
