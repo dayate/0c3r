@@ -21,6 +21,7 @@ log-*.txt
 .env.*.local
 rclone.conf
 .suba_secrets.env
+tools/sandbox/
 Thumbs.db
 ehthumbs.db
 Desktop.ini

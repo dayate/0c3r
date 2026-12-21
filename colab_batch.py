@@ -169,13 +169,82 @@ def find_colab_executable():
     )
 
 
+_PROG_PAYLOAD_RE = re.compile(
+    r"^\s*(\[[^\]]+\]|\S+)\s+\S+\s+(\d+)%\s+(\d+)/(\d+)(?:\s*\|\s*(.*))?$"
+)
+_SERIES_HEADER_RE = re.compile(r"^\[(\d+/\d+)\]\s+Series:\s*(.+)$")
+_KALIBRASI_TITLE_RE = re.compile(r"^\[kalibrasi\]\s+Judul:\s*([^|]+?)\s*\|")
+_LIVE_STAGE_RE = re.compile(r"^\s*->\s*stage:\s*(\S+)\s*$")
+
+
+def _try_import_rich():
+    """Lazily import rich components; return None if unavailable or disabled."""
+    if os.environ.get("SUBA_NO_RICH") == "1":
+        return None
+    try:
+        from rich import box
+        from rich.console import Console
+        from rich.markup import escape as rich_escape
+        from rich.panel import Panel
+        from rich.progress import (
+            BarColumn,
+            Progress,
+            SpinnerColumn,
+            TaskProgressColumn,
+            TextColumn,
+        )
+        from rich.table import Table
+    except Exception:
+        return None
+    return {
+        "box": box,
+        "Console": Console,
+        "escape": rich_escape,
+        "Panel": Panel,
+        "Progress": Progress,
+        "SpinnerColumn": SpinnerColumn,
+        "TextColumn": TextColumn,
+        "BarColumn": BarColumn,
+        "TaskProgressColumn": TaskProgressColumn,
+        "Table": Table,
+    }
+
+
+def _open_log_handle(log_file):
+    """Open log file path in append UTF-8 mode (0600 on new file) or return (handle, owned)."""
+    if not log_file:
+        return None, False
+    if hasattr(log_file, "write"):
+        return log_file, False
+    path = str(log_file)
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    is_new = not os.path.exists(path)
+    fh = open(path, "a", encoding="utf-8", errors="replace")
+    if is_new:
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+    return fh, True
+
+
 class _CliStreamRenderer:
-    """Render remote @@SUBA_PROG@@ ticks as a live single-line TTY bar and filter CLI banner noise."""
+    """Render remote @@SUBA_PROG@@ ticks as a live single-line TTY/Rich bar and mirror clean text to log_file."""
 
     PROG_PREFIX = "@@SUBA_PROG@@"
     PROG_CLEAR = "@@SUBA_PROG_CLEAR@@"
 
-    def __init__(self, stream=None, is_tty=None, verbose=False):
+    def __init__(
+        self,
+        stream=None,
+        is_tty=None,
+        verbose=False,
+        use_rich=None,
+        log_file=None,
+        log_milestone_interval_s=15.0,
+    ):
         self.stream = sys.stdout if stream is None else stream
         if is_tty is None:
             try:
@@ -186,6 +255,32 @@ class _CliStreamRenderer:
         self.verbose = bool(verbose)
         self._live_len = 0
         self._drop_next_blank = False
+        self._log_milestone_iv = float(log_milestone_interval_s or 15.0)
+        self._log_fh, self._owns_log_fh = _open_log_handle(log_file)
+        self._cur_series_idx = None
+        self._cur_series_name = None
+        self._prog_log_state = {}
+
+        self._rich = None
+        self._console = None
+        self._progress = None
+        self._task_id = None
+        self._task_desc = None
+
+        want_rich = (
+            bool(use_rich)
+            if use_rich is not None
+            else (stream is None and self.is_tty and not self.verbose)
+        )
+        if want_rich:
+            rich_mod = _try_import_rich()
+            if rich_mod is not None:
+                self._rich = rich_mod
+                self._console = rich_mod["Console"](
+                    file=self.stream,
+                    highlight=False,
+                    soft_wrap=True,
+                )
 
     def _is_colab_update_banner(self, line):
         s = line.strip()
@@ -204,7 +299,116 @@ class _CliStreamRenderer:
         self._drop_next_blank = False
         return False
 
+    def _write_log(self, line):
+        if self._log_fh is None:
+            return
+        try:
+            self._log_fh.write(str(line).rstrip("\r\n") + "\n")
+            self._log_fh.flush()
+        except OSError:
+            pass
+
+    def _track_series(self, line):
+        s = line.strip()
+        m_ser = _SERIES_HEADER_RE.match(s)
+        if m_ser:
+            self._cur_series_idx = m_ser.group(1)
+            self._cur_series_name = m_ser.group(2).strip()
+            return
+        m_kal = _KALIBRASI_TITLE_RE.match(s)
+        if m_kal and self._cur_series_idx:
+            self._cur_series_name = m_kal.group(1).strip()
+
+    def _maybe_log_stage(self, line):
+        if self._log_fh is None:
+            return
+        m_stg = _LIVE_STAGE_RE.match(line)
+        if not m_stg:
+            return
+        stg = m_stg.group(1)
+        idx = self._cur_series_idx or "1/1"
+        name = self._cur_series_name or ""
+        self._write_log(f"[cli] [{idx}] {name} | stage={stg}")
+
+    def _maybe_log_progress(self, desc, cur, tot, pct, detail, done=False):
+        if self._log_fh is None:
+            return
+        now = time.monotonic()
+        st = self._prog_log_state.setdefault(desc, {"t": 0.0, "n": -1, "milestone": -1})
+        if not done and cur == st["n"]:
+            return
+        if not done:
+            ms = pct // 25
+            if ms <= st["milestone"] and (now - st["t"]) < self._log_milestone_iv:
+                return
+            st["milestone"] = max(st["milestone"], ms)
+        st["t"] = now
+        st["n"] = cur
+        msg = f"[cli] {desc} {cur}/{tot} ({pct}%)"
+        if detail and not done:
+            msg += f" | {detail}"
+        self._write_log(msg)
+
+    def _rich_style_line(self, line):
+        s = line.strip()
+        if not s:
+            return ""
+        esc_line = self._rich["escape"](line)
+        if set(s) == {"="} and len(s) >= 10:
+            return f"[dim]{esc_line}[/dim]"
+        if _SERIES_HEADER_RE.match(s):
+            return f"[bold cyan]{esc_line}[/bold cyan]"
+        if _LIVE_STAGE_RE.match(line) or "| stage=" in s:
+            return f"[bold magenta]{esc_line}[/bold magenta]"
+        if any(k in s for k in ("ERROR", "Traceback", "RuntimeError", "FAILED", "gagal:")):
+            return f"[bold red]{esc_line}[/bold red]"
+        if "PERINGATAN" in s or "WARN" in s:
+            return f"[yellow]{esc_line}[/yellow]"
+        if "[drive]" in s:
+            return f"[cyan]{esc_line}[/cyan]"
+        if "selesai:" in s or "[cli] Batch selesai." in s or "[merge-" in s:
+            return f"[green]{esc_line}[/green]"
+        if s.startswith(("[colab", "[cli-setup]", "[cli-secrets]", "[cli] Suba Batch CLI", "[cli] Stages:")):
+            return f"[blue]{esc_line}[/blue]"
+        return esc_line
+
+    def _stop_rich_progress(self):
+        if self._progress is not None:
+            try:
+                self._progress.stop()
+            except Exception:
+                pass
+            self._progress = None
+            self._task_id = None
+            self._task_desc = None
+
+    def _update_rich_progress(self, desc, cur, tot, pct, detail):
+        r = self._rich
+        if self._progress is None:
+            self._progress = r["Progress"](
+                r["SpinnerColumn"](style="cyan"),
+                r["TextColumn"]("[bold cyan]{task.description:<10}[/bold cyan]"),
+                r["BarColumn"](bar_width=24, complete_style="green", finished_style="bold green"),
+                r["TaskProgressColumn"](),
+                r["TextColumn"]("{task.completed}/{task.total}"),
+                r["TextColumn"]("[dim]{task.fields[detail]}[/dim]"),
+                console=self._console,
+                transient=True,
+                refresh_per_second=8,
+            )
+            self._progress.start()
+        if self._task_id is None or self._task_desc != desc:
+            if self._task_id is not None:
+                self._progress.remove_task(self._task_id)
+            self._task_id = self._progress.add_task(desc, total=max(1, tot), completed=cur, detail=detail)
+            self._task_desc = desc
+        else:
+            self._progress.update(self._task_id, total=max(1, tot), completed=cur, detail=detail)
+
     def clear_live(self):
+        if self._rich is not None:
+            self._stop_rich_progress()
+            return
         if self.is_tty and self._live_len > 0:
             self.stream.write("\r" + (" " * self._live_len) + "\r")
             self.stream.flush()
@@ -214,6 +418,17 @@ class _CliStreamRenderer:
         line = str(raw_line).rstrip("\r\n")
         if line.startswith(self.PROG_PREFIX):
             payload = line[len(self.PROG_PREFIX):]
+            m = _PROG_PAYLOAD_RE.match(payload)
+            if m:
+                desc = m.group(1).strip()
+                pct = int(m.group(2))
+                cur = int(m.group(3))
+                tot = int(m.group(4))
+                detail = (m.group(5) or "").strip()
+                self._maybe_log_progress(desc, cur, tot, pct, detail, done=(tot > 0 and cur >= tot))
+                if self._rich is not None:
+                    self._update_rich_progress(desc, cur, tot, pct, detail)
+                    return
             if self.is_tty:
                 try:
                     cols = shutil.get_terminal_size((100, 24)).columns
@@ -232,20 +447,38 @@ class _CliStreamRenderer:
             return
         if not self.verbose and self._is_colab_update_banner(line):
             return
+        self._track_series(line)
+        self._maybe_log_stage(line)
+        self._write_log(line)
         self.clear_live()
+        if self._rich is not None:
+            styled = self._rich_style_line(line)
+            if styled:
+                self._console.print(styled, markup=True)
+            else:
+                self._console.print("")
+            return
         self.stream.write(line + "\n")
         self.stream.flush()
 
     def finish(self):
         self.clear_live()
+        if self._owns_log_fh and self._log_fh is not None:
+            try:
+                self._log_fh.close()
+            except OSError:
+                pass
+            self._log_fh = None
 
 
 class ColabCli:
     """Thin wrapper around the google-colab-cli executable."""
 
-    def __init__(self, exe=None, verbose=False):
+    def __init__(self, exe=None, verbose=False, use_rich=None, log_file=None):
         self.exe = exe or find_colab_executable()
         self.verbose = bool(verbose)
+        self.use_rich = use_rich
+        self.log_file = log_file
 
     def _run(self, args, input_text=None, capture=False, check=True):
         cmd = [self.exe] + list(args)
@@ -285,7 +518,11 @@ class ColabCli:
                 proc.stdin.close()
             except OSError:
                 pass
-        renderer = _CliStreamRenderer(verbose=self.verbose)
+        renderer = _CliStreamRenderer(
+            verbose=self.verbose,
+            use_rich=self.use_rich,
+            log_file=self.log_file,
+        )
         tail = deque(maxlen=25)
         try:
             if proc.stdout is not None:
@@ -451,6 +688,51 @@ def print_series_table(duanju_root, env_map=None, rclone_remote=None, rclone_sub
     if not entries:
         print(f"[list] Tidak ada series terdeteksi di {source_label}")
         return entries
+
+    use_rich_tbl = bool(sys.stdout.isatty())
+    rich_mod = _try_import_rich() if use_rich_tbl else None
+    if rich_mod is not None:
+        esc = rich_mod["escape"]
+        tbl = rich_mod["Table"](
+            title=f"Series di {source_label} ({len(entries)} total)",
+            box=rich_mod["box"].ROUNDED,
+            header_style="bold cyan",
+            title_style="bold white",
+        )
+        tbl.add_column("#", justify="right", style="dim", no_wrap=True)
+        tbl.add_column("Status", no_wrap=True)
+        tbl.add_column("Series")
+        tbl.add_column("Ep", justify="right")
+        tbl.add_column("OCR", justify="right")
+        tbl.add_column("TR", justify="right")
+        tbl.add_column("Render", justify="right")
+        tbl.add_column("SRT", justify="center")
+        tbl.add_column("Video", justify="center")
+        status_styles = {
+            "ON-PROGRESS": "bold yellow",
+            "WAITING": "cyan",
+            "DONE": "green",
+        }
+        for idx, e in enumerate(entries, 1):
+            st_raw = str(e["status"])
+            st_style = status_styles.get(st_raw, "white")
+            conf = " [bold red][KONFLIK][/bold red]" if e.get("conflict") else ""
+            srt_lbl = "-" if e.get("merged_srt") is None else ("[green]Ya[/green]" if e["merged_srt"] else "-")
+            vid_lbl = "-" if e.get("merged_video") is None else ("[green]Ya[/green]" if e["merged_video"] else "-")
+            tbl.add_row(
+                str(idx),
+                f"[{st_style}]{esc(st_raw)}[/{st_style}]",
+                f"{esc(e['name'])}{conf}",
+                str(e["total_eps"]),
+                str(e["ocr_done"]),
+                str(e["tr_done"]),
+                str(e["render_done"]),
+                srt_lbl,
+                vid_lbl,
+            )
+        rich_mod["Console"]().print(tbl)
+        return entries
+
     print(f"\nSeries di {source_label} ({len(entries)} total):")
     headers = ("#", "Status", "Series", "Ep", "OCR", "TR", "Render", "SRT", "Video")
     rows = []
@@ -624,7 +906,31 @@ def cmd_run(args, cli=None):
         print(json.dumps(plan_summary, ensure_ascii=False, indent=2), flush=True)
         return 0
 
-    cli = cli or ColabCli(verbose=bool(args.verbose))
+    log_file = args.log_file or os.environ.get("SUBA_LOG_FILE") or None
+    use_rich = False if (args.no_rich or args.verbose) else None
+    rich_mod = _try_import_rich() if (sys.stdout.isatty() and use_rich is not False) else None
+    t_start = time.monotonic()
+
+    if rich_mod is not None:
+        esc = rich_mod["escape"]
+        sel_txt = selection if isinstance(selection, str) else ", ".join(selection)
+        info_lines = [
+            f"[bold]Session:[/bold]   [cyan]{esc(session)}[/cyan]  •  [bold]GPU:[/bold] [green]{esc(gpu)}[/green]  •  [bold]Branch:[/bold] {esc(branch)}",
+            f"[bold]Drive:[/bold]     {esc(plan_summary['rclone_remote'] or drive_mode)}  •  [bold]ASR:[/bold] {'ON' if plan_summary['enable_asr'] else 'OFF'}  •  [bold]Provider:[/bold] {esc(args.provider)}",
+            f"[bold]Selection:[/bold] {esc(sel_txt)}",
+        ]
+        if log_file:
+            info_lines.append(f"[bold]Log File:[/bold]  [dim]{esc(log_file)}[/dim]")
+        rich_mod["Console"]().print(
+            rich_mod["Panel"](
+                "\n".join(info_lines),
+                title="[bold cyan]Suba Colab Batch[/bold cyan]",
+                border_style="cyan",
+                box=rich_mod["box"].ROUNDED,
+            )
+        )
+
+    cli = cli or ColabCli(verbose=bool(args.verbose), use_rich=use_rich, log_file=log_file)
     cli.ensure_session(session, gpu=gpu, high_mem=bool(args.high_mem))
 
     live_progress = bool(sys.stdout.isatty() and not args.verbose)
@@ -682,6 +988,22 @@ def cmd_run(args, cli=None):
             cli.stop(session)
         else:
             print(f"[colab-cli] Sesi '{session}' dipertahankan (--keep). Jalankan `python colab_batch.py stop` saat selesai.", flush=True)
+        if rich_mod is not None:
+            elapsed = max(0, int(time.monotonic() - t_start))
+            mm, ss = divmod(elapsed, 60)
+            hh, mm = divmod(mm, 60)
+            dur_txt = f"{hh}j {mm}m {ss}d" if hh else f"{mm}m {ss}d"
+            lines_fin = [f"[bold]Durasi:[/bold] {dur_txt}"]
+            if log_file:
+                lines_fin.append(f"[bold]Log:[/bold]    [dim]{rich_mod['escape'](log_file)}[/dim]")
+            rich_mod["Console"]().print(
+                rich_mod["Panel"](
+                    "\n".join(lines_fin),
+                    title="[bold green]Ringkasan Run[/bold green]",
+                    border_style="green",
+                    box=rich_mod["box"].ROUNDED,
+                )
+            )
     return 0
 
 
@@ -754,6 +1076,8 @@ def build_parser():
     p_run.add_argument("--duanju-root", default=None, help="Path duanju lokal untuk --pick")
     p_run.add_argument("--branch", default=None, help=f"Branch repo GitHub (default: {DEFAULT_BRANCH})")
     p_run.add_argument("-v", "--verbose", action="store_true", help="Tampilkan log penuh tanpa filter atau live progress bar")
+    p_run.add_argument("--log-file", default=None, help="Tulis log teks bersih ke file ini (fallback env SUBA_LOG_FILE)")
+    p_run.add_argument("--no-rich", action="store_true", help="Matikan tampilan Rich progress bar & panel")
     p_run.add_argument("--dry-run", action="store_true", help="Validasi config, Drive mode, dan secrets tanpa menyewa VM")
 
     p_list = sub.add_parser("list", help="Lihat daftar & progres series (lokal atau Drive API) tanpa menyewa GPU")

@@ -679,3 +679,66 @@ def test_preload_cuda_libs_excludes_nvblas(tmp_path, monkeypatch):
 
     cal_src = open(os.path.join(SRC, "cell_02c_calibrate.py"), encoding="utf-8").read()
     assert "nvblas" in cal_src and "_allow" in cal_src
+
+
+def test_cli_stream_renderer_rich_and_plain_log_file_bridge(tmp_path):
+    import io
+
+    log_p = tmp_path / "run-test.log"
+    buf = io.StringIO()
+    r = colab_batch._CliStreamRenderer(
+        stream=buf,
+        is_tty=True,
+        verbose=False,
+        use_rich=True,
+        log_file=str(log_p),
+        log_milestone_interval_s=0.0,
+    )
+    r.feed_line("[1/2] Series: Drama Rich")
+    r.feed_line("[kalibrasi] Judul: Drama Rich ID | Tokoh: 2 nama")
+    r.feed_line("  -> stage: ocr")
+    r.feed_line("@@SUBA_PROG@@  [ocr]      [####----------------]  20%  16/80 | 11.2s/ep | ETA 11:56")
+    r.feed_line("@@SUBA_PROG@@  [ocr]      [####################] 100%  80/80 | 10.5s/ep")
+    r.feed_line("@@SUBA_PROG_CLEAR@@")
+    r.feed_line("[ocr] selesai: 80 episode, 1200 segmen, 840.0 dtk")
+    r.feed_line("[cli] Batch selesai.")
+    r.finish()
+
+    log_txt = log_p.read_text(encoding="utf-8")
+    assert "\x1b[" not in log_txt
+    assert "@@SUBA_PROG@@" not in log_txt
+    assert "[cli] [1/2] Drama Rich ID | stage=ocr" in log_txt
+    assert "[cli] [ocr] 16/80 (20%) | 11.2s/ep | ETA 11:56" in log_txt
+    assert "[cli] [ocr] 80/80 (100%)" in log_txt
+    assert "[cli] Batch selesai." in log_txt
+    assert "Drama Rich" in buf.getvalue()
+
+
+def test_print_series_table_rich_tty_branch(tmp_path, monkeypatch, capsys):
+    duanju = tmp_path / "duanju"
+    (duanju / "input" / "WAITING" / "DramaOne").mkdir(parents=True)
+    (duanju / "input" / "WAITING" / "DramaOne" / "001.mp4").write_bytes(b"mp4")
+    (duanju / "output").mkdir(parents=True)
+
+    # Non-TTY keeps plain ASCII table
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: False)
+    colab_batch.print_series_table(str(duanju))
+    plain_out = capsys.readouterr().out
+    assert "---+-" in plain_out
+    assert "DramaOne" in plain_out
+
+    # TTY renders via Rich Table without error
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    colab_batch.print_series_table(str(duanju))
+    rich_out = capsys.readouterr().out
+    assert "DramaOne" in rich_out
+    assert "WAITING" in rich_out
+
+
+def test_colab_batch_parser_log_file_and_no_rich_flags():
+    args = colab_batch.build_parser().parse_args(
+        ["run", "--log-file", "/tmp/x.log", "--no-rich", "--dry-run"]
+    )
+    assert args.log_file == "/tmp/x.log"
+    assert args.no_rich is True
+    assert args.dry_run is True
