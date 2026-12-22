@@ -1946,5 +1946,164 @@ def test_merge_vid_softsub_mkv_multitrack_chapters_and_audio_norm(tmp_path):
     ]
 
 
+def _assert_clean_video_and_monotonic_dts(mkv_path, seek_points=(0.5,)):
+    r_full = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(mkv_path), "-f", "null", "-"],
+        capture_output=True, text=True,
+    )
+    assert r_full.returncode == 0, r_full.stderr
+    assert not (r_full.stderr or "").strip(), f"full decode errors: {r_full.stderr}"
+    for sel, label in (("v:0", "video"), ("a:0", "audio")):
+        lines = subprocess.check_output(
+            [
+                "ffprobe", "-v", "error", "-select_streams", sel,
+                "-show_entries", "packet=dts_time", "-of", "csv=p=0", str(mkv_path),
+            ],
+            text=True,
+        ).splitlines()
+        prev_dts = -1e9
+        bad = 0
+        for ln in lines:
+            val = ln.split(",")[0].strip()
+            if not val or val == "N/A":
+                continue
+            dts = float(val)
+            if dts <= prev_dts:
+                bad += 1
+            prev_dts = dts
+        assert bad == 0, f"{label} has {bad} non-monotonic DTS packets in {mkv_path}"
+    for ss in seek_points:
+        r_seek = subprocess.run(
+            ["ffmpeg", "-v", "error", "-ss", str(ss), "-i", str(mkv_path), "-t", "1", "-f", "null", "-"],
+            capture_output=True, text=True,
+        )
+        assert r_seek.returncode == 0, r_seek.stderr
+        assert not (r_seek.stderr or "").strip(), f"seek {ss}s errors: {r_seek.stderr}"
+
+
+def test_merge_vid_softsub_mkv_mixed_fps_vfr_zero_decode_errors_and_monotonic_dts(tmp_path):
+    import inspect
+    from shared import media as sm
+
+    src_mux = inspect.getsource(sm.mux_softsub_mkv)
+    assert "+genpts" not in src_mux
+    assert "-reserve_index_space" in src_mux
+
+    ep_dir = tmp_path / "eps"
+    per_ep_dir = tmp_path / "per_ep"
+    hard_dir = tmp_path / "hard"
+    work_dir = tmp_path / "work"
+    merged_dir = tmp_path / "merged"
+    local_dir = tmp_path / "local"
+    for d in (ep_dir, per_ep_dir, hard_dir, work_dir, merged_dir, local_dir):
+        d.mkdir()
+
+    # Mixed fps (30fps vs 25fps) + mixed audio (44100 stereo vs 48000 mono), matching codec/res/pix_fmt/b_frames/extradata
+    for name, fps, sr, ch in (("001.mp4", 30, 44100, 2), ("002.mp4", 25, 48000, 1)):
+        subprocess.run([
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "lavfi", "-i", f"testsrc=size=360x640:rate={fps}",
+            "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate={sr}",
+            "-t", "2",
+            "-c:v", "libx264", "-preset", "ultrafast", "-bf", "2", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-ac", str(ch), "-ar", str(sr),
+            str(ep_dir / name),
+        ], check=True)
+        stem = name.split(".")[0]
+        (per_ep_dir / f"{stem}_ocr.json").write_text(
+            json.dumps({
+                "episode": stem, "duration": 2.0,
+                "segments_ocr": [{"start": 0.2, "end": 1.0, "text_zh": "你好", "text_id": f"Halo {stem}", "bbox": [0.2, 0.7, 0.8, 0.76], "track": "dialog"}],
+            }),
+            encoding="utf-8",
+        )
+
+    plan = sm.plan_softsub_merge([str(ep_dir / "001.mp4"), str(ep_dir / "002.mp4")])
+    assert plan["need_mkv_units"] is True
+    assert plan["reencode_all_video"] is False, plan["v_mkv_sigs"]
+
+    ns = {
+        "__name__": "__main__",
+        "OUTPUT_FORMAT": "softsub",
+        "DRAMA_NAME": "VfrDrama",
+        "EPISODES_DIR": str(ep_dir),
+        "PER_EP_DIR": str(per_ep_dir),
+        "HARDSUB_EP_DIR": str(hard_dir),
+        "WORK_DIR": str(work_dir),
+        "LOCAL_DIR": str(local_dir),
+        "MERGED_DIR": str(merged_dir),
+        "MAX_EPISODES": 10,
+    }
+    _exec_cell("cell_09_merge_vid.py", ns)
+
+    out_mkv = merged_dir / "VfrDrama - Full ID Softsub.mkv"
+    assert out_mkv.exists() and out_mkv.stat().st_size > 0
+    _assert_clean_video_and_monotonic_dts(out_mkv, seek_points=(0.5, 2.2, 3.0))
+
+
+def test_merge_vid_softsub_mkv_incompatible_video_uniform_reencode(tmp_path):
+    from shared import media as sm
+
+    mock_streams = {
+        "ep1.mp4": [
+            {"codec_type": "video", "codec_name": "hevc", "width": 1080, "height": 1920,
+             "pix_fmt": "yuv420p", "r_frame_rate": "30/1", "time_base": "1/15360",
+             "level": 120, "has_b_frames": 2, "extradata_size": 131},
+            {"codec_type": "audio", "codec_name": "aac", "profile": "LC", "sample_rate": "44100", "channels": 2},
+        ],
+        "ep2.mp4": [
+            {"codec_type": "video", "codec_name": "hevc", "width": 1080, "height": 1920,
+             "pix_fmt": "yuv420p", "r_frame_rate": "25/1", "time_base": "1/12800",
+             "level": 186, "has_b_frames": 4, "extradata_size": 204},
+            {"codec_type": "audio", "codec_name": "aac", "profile": "LC", "sample_rate": "44100", "channels": 2},
+        ],
+    }
+    plan_mock = sm.plan_softsub_merge(["ep1.mp4", "ep2.mp4"], probe_fn=lambda p: mock_streams[p])
+    assert plan_mock["reencode_all_video"] is True
+    assert plan_mock["need_mkv_units"] is True
+
+    ep_dir = tmp_path / "eps"
+    per_ep_dir = tmp_path / "per_ep"
+    hard_dir = tmp_path / "hard"
+    work_dir = tmp_path / "work"
+    merged_dir = tmp_path / "merged"
+    local_dir = tmp_path / "local"
+    for d in (ep_dir, per_ep_dir, hard_dir, work_dir, merged_dir, local_dir):
+        d.mkdir()
+
+    _make_av_clip(ep_dir / "001.mp4", size="360x640", fps=24, sample_rate=44100, channels=2, dur=2)
+    _make_av_clip(ep_dir / "002.mp4", size="480x854", fps=24, sample_rate=44100, channels=2, dur=2)
+    for stem in ("001", "002"):
+        (per_ep_dir / f"{stem}_ocr.json").write_text(
+            json.dumps({
+                "episode": stem, "duration": 2.0,
+                "segments_ocr": [{"start": 0.2, "end": 1.0, "text_zh": "你好", "text_id": f"Halo {stem}", "bbox": [0.2, 0.7, 0.8, 0.76], "track": "dialog"}],
+            }),
+            encoding="utf-8",
+        )
+
+    plan_real = sm.plan_softsub_merge([str(ep_dir / "001.mp4"), str(ep_dir / "002.mp4")])
+    assert plan_real["reencode_all_video"] is True
+    assert plan_real["need_mkv_units"] is True
+
+    ns = {
+        "__name__": "__main__",
+        "OUTPUT_FORMAT": "softsub",
+        "DRAMA_NAME": "MixedResDrama",
+        "EPISODES_DIR": str(ep_dir),
+        "PER_EP_DIR": str(per_ep_dir),
+        "HARDSUB_EP_DIR": str(hard_dir),
+        "WORK_DIR": str(work_dir),
+        "LOCAL_DIR": str(local_dir),
+        "MERGED_DIR": str(merged_dir),
+        "MAX_EPISODES": 10,
+    }
+    _exec_cell("cell_09_merge_vid.py", ns)
+
+    out_mkv = merged_dir / "MixedResDrama - Full ID Softsub.mkv"
+    assert out_mkv.exists() and out_mkv.stat().st_size > 0
+    _assert_clean_video_and_monotonic_dts(out_mkv, seek_points=(0.5, 2.5))
+
+
 
 

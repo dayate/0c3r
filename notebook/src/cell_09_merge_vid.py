@@ -111,47 +111,64 @@ def _merge_softsub_mkv():
 
     concat_paths = list(src_resolved)
     norm_temp_files = []
-    if not seragam(src_resolved):
-        maj_sig, sig_by_path, _ = _pick_majority_sig(src_resolved)
-        outliers = [p for p in src_resolved if sig_by_path[p] != maj_sig]
-        n_aud = sum(1 for p in outliers if sig_by_path[p][0] == maj_sig[0])
-        n_vid = len(outliers) - n_aud
-        _nmsg = (
-            f"[merge] softsub normalisasi {len(outliers)}/{len(src_resolved)} episode "
-            f"(audio-only={n_aud}, video+audio={n_vid}) ke {maj_sig}"
-        )
-        dlog(_nmsg)
-        print(_nmsg, flush=True)
+    if len(src_resolved) > 1:
+        plan = plan_softsub_merge(src_resolved, probe_fn=probe_streams)
+        if plan["need_mkv_units"]:
+            maj_sig = plan["target_sig"]
+            sig_by_path = plan["sig_by_path"]
+            reenc_vid = plan["reencode_all_video"]
+            n_aud_reenc = sum(1 for p in src_resolved if sig_by_path[p][1] != maj_sig[1])
+            if reenc_vid:
+                _nmsg = (
+                    f"[merge] softsub video tidak kompatibel -> re-encode seragam "
+                    f"{len(src_resolved)}/{len(src_resolved)} episode ke MKV ({maj_sig})"
+                )
+            else:
+                _nmsg = (
+                    f"[merge] softsub remux seragam {len(src_resolved)}/{len(src_resolved)} "
+                    f"episode ke MKV (video=copy, audio-reenc={n_aud_reenc}, "
+                    f"audio-copy={len(src_resolved) - n_aud_reenc}) -> {maj_sig[1]}"
+                )
+            dlog(_nmsg)
+            print(_nmsg, flush=True)
 
-        idx_by_path = {}
-        outlier_jobs = []
-        for idx_p, p in enumerate(src_resolved):
-            if sig_by_path[p] != maj_sig:
-                dst = os.path.join(norm_dir, os.path.basename(p))
-                idx_by_path[p] = idx_p
-                outlier_jobs.append((idx_p, p, dst, sig_by_path[p]))
+            norm_jobs = [
+                (
+                    idx_p,
+                    p,
+                    os.path.join(norm_dir, f"{idx_p:04d}_{os.path.splitext(os.path.basename(p))[0]}.mkv"),
+                    sig_by_path[p],
+                )
+                for idx_p, p in enumerate(src_resolved)
+            ]
 
-        max_workers = 4 if n_vid == 0 else 2
-        max_workers = max(1, min(max_workers, len(outlier_jobs)))
-        pbar = tqdm(total=len(outlier_jobs), desc="[merge-norm]", mininterval=1.0) if tqdm is not None else None
-        try:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
-                fut_map = {
-                    ex.submit(_normalize_outlier_video, p, dst, src_sig, maj_sig): (idx_p, p, dst)
-                    for idx_p, p, dst, src_sig in outlier_jobs
-                }
-                for fut in concurrent.futures.as_completed(fut_map):
-                    idx_p, p, dst = fut_map[fut]
-                    if not fut.result():
-                        raise RuntimeError(f"normalisasi video softsub gagal: {os.path.basename(p)}")
-                    concat_paths[idx_p] = dst
-                    norm_temp_files.append(dst)
-                    if pbar is not None:
-                        pbar.update(1)
-                        pbar.set_postfix_str(os.path.basename(p)[:24], refresh=False)
-        finally:
-            if pbar is not None:
-                pbar.close()
+            max_workers = 2 if reenc_vid else 4
+            max_workers = max(1, min(max_workers, len(norm_jobs)))
+            pbar = tqdm(total=len(norm_jobs), desc="[merge-norm]", mininterval=1.0) if tqdm is not None else None
+            _crf = globals().get("CRF", 26)
+            _abr = str(globals().get("AUDIO_BITRATE", "96k") or "96k")
+            try:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
+                    fut_map = {
+                        ex.submit(
+                            normalize_video_for_merge,
+                            p, dst, src_sig, maj_sig,
+                            crf=_crf, audio_bitrate=_abr, copy_video=(not reenc_vid),
+                        ): (idx_p, p, dst)
+                        for idx_p, p, dst, src_sig in norm_jobs
+                    }
+                    for fut in concurrent.futures.as_completed(fut_map):
+                        idx_p, p, dst = fut_map[fut]
+                        if not fut.result():
+                            raise RuntimeError(f"normalisasi video softsub gagal: {os.path.basename(p)}")
+                        concat_paths[idx_p] = dst
+                        norm_temp_files.append(dst)
+                        if pbar is not None:
+                            pbar.update(1)
+                            pbar.set_postfix_str(os.path.basename(p)[:24], refresh=False)
+            finally:
+                if pbar is not None:
+                    pbar.close()
 
     _norm_fn = globals().get("normalize_segments")
     merged_ocr, merged_hyb, merged_asr = [], [], []

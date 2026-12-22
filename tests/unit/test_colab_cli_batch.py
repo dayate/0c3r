@@ -845,3 +845,59 @@ def test_colab_batch_parser_softsub_and_hardsub_flags():
     assert a_hs.softsub_codec == "ass"
     assert a_hs.hardsub_source == "asr"
     assert a_hs.per_episode_mkv is True
+
+
+def test_drive_push_preserves_done_when_remote_merged_video_exists(tmp_path):
+    class _FakeClient:
+        def __init__(self):
+            self.moved = []
+            self.uploaded = []
+
+        def find_child(self, parent_id, name, folders_only=False):
+            if (parent_id, name) == ("o-hyl", "merged"):
+                return {"id": "m-hyl", "name": "merged"}
+            return None
+
+        def list_children(self, parent_id, folders_only=False):
+            if parent_id == "m-hyl":
+                return [{"id": "f1", "name": "Hati yang Liar - Full ID Softsub.mkv", "size": "500000000"}]
+            return []
+
+        def ensure_folder(self, parent_id, name):
+            return f"{parent_id}/{name}"
+
+        def move_rename_folder(self, folder_id, old_parent_id, new_parent_id, new_name):
+            self.moved.append((folder_id, old_parent_id, new_parent_id, new_name))
+
+        def upload_tree(self, local_dir, parent_id):
+            self.uploaded.append((local_dir, parent_id))
+            return 1
+
+    local_root = tmp_path / "duanju"
+    (local_root / "input" / "ON-PROGRESS" / "Hati yang Liar").mkdir(parents=True)
+    out_dir = local_root / "output" / "ON-PROGRESS" / "Hati yang Liar"
+    (out_dir / "per_episode").mkdir(parents=True)
+
+    fc = _FakeClient()
+    state_rec = {
+        "orig_name": "Hati yang Liar",
+        "remote_in": ("DONE", "Hati yang Liar"),
+        "in_id": "i-hyl",
+        "in_parent_id": "in-done",
+        "remote_out": ("DONE", "Hati yang Liar"),
+        "out_id": "o-hyl",
+        "out_parent_id": "out-done",
+    }
+    in_p, out_p = colab_cli_runner._drive_push_series_state(fc, "base", state_rec, str(local_root))
+    assert fc.moved == []
+    assert state_rec["remote_in"] == ("DONE", "Hati yang Liar")
+    assert state_rec["remote_out"] == ("DONE", "Hati yang Liar")
+    assert fc.uploaded == [(str(out_dir), "o-hyl")]
+    assert (in_p, out_p) == (("ON-PROGRESS", "Hati yang Liar"), ("ON-PROGRESS", "Hati yang Liar"))
+
+    # If a local _review.json exists, demotion to ON-PROGRESS must proceed
+    (out_dir / "per_episode" / "001_review.json").write_text("{}", encoding="utf-8")
+    colab_cli_runner._drive_push_series_state(fc, "base", state_rec, str(local_root))
+    assert state_rec["remote_in"] == ("ON-PROGRESS", "Hati yang Liar")
+    assert state_rec["remote_out"] == ("ON-PROGRESS", "Hati yang Liar")
+    assert len(fc.moved) == 2

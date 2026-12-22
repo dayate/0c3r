@@ -287,43 +287,103 @@ def _find_local_series_state(local_root, expected_name=None):
     return in_pair, out_pair
 
 
+def _local_has_review_files(local_out_dir):
+    if not local_out_dir:
+        return False
+    per_ep = os.path.join(local_out_dir, "per_episode")
+    if not os.path.isdir(per_ep):
+        return False
+    try:
+        return any(fn.endswith("_review.json") for fn in os.listdir(per_ep))
+    except OSError:
+        return False
+
+
+def _remote_merged_has_video(client, out_id):
+    if not out_id or not callable(getattr(client, "find_child", None)) or not callable(getattr(client, "list_children", None)):
+        return False
+    try:
+        merged_dir = client.find_child(out_id, "merged", folders_only=True)
+        if not merged_dir or not merged_dir.get("id"):
+            return False
+        suffixes = (" - Full ID Softsub.mkv", "_id_softsub.mkv", " - Full ID Hardsub.mp4", "_id_hardsub.mp4")
+        exact = {"merged_all_episodes_id_softsub.mkv", "merged_all_episodes_id_hardsub.mp4"}
+        for item in client.list_children(merged_dir["id"], folders_only=False) or []:
+            name = str(item.get("name") or "")
+            if name not in exact and not name.endswith(suffixes):
+                continue
+            if "size" in item:
+                try:
+                    if int(item.get("size") or 0) <= 0:
+                        continue
+                except (TypeError, ValueError):
+                    continue
+            return True
+    except Exception:
+        return False
+    return False
+
+
 def _drive_push_series_state(client, base_folder_id, state_rec, local_root):
     in_pair, out_pair = _find_local_series_state(local_root, expected_name=state_rec.get("orig_name"))
+    target_in_st = in_pair[0] if in_pair else None
+    target_out_st = out_pair[0] if out_pair else None
+    local_out_dir = (
+        os.path.join(local_root, "output", out_pair[0], out_pair[1])
+        if out_pair is not None else ""
+    )
+    old_in = state_rec.get("remote_in")
+    old_out = state_rec.get("remote_out")
+    was_done = bool((old_in and old_in[0] == "DONE") or (old_out and old_out[0] == "DONE"))
+    local_demoting = (target_in_st == "ON-PROGRESS") or (target_out_st == "ON-PROGRESS")
+    preserved_done = False
+    if (
+        was_done
+        and local_demoting
+        and not _local_has_review_files(local_out_dir)
+        and _remote_merged_has_video(client, state_rec.get("out_id"))
+    ):
+        if target_in_st == "ON-PROGRESS":
+            target_in_st = "DONE"
+        if target_out_st == "ON-PROGRESS":
+            target_out_st = "DONE"
+        preserved_done = True
+
     if in_pair is not None:
-        cur_in_st, cur_in_nm = in_pair
-        if (cur_in_st, cur_in_nm) != state_rec.get("remote_in") and state_rec.get("in_id"):
+        _, cur_in_nm = in_pair
+        if (target_in_st, cur_in_nm) != state_rec.get("remote_in") and state_rec.get("in_id"):
             in_root_id = client.ensure_folder(base_folder_id, "input")
-            dst_parent_id = client.ensure_folder(in_root_id, cur_in_st)
+            dst_parent_id = client.ensure_folder(in_root_id, target_in_st)
             client.move_rename_folder(
                 state_rec["in_id"],
                 state_rec.get("in_parent_id"),
                 dst_parent_id,
                 cur_in_nm,
             )
-            state_rec["remote_in"] = (cur_in_st, cur_in_nm)
+            state_rec["remote_in"] = (target_in_st, cur_in_nm)
             state_rec["in_parent_id"] = dst_parent_id
 
     t0 = time.monotonic()
     uploaded = 0
     if out_pair is not None:
-        cur_out_st, cur_out_nm = out_pair
+        _, cur_out_nm = out_pair
         out_root_id = client.ensure_folder(base_folder_id, "output")
-        dst_parent_id = client.ensure_folder(out_root_id, cur_out_st)
-        old_out = state_rec.get("remote_out")
+        dst_parent_id = client.ensure_folder(out_root_id, target_out_st)
         out_id = state_rec.get("out_id")
-        if out_id and old_out is not None and (cur_out_st, cur_out_nm) != old_out:
+        if out_id and old_out is not None and (target_out_st, cur_out_nm) != old_out:
             client.move_rename_folder(out_id, state_rec.get("out_parent_id"), dst_parent_id, cur_out_nm)
         elif not out_id:
             out_id = client.ensure_folder(dst_parent_id, cur_out_nm)
         state_rec["out_id"] = out_id
         state_rec["out_parent_id"] = dst_parent_id
-        state_rec["remote_out"] = (cur_out_st, cur_out_nm)
-        local_out_dir = os.path.join(local_root, "output", cur_out_st, cur_out_nm)
+        state_rec["remote_out"] = (target_out_st, cur_out_nm)
         uploaded = client.upload_tree(local_out_dir, out_id)
 
     label = (out_pair or in_pair or (None, state_rec.get("orig_name")))[1]
-    in_lbl = in_pair[0] if in_pair else "-"
-    out_lbl = out_pair[0] if out_pair else "-"
+    if preserved_done:
+        print(f"  [drive] preserve DONE untuk {label} (merged video sudah ada di Drive)", flush=True)
+    in_lbl = target_in_st if in_pair else "-"
+    out_lbl = target_out_st if out_pair else "-"
     dt = time.monotonic() - t0
     print(f"  [drive] push {label} -> in={in_lbl}, out={out_lbl} ({uploaded} file, {_fmt_dur(dt)})", flush=True)
     return in_pair, out_pair

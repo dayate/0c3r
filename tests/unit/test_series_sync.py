@@ -309,3 +309,41 @@ def test_inspect_series_progress_softsub_mkv_done_without_per_ep_mp4(tmp_path):
     assert info["merged_video"] is True
     assert info["render_done"] == 2
 
+
+def test_inspect_series_progress_softsub_mkv_done_without_merged_srt(tmp_path):
+    in_dir = tmp_path / "in" / "SoftOnly"
+    out_dir = tmp_path / "out" / "SoftOnly"
+    in_dir.mkdir(parents=True)
+    (out_dir / "per_episode").mkdir(parents=True)
+    (out_dir / "episodes_hardsub_id").mkdir(parents=True)
+    (out_dir / "merged").mkdir(parents=True)
+
+    for idx in (1, 2):
+        stem = f"{idx:03d}"
+        (in_dir / f"{stem}.mp4").write_bytes(b"mp4")
+        (out_dir / "per_episode" / f"{stem}_ocr.json").write_text(
+            json.dumps({"episode": stem, "segments": [{"start": 0.1, "end": 1.0, "text_zh": "你好", "text_id": "Halo"}]}),
+            encoding="utf-8",
+        )
+        (out_dir / "per_episode" / f"{stem}_id.srt").write_text("1\n00:00:00,100 --> 00:00:01,000\nHalo\n", encoding="utf-8")
+
+    # Softsub MKV alone (no Full ID.srt) is self-contained -> DONE
+    mkv = out_dir / "merged" / "SoftOnly - Full ID Softsub.mkv"
+    mkv.write_bytes(b"mkv")
+    for fast in (False, True):
+        info = inspect_series_progress(str(in_dir), str(out_dir), fast_done=fast)
+        assert info["status"] == "DONE"
+        assert info["merged_video"] is True
+        assert info["merged_srt"] is False
+        assert info["render_done"] == 2
+
+    # Hardsub MP4 without Full ID.srt stays ON-PROGRESS
+    mkv.unlink()
+    (out_dir / "merged" / "SoftOnly - Full ID Hardsub.mp4").write_bytes(b"mp4")
+    for idx in (1, 2):
+        (out_dir / "episodes_hardsub_id" / f"{idx:03d}_id_hardsub.mp4").write_bytes(b"mp4")
+    info_hs = inspect_series_progress(str(in_dir), str(out_dir), fast_done=True)
+    assert info_hs["status"] == "ON-PROGRESS"
+    assert info_hs["merged_video"] is True
+    assert info_hs["merged_srt"] is False
+

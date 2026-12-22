@@ -47,7 +47,7 @@ from shared.multisub import (
     can_drop_source_zh, is_latin_ocr_noise, detect_batch_alignment_shift,
 )
 from shared.media import (
-    uniform_audio_args, probe_streams, stream_sig,
+    uniform_audio_args, probe_streams, stream_sig, softsub_video_sig, plan_softsub_merge,
     pick_merge_target_sig, normalize_video_for_merge,
     probe_exact_duration, find_noto_sans_fonts,
     build_ffmetadata_chapters, mux_softsub_mkv,
@@ -1962,20 +1962,24 @@ def merge_softsub_mkv(limit=0, font_name="Noto Sans", sub_codec="srt"):
     norm_dir = os.path.join(WORK_DIR, "merge_norm")
     os.makedirs(sub_dir, exist_ok=True)
     concat_vids = vids
+    norm_temp_files = []
     if len(vids) > 1:
-        ref = stream_sig(probe_streams(vids[0]))
-        if any(stream_sig(probe_streams(v)) != ref for v in vids[1:]):
-            tgt_sig, sig_by_path, _ = pick_merge_target_sig(vids)
+        plan = plan_softsub_merge(vids)
+        if plan["need_mkv_units"]:
+            os.makedirs(norm_dir, exist_ok=True)
+            tgt_sig = plan["target_sig"]
+            sig_by_path = plan["sig_by_path"]
+            reenc_vid = plan["reencode_all_video"]
             mapped = []
-            for v in vids:
-                if sig_by_path[v] == tgt_sig:
-                    mapped.append(v)
-                else:
-                    dst = os.path.join(norm_dir, os.path.basename(v))
-                    if not normalize_video_for_merge(v, dst, sig_by_path[v], tgt_sig, crf=CRF):
-                        log.warning("softsub merge normalisasi gagal: %s", os.path.basename(v))
-                        return None
-                    mapped.append(dst)
+            for idx_p, v in enumerate(vids):
+                dst = os.path.join(norm_dir, f"{idx_p:04d}_{os.path.splitext(os.path.basename(v))[0]}.mkv")
+                if not normalize_video_for_merge(
+                    v, dst, sig_by_path[v], tgt_sig, crf=CRF, copy_video=(not reenc_vid)
+                ):
+                    log.warning("softsub merge normalisasi gagal: %s", os.path.basename(v))
+                    return None
+                mapped.append(dst)
+                norm_temp_files.append(dst)
             concat_vids = mapped
     merged_ocr, merged_hyb, merged_asr, chapters, offset = [], [], [], [], 0.0
     for idx, (vp, norm_p) in enumerate(zip(vids, concat_vids), 1):
@@ -2050,6 +2054,12 @@ def merge_softsub_mkv(limit=0, font_name="Noto Sans", sub_codec="srt"):
         sub_codec=sc,
     )
     if ok:
+        for tmp_p in norm_temp_files:
+            try:
+                if os.path.isfile(tmp_p):
+                    os.remove(tmp_p)
+            except OSError:
+                pass
         log.info("merge softsub MKV (%s): %d episode -> %s", sc, len(concat_vids), out_mkv)
         return out_mkv
     log.warning("merge softsub MKV gagal: %s", err[-300:])

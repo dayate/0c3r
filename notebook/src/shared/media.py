@@ -137,7 +137,7 @@ def probe_streams(path):
     """Probe video/audio stream metadata needed for concat uniformity checks."""
     out = subprocess.check_output([
         "ffprobe", "-v", "error", "-show_entries",
-        "stream=codec_type,codec_name,width,height,r_frame_rate,sample_rate,channels,pix_fmt,profile",
+        "stream=codec_type,codec_name,width,height,r_frame_rate,time_base,sample_rate,channels,pix_fmt,profile,level,has_b_frames,extradata_size",
         "-of", "json", path])
     return json.loads(out)["streams"]
 
@@ -154,6 +154,18 @@ def stream_sig(streams):
         a.get("codec_name"), a.get("profile"), a.get("sample_rate"), a.get("channels"),
     ) if a else None
     return (v_sig, a_sig)
+
+
+def softsub_video_sig(streams):
+    """Build decoder-compatibility signature for MKV softsub VFR stream copy (ignores r_frame_rate and time_base)."""
+    v = next((s for s in streams if s.get("codec_type") == "video" or "width" in s), None)
+    if not v:
+        return None
+    return (
+        v.get("codec_name"), v.get("width"), v.get("height"),
+        v.get("pix_fmt"), v.get("level"), v.get("has_b_frames"),
+        v.get("extradata_size"),
+    )
 
 
 def pick_merge_target_sig(paths, probe_fn=None):
@@ -194,14 +206,42 @@ def pick_merge_target_sig(paths, probe_fn=None):
     return (v_tgt, a_tgt), sig_by_path, streams_by_path
 
 
+def plan_softsub_merge(paths, probe_fn=None):
+    """Plan MKV softsub concat normalization without mixing incompatible CodecPrivate headers or MP4 timebases."""
+    target_sig, sig_by_path, streams_by_path = pick_merge_target_sig(paths, probe_fn=probe_fn)
+    v_mkv_sigs = {p: softsub_video_sig(streams_by_path[p]) for p in paths}
+    v_timebases = {
+        p: next(
+            (s.get("time_base") for s in streams_by_path[p] if s.get("codec_type") == "video" or "width" in s),
+            None,
+        )
+        for p in paths
+    }
+    reencode_all_video = len(set(v_mkv_sigs.values())) > 1
+    aud_sigs = {sig_by_path[p][1] for p in paths}
+    v_tbs = {tb for tb in v_timebases.values() if tb}
+    need_mkv_units = reencode_all_video or (len(v_tbs) > 1) or (len(aud_sigs) > 1)
+    return {
+        "reencode_all_video": reencode_all_video,
+        "need_mkv_units": need_mkv_units,
+        "target_sig": target_sig,
+        "sig_by_path": sig_by_path,
+        "v_mkv_sigs": v_mkv_sigs,
+        "v_timebases": v_timebases,
+    }
+
+
 def normalize_video_for_merge(src_path, dst_path, src_sig, target_sig,
-                              crf=26, audio_bitrate="96k", use_nvenc=None):
-    """Normalize a single clip to target_sig; uses fast -c:v copy when only audio differs."""
+                              crf=26, audio_bitrate="96k", use_nvenc=None,
+                              copy_video=None):
+    """Normalize a single clip to target_sig; uses fast -c:v copy when only audio/container differs."""
     v_src, a_src = src_sig
     v_tgt, a_tgt = target_sig
     if not v_tgt:
         return False
     os.makedirs(os.path.dirname(os.path.abspath(dst_path)), exist_ok=True)
+    is_mkv = os.path.splitext(dst_path)[1].lower() == ".mkv"
+    container_flags = [] if is_mkv else ["-movflags", "+faststart"]
 
     if a_tgt is None:
         in_extra = []
@@ -229,7 +269,8 @@ def normalize_video_for_merge(src_path, dst_path, src_sig, target_sig,
         aud_flags = uniform_audio_args(bitrate=audio_bitrate, sample_rate=sr, channels=ch)
         extra_tail = []
 
-    if v_src == v_tgt:
+    use_v_copy = (v_src == v_tgt) if copy_video is None else bool(copy_video)
+    if use_v_copy:
         cmd = (
             ["ffmpeg", "-y", "-v", "error", "-i", src_path]
             + in_extra
@@ -238,7 +279,8 @@ def normalize_video_for_merge(src_path, dst_path, src_sig, target_sig,
             + ["-c:v", "copy"]
             + aud_flags
             + extra_tail
-            + ["-movflags", "+faststart", dst_path]
+            + container_flags
+            + [dst_path]
         )
         r = subprocess.run(cmd)
         if r.returncode == 0 and os.path.exists(dst_path) and os.path.getsize(dst_path) > 0:
@@ -287,7 +329,7 @@ def normalize_video_for_merge(src_path, dst_path, src_sig, target_sig,
         variants.append(["-c:v", "libx264", "-preset", "veryfast", "-crf", _crf])
 
     for vflags in variants:
-        r = subprocess.run(cmd_base + vflags + aud_flags + extra_tail + ["-movflags", "+faststart", dst_path])
+        r = subprocess.run(cmd_base + vflags + aud_flags + extra_tail + container_flags + [dst_path])
         if r.returncode == 0 and os.path.exists(dst_path) and os.path.getsize(dst_path) > 0:
             return True
         if os.path.exists(dst_path):
@@ -382,7 +424,7 @@ def mux_softsub_mkv(video_input_args, out_mkv, tracks, chapter_meta_path=None,
     os.makedirs(os.path.dirname(os.path.abspath(out_mkv)), exist_ok=True)
     sc = str(sub_codec or "srt").lower()
     ff_sub_codec = "subrip" if sc == "srt" else "ass"
-    cmd = ["ffmpeg", "-y", "-v", "error", "-fflags", "+genpts"] + list(video_input_args)
+    cmd = ["ffmpeg", "-y", "-v", "error"] + list(video_input_args)
     for sub_path, _title, _is_def in tracks:
         cmd += ["-i", sub_path]
     meta_idx = None
@@ -412,7 +454,7 @@ def mux_softsub_mkv(video_input_args, out_mkv, tracks, chapter_meta_path=None,
                     f"-metadata:s:t:{att_idx}", "mimetype=application/x-truetype-font",
                 ]
 
-    cmd.append(out_mkv)
+    cmd += ["-reserve_index_space", "500k", out_mkv]
     r = subprocess.run(cmd, capture_output=True, text=True)
     ok = r.returncode == 0 and os.path.exists(out_mkv) and os.path.getsize(out_mkv) > 0
     return ok, (r.stderr or "").strip()

@@ -196,6 +196,7 @@ def inspect_series_progress(input_dir, output_dir, videos=None, fast_done=False)
         or any(fn.endswith((" - Full ID Hardsub.mp4", "_id_hardsub.mp4")) for fn in merged_nonempty)
     )
     merged_video = merged_video_softsub or merged_video_hardsub
+    merged_complete = merged_video_softsub or (merged_srt and merged_video_hardsub)
 
     ctx_title = sanitize_title_name(
         _read_context_field(output_dir, "title_id")
@@ -218,7 +219,7 @@ def inspect_series_progress(input_dir, output_dir, videos=None, fast_done=False)
         return False
 
     stems = [os.path.splitext(os.path.basename(vp))[0] for vp in vids]
-    if fast_done and total_eps > 0 and merged_srt and merged_video:
+    if fast_done and total_eps > 0 and merged_complete:
         if all(
             f"{stem}_ocr.json" in per_ep_nonempty
             and f"{stem}_id.srt" in per_ep_nonempty
@@ -233,7 +234,7 @@ def inspect_series_progress(input_dir, output_dir, videos=None, fast_done=False)
                 "tr_done": total_eps,
                 "render_done": total_eps,
                 "review_count": 0,
-                "merged_srt": True,
+                "merged_srt": merged_srt,
                 "merged_video": True,
                 "has_artifacts": True,
             }
@@ -270,8 +271,7 @@ def inspect_series_progress(input_dir, output_dir, videos=None, fast_done=False)
         and tr_done == total_eps
         and render_done == total_eps
         and review_count == 0
-        and merged_srt
-        and merged_video
+        and merged_complete
     )
     status = "DONE" if is_done else "ON-PROGRESS"
     return {
