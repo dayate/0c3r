@@ -206,7 +206,7 @@ def _ensure_local_duanju_dirs(local_root):
         os.makedirs(os.path.join(local_root, sub), exist_ok=True)
 
 
-def _drive_pull_series(client, entry, local_root, stages=None):
+def _drive_pull_series(client, entry, local_root, stages=None, output_format=None, keep_per_episode_mkv=False):
     _ensure_local_duanju_dirs(local_root)
     name = entry["name"]
     in_st = entry["in_status"]
@@ -219,7 +219,9 @@ def _drive_pull_series(client, entry, local_root, stages=None):
     if out_st and entry.get("out_id"):
         dst_out = os.path.join(local_root, "output", out_st, name)
         skip_out_dirs = None
-        if stages:
+        if str(output_format or "").lower() == "softsub" and not keep_per_episode_mkv:
+            skip_out_dirs = {"episodes_hardsub_id", "merged"}
+        elif stages:
             st_set = set(stages)
             if not ({"render", "merge_vid"} & st_set):
                 skip_out_dirs = {"episodes_hardsub_id", "merged"}
@@ -562,7 +564,11 @@ def _run_remote_batch_drive_api(cfg, repo_dir, src_dir):
     if order == "stage_first":
         state_recs = []
         for entry in targets:
-            _drive_pull_series(client, entry, local_root, stages=stages)
+            _drive_pull_series(
+                client, entry, local_root, stages=stages,
+                output_format=cfg.get("OUTPUT_FORMAT", "softsub"),
+                keep_per_episode_mkv=bool(cfg.get("KEEP_PER_EPISODE_MKV", False)),
+            )
             state_recs.append(_init_rec(entry))
         ns = _init_colab_ns(cfg, repo_dir, src_dir)
         rec_by_orig = {r["orig_name"]: r for r in state_recs}
@@ -613,7 +619,11 @@ def _run_remote_batch_drive_api(cfg, repo_dir, src_dir):
     last_stages = stages or []
     for idx, entry in enumerate(targets, 1):
         _wipe_local_duanju_staging(local_root)
-        _drive_pull_series(client, entry, local_root, stages=stages)
+        _drive_pull_series(
+            client, entry, local_root, stages=stages,
+            output_format=cfg.get("OUTPUT_FORMAT", "softsub"),
+            keep_per_episode_mkv=bool(cfg.get("KEEP_PER_EPISODE_MKV", False)),
+        )
         ns = _init_colab_ns(cfg, repo_dir, src_dir)
         state_rec = _init_rec(entry)
         last_stg = {"v": ""}

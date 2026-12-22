@@ -657,7 +657,7 @@ elif globals().get("ENABLE_FUNASR_VERIFY", False):
             segs_ocr = (
                 [dict(s) for s in payload["segments_ocr"]]
                 if isinstance(payload.get("segments_ocr"), list)
-                else [dict(s) for s in payload.get("segments", [])]
+                else [dict(s) for s in payload.get("segments", []) if s.get("source") != "funasr-gap"]
             )
             try:
                 asr_segs = transcribe_episode_funasr_full(
