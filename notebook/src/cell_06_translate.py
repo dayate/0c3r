@@ -861,10 +861,40 @@ def translate_segments(segs, bar=None, stem=""):
     return segs, failed_final
 
 
+def _track_missing_count(segs):
+    return sum(
+        1 for s in (segs or ())
+        if (s.get("text_zh") or "").strip()
+        and not s.get("drop")
+        and not (s.get("text_id") or "").strip()
+    )
+
+
+def _translate_extra_track(segs, stem, tag, label, out_srt, bar=None):
+    if not isinstance(segs, list) or not segs:
+        return segs, True
+    if globals().get("NAMECARD_MODE", "overlay") == "drop":
+        segs, _ = drop_name_cards(segs)
+    miss = _track_missing_count(segs)
+    if miss:
+        dlog(f"[tr] {tag}{stem} ({label}): {len(segs)} segmen, {miss} baru")
+        segs, failed_extra = translate_segments(segs, bar=bar, stem=stem)
+        if failed_extra:
+            dlog(f"[tr] {tag}{stem} ({label}): GAGAL {len(failed_extra)} baris")
+            return segs, False
+    segs = merge_consecutive_duplicate_id(segs)
+    segs, _ = normalize_segments(segs)
+    assert_valid_segments(segs, where=f"translate {stem} ({label})")
+    write_srt(segs, out_srt, "text_id")
+    return segs, True
+
+
 def translate_episode(vid_path, i=None, total=None, bar=None):
     stem = os.path.splitext(os.path.basename(vid_path))[0]
     ep_json = os.path.join(PER_EP_DIR, f"{stem}_ocr.json")
     out_id_srt = os.path.join(PER_EP_DIR, f"{stem}_id.srt")
+    out_hyb_srt = os.path.join(PER_EP_DIR, f"{stem}_id_hybrid.srt")
+    out_asr_srt = os.path.join(PER_EP_DIR, f"{stem}_id_asr.srt")
     tag = f"{i}/{total} " if i is not None else ""
     if not os.path.exists(ep_json):
         dlog(f"[tr] {tag}{stem}: skip (belum OCR)")
@@ -873,19 +903,23 @@ def translate_episode(vid_path, i=None, total=None, bar=None):
         return False
     with open(ep_json, encoding="utf-8") as f:
         payload = json.load(f)
-    segs = payload.get("segments", [])
+    segs = payload.get("segments_ocr") if isinstance(payload.get("segments_ocr"), list) else payload.get("segments", [])
+    hyb_raw = payload.get("segments_hybrid") if isinstance(payload.get("segments_hybrid"), list) else None
+    asr_raw = payload.get("segments_asr") if isinstance(payload.get("segments_asr"), list) else None
     _n_cards = 0
     if globals().get("NAMECARD_MODE", "overlay") == "drop":
         segs, _n_cards = drop_name_cards(segs)
         if _n_cards:
             payload["segments"] = segs
+            payload["segments_ocr"] = segs
             dlog(f"[tr] {tag}{stem}: kartu nama dibuang: {_n_cards}")
     _gh = globals().get("GLOSSARY_HASH", "")
-    missing = sum(1 for s in segs if (s.get("text_zh") or "").strip()
-                  and not s.get("drop")
-                  and not (s.get("text_id") or "").strip())
+    missing = _track_missing_count(segs)
+    hyb_need = bool(hyb_raw) and (_track_missing_count(hyb_raw) > 0 or not os.path.exists(out_hyb_srt))
+    asr_need = bool(asr_raw) and (_track_missing_count(asr_raw) > 0 or not os.path.exists(out_asr_srt))
     review_path = os.path.join(PER_EP_DIR, f"{stem}_review.json")
-    if not missing and os.path.exists(out_id_srt) and payload.get("glossary_hash", _gh) == _gh:
+    if (not missing and not hyb_need and not asr_need
+            and os.path.exists(out_id_srt) and payload.get("glossary_hash", _gh) == _gh):
         if os.path.exists(review_path):
             try:
                 os.remove(review_path)
@@ -898,6 +932,7 @@ def translate_episode(vid_path, i=None, total=None, bar=None):
                     or _nstats["wrapped"] or _nstats["split"]):
                 assert_valid_segments(segs, where=f"translate {stem}")
                 payload["segments"] = segs
+                payload["segments_ocr"] = segs
                 write_json_atomic(ep_json, payload)
                 write_srt(segs, out_id_srt, "text_id")
                 dlog(f"[tr] {tag}{stem}: dinormalisasi ulang "
@@ -910,6 +945,7 @@ def translate_episode(vid_path, i=None, total=None, bar=None):
             return True
         segs, failed_final = translate_segments(segs, bar=bar, stem=stem)
         payload["segments"] = segs
+        payload["segments_ocr"] = segs
         if failed_final:
             review_path = os.path.join(PER_EP_DIR, f"{stem}_review.json")
             write_json_atomic(review_path, {"episode": stem, "failed": failed_final})
@@ -928,6 +964,7 @@ def translate_episode(vid_path, i=None, total=None, bar=None):
         if (_n_cards or _nstats["trimmed"] or _nstats["dropped"]
                 or _nstats["wrapped"] or _nstats["split"]):
             payload["segments"] = segs
+            payload["segments_ocr"] = segs
             write_json_atomic(ep_json, payload)
             write_srt(segs, out_id_srt, "text_id")
             dlog(f"[tr] {tag}{stem}: dinormalisasi ulang "
@@ -943,25 +980,27 @@ def translate_episode(vid_path, i=None, total=None, bar=None):
         if bar is not None:
             bar.set_postfix_str(f"{stem} skip", refresh=False)
         return True
-    dlog(f"[tr] {tag}{stem}: {len(segs)} segmen, {missing} baru")
-    if bar is not None:
-        bar.set_postfix_str(f"{stem} {missing} baru", refresh=False)
-    segs, failed_final = translate_segments(segs, bar=bar, stem=stem)
-    payload["segments"] = segs
-    if failed_final:
-        write_json_atomic(review_path, {"episode": stem, "failed": failed_final})
-        with _TR_LOCK:
-            globals().setdefault("FAILED_EPISODES", []).append(
-                {"episode": stem, "failed": len(failed_final), "review": review_path}
-            )
-        dlog(f"[tr] {tag}{stem}: GAGAL {len(failed_final)} baris, "
-             f"daftar review: {review_path}")
-        if str(globals().get("TRANSLATE_ON_ERR", "continue")).lower() == "raise":
-            raise RuntimeError(
-                f"translate gagal {len(failed_final)} baris di {stem} "
-                f"(lihat {review_path}); perbaiki API key / koneksi lalu jalankan "
-                f"cell ini lagi — hanya baris di daftar review yang dicoba ulang")
-        return False
+    if missing or not os.path.exists(out_id_srt) or payload.get("glossary_hash", _gh) != _gh:
+        dlog(f"[tr] {tag}{stem}: {len(segs)} segmen, {missing} baru")
+        if bar is not None:
+            bar.set_postfix_str(f"{stem} {missing} baru", refresh=False)
+        segs, failed_final = translate_segments(segs, bar=bar, stem=stem)
+        payload["segments"] = segs
+        payload["segments_ocr"] = segs
+        if failed_final:
+            write_json_atomic(review_path, {"episode": stem, "failed": failed_final})
+            with _TR_LOCK:
+                globals().setdefault("FAILED_EPISODES", []).append(
+                    {"episode": stem, "failed": len(failed_final), "review": review_path}
+                )
+            dlog(f"[tr] {tag}{stem}: GAGAL {len(failed_final)} baris, "
+                 f"daftar review: {review_path}")
+            if str(globals().get("TRANSLATE_ON_ERR", "continue")).lower() == "raise":
+                raise RuntimeError(
+                    f"translate gagal {len(failed_final)} baris di {stem} "
+                    f"(lihat {review_path}); perbaiki API key / koneksi lalu jalankan "
+                    f"cell ini lagi — hanya baris di daftar review yang dicoba ulang")
+            return False
     if os.path.exists(review_path):
         try:
             os.remove(review_path)
@@ -979,6 +1018,13 @@ def translate_episode(vid_path, i=None, total=None, bar=None):
     segs, _nstats = normalize_segments(segs)
     assert_valid_segments(segs, where=f"translate {stem}")
     payload["segments"] = segs
+    payload["segments_ocr"] = segs
+    if hyb_raw:
+        hyb_done, _hyb_ok = _translate_extra_track(hyb_raw, stem, tag, "hybrid", out_hyb_srt, bar=bar)
+        payload["segments_hybrid"] = hyb_done
+    if asr_raw:
+        asr_done, _asr_ok = _translate_extra_track(asr_raw, stem, tag, "asr", out_asr_srt, bar=bar)
+        payload["segments_asr"] = asr_done
     payload["glossary_hash"] = _gh
     dlog(f"[tr] {tag}{stem}: normalisasi "
          f"durasi_dipangkas={_nstats['trimmed']} dibuang={_nstats['dropped']} "

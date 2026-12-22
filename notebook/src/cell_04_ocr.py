@@ -679,7 +679,9 @@ def ocr_episode(vid_path, i=None, total=None, bar=None):
         "dialog_band": trk_info["dialog_band"],
         "track_counts": trk_info["counts"],
         "roi_fallback": roi_fallback,
-        "fingerprint": fingerprint(), "segments": segs})
+        "fingerprint": fingerprint(),
+        "segments_ocr": segs,
+        "segments": segs})
     write_srt(segs, out_zh_srt, "text_zh")
     _cnt = trk_info["counts"]
     dlog(f"[ocr] {tag}{stem}: {len(segs)} segmen (dialog={_cnt.get('dialog', 0)} "

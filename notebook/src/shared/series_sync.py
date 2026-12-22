@@ -185,12 +185,17 @@ def inspect_series_progress(input_dir, output_dir, videos=None, fast_done=False)
 
     merged_srt = (
         ("merged_all_id.srt" in merged_nonempty)
-        or any(fn.endswith(" - Full ID.srt") for fn in merged_nonempty)
+        or any(fn.endswith((" - Full ID.srt", " - Full ID (OCR).srt")) for fn in merged_nonempty)
     )
-    merged_video = (
+    merged_video_softsub = (
+        ("merged_all_episodes_id_softsub.mkv" in merged_nonempty)
+        or any(fn.endswith((" - Full ID Softsub.mkv", "_id_softsub.mkv")) for fn in merged_nonempty)
+    )
+    merged_video_hardsub = (
         ("merged_all_episodes_id_hardsub.mp4" in merged_nonempty)
         or any(fn.endswith((" - Full ID Hardsub.mp4", "_id_hardsub.mp4")) for fn in merged_nonempty)
     )
+    merged_video = merged_video_softsub or merged_video_hardsub
 
     ctx_title = sanitize_title_name(
         _read_context_field(output_dir, "title_id")
@@ -199,14 +204,16 @@ def inspect_series_progress(input_dir, output_dir, videos=None, fast_done=False)
     )
 
     def _has_rendered(stem, idx):
-        if f"{stem}_id_hardsub.mp4" in hard_nonempty:
+        if merged_video_softsub:
+            return True
+        if f"{stem}_id_hardsub.mp4" in hard_nonempty or f"{stem}_id_softsub.mkv" in hard_nonempty:
             return True
         if ctx_title and rendered_episode_filename(stem, title=ctx_title, index=idx) in hard_nonempty:
             return True
         ep_num = episode_number_prefix(stem, index=idx)
         if ep_num:
             prefix = f"{ep_num} - "
-            if any(fn.startswith(prefix) and fn.lower().endswith(".mp4") for fn in hard_nonempty):
+            if any(fn.startswith(prefix) and fn.lower().endswith((".mp4", ".mkv")) for fn in hard_nonempty):
                 return True
         return False
 

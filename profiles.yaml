@@ -40,6 +40,9 @@ defaults:
   bitrate_factor: 0
   ocr_resize_filter: lanczos
   parallel_ocr_whisper: false
+  output_format: softsub
+  hardsub_source: ocr
+  keep_per_episode_mkv: false
 
 profiles:
   colab:

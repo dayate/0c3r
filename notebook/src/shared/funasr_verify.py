@@ -9,7 +9,7 @@ import sys
 import warnings
 import wave
 
-FUNASR_VERSION = "paraformer-zh-v5"
+FUNASR_VERSION = "paraformer-zh-v6"
 
 _CJK_FUNASR_RE = re.compile(r"[\u4e00-\u9fff]")
 _PUNCT_SPLIT_RE = re.compile(r"[。！？；，、…]")
@@ -534,10 +534,199 @@ def _extract_vad_speech_intervals(vad_model, slice_path, clip_dur,
     return out
 
 
+def transcribe_episode_funasr_full(vid_path, dur=0.0, drama_context=None,
+                                   asr_fn=None, vad_fn=None, wav_dir=None,
+                                   log_fn=None, max_chars=20):
+    """Run FunASR once over the entire episode audio and return clean ASR-only segments."""
+    _log = log_fn or globals().get("dlog") or (lambda _m: None)
+    hotwords = build_funasr_hotwords(drama_context)
+
+    if callable(asr_fn):
+        raw_segs = asr_fn(vid_path, hotwords=hotwords) or []
+        out_asr = []
+        for a in raw_segs:
+            st = float(a.get("start", 0.0))
+            en = float(a.get("end", 0.0))
+            txt = _clean_asr_text(a.get("text") if a.get("text") is not None else a.get("text_zh"))
+            if not txt or not _CJK_FUNASR_RE.search(txt):
+                continue
+            if not _is_valid_asr_segment(txt, en - st, for_gap=False):
+                continue
+            out_asr.append({
+                "start": round(st, 3),
+                "end": round(en, 3),
+                "text_zh": txt,
+                "bbox": None,
+                "track": "dialog",
+                "source": "funasr-asr",
+            })
+        return _trim_adjacent_overlaps(out_asr)
+
+    stem = os.path.splitext(os.path.basename(vid_path))[0]
+    base_dir = wav_dir or (globals().get("scratch_dir")("audio") if callable(globals().get("scratch_dir")) else os.path.dirname(vid_path))
+    wav_path = os.path.join(base_dir, f"{stem}_funasr.wav")
+    sub_slice_path = os.path.join(base_dir, f"{stem}_funasr_subslice.wav")
+    fa_txt_path = os.path.join(base_dir, f"{stem}_funasr_fa.txt")
+    created_wav = not os.path.exists(wav_path)
+    out_asr = []
+    _extract_wav_16k(vid_path, wav_path)
+    try:
+        pcm_bytes, sr, sw, nc = _read_wav_pcm(wav_path)
+        ep_dur = float(dur or 0.0) or (len(pcm_bytes) / float(sr * sw * nc))
+        model = _get_funasr_model()
+        try:
+            vad_model = _get_vad_model()
+        except Exception:
+            vad_model = None
+        try:
+            fa_model = _get_fa_model()
+        except Exception:
+            fa_model = None
+
+        intervals = (
+            vad_fn(wav_path, ep_dur)
+            if callable(vad_fn)
+            else _extract_vad_speech_intervals(vad_model, wav_path, ep_dur)
+        )
+        for v0, v1 in intervals:
+            sub_c0 = max(0.0, min(ep_dur, float(v0)))
+            sub_c1 = max(sub_c0, min(ep_dur, float(v1)))
+            if sub_c1 - sub_c0 < 0.30:
+                continue
+            if not _write_wav_slice(sub_slice_path, pcm_bytes, sr, sw, nc, sub_c0, sub_c1):
+                continue
+            res = _generate_funasr(model, sub_slice_path, hotwords)
+            for item in (res if isinstance(res, list) else [res]):
+                if isinstance(item, dict) and item.get("text") and not item.get("sentence_info") and not item.get("timestamp"):
+                    fa_ts = _align_funasr_timestamps(fa_model, sub_slice_path, item["text"], fa_txt_path)
+                    if fa_ts:
+                        item["timestamp"] = fa_ts
+            parsed = _parse_funasr_result(res, max_chars=max_chars, pause_split_s=0.45, clip_dur=sub_c1 - sub_c0)
+            for p in parsed:
+                st_f = max(sub_c0, min(sub_c1, sub_c0 + float(p["start"])))
+                en_f = max(st_f, min(sub_c1, sub_c0 + float(p["end"])))
+                txt = _clean_asr_text(p.get("text"))
+                if not _is_valid_asr_segment(txt, en_f - st_f, for_gap=False):
+                    continue
+                out_asr.append({
+                    "start": round(st_f, 3),
+                    "end": round(en_f, 3),
+                    "text_zh": txt,
+                    "bbox": None,
+                    "track": "dialog",
+                    "source": "funasr-asr",
+                })
+    finally:
+        for p_rm in (fa_txt_path, sub_slice_path, wav_path if created_wav else None):
+            if p_rm and os.path.exists(p_rm):
+                try:
+                    os.remove(p_rm)
+                except OSError:
+                    pass
+
+    _trim_adjacent_overlaps(out_asr)
+    if out_asr:
+        _log(f"[funasr-full] {stem}: {len(out_asr)} segmen ASR")
+    return out_asr
+
+
+def verify_episode_funasr_with_asr(segs_ocr, dur, asr_segs,
+                                   conf_thresh=0.75, gap_thresh=1.0,
+                                   strict_gaps=True, log_fn=None):
+    """Build hybrid OCR+ASR segments from immutable OCR segments and precomputed ASR segments."""
+    _log = log_fn or globals().get("dlog") or (lambda _m: None)
+    out = [dict(s) for s in (segs_ocr or ())]
+    ocr_snapshot = [dict(s) for s in (segs_ocr or ())]
+    verified = 0
+    filled_gaps = 0
+    eff_gap_thresh = max(float(gap_thresh), 1.2) if strict_gaps else float(gap_thresh)
+
+    norm_asr = []
+    for a in (asr_segs or ()):
+        txt = _clean_asr_text(a.get("text") if a.get("text") is not None else a.get("text_zh"))
+        if not txt:
+            continue
+        norm_asr.append({
+            "start": float(a.get("start", 0.0)),
+            "end": float(a.get("end", 0.0)),
+            "text": txt,
+        })
+    if not norm_asr:
+        return out, {"verified": 0, "filled_gaps": 0}
+
+    for s in out:
+        conf = float(s.get("conf", 1.0))
+        if conf >= float(conf_thresh):
+            continue
+        s0, s1 = float(s.get("start", 0.0)), float(s.get("end", 0.0))
+        ocr_dur = max(0.2, s1 - s0)
+        ov = [a for a in norm_asr if min(s1, a["end"]) - max(s0, a["start"]) > 0.1]
+        if not ov:
+            continue
+        ov_total = sum(min(s1, a["end"]) - max(s0, a["start"]) for a in ov)
+        if ov_total < 0.45 * ocr_dur:
+            continue
+        cand = " ".join(a["text"] for a in ov if a["text"])
+        if not cand or not _CJK_FUNASR_RE.search(cand):
+            continue
+        ocr_cjk = _cjk_count(s.get("text_zh"))
+        cand_cjk = _cjk_count(cand)
+        if ocr_cjk > 0 and not (0.4 <= (cand_cjk / float(ocr_cjk)) <= 2.5):
+            continue
+        if cand != s.get("text_zh"):
+            s["text_zh"] = cand
+            s["source"] = "funasr-verify"
+            verified += 1
+
+    gaps = _compute_ocr_gaps(out, dur, eff_gap_thresh)
+    for a in norm_asr:
+        a0, a1 = a["start"], a["end"]
+        a_dur = max(0.35, a1 - a0)
+        txt = a["text"]
+        if not _CJK_FUNASR_RE.search(txt):
+            continue
+        best_gap = None
+        best_ov = 0.0
+        for g0, g1 in gaps:
+            left_b = g0 + 0.04 if g0 > 0.0 else g0
+            right_b = g1 - 0.04 if (float(dur or 0.0) <= 0.0 or g1 < float(dur)) else g1
+            ov = min(right_b, a1) - max(left_b, a0)
+            if ov > best_ov:
+                best_ov = ov
+                best_gap = (max(left_b, a0), min(right_b, a1))
+        if not best_gap or best_ov < 0.5 * a_dur:
+            continue
+        st_f, en_f = best_gap
+        seg_dur = en_f - st_f
+        if strict_gaps:
+            if seg_dur < 0.45:
+                continue
+            if _cjk_count(txt) < 3:
+                continue
+        if not _is_valid_asr_segment(txt, seg_dur, for_gap=True):
+            continue
+        if _is_adjacent_ocr_duplicate(txt, st_f, en_f, ocr_snapshot):
+            continue
+        out.append({
+            "start": round(st_f, 3),
+            "end": round(en_f, 3),
+            "text_zh": txt,
+            "bbox": None,
+            "track": "dialog",
+            "source": "funasr-gap",
+        })
+        filled_gaps += 1
+
+    _trim_adjacent_overlaps(out)
+    if verified or filled_gaps:
+        _log(f"[funasr] verifikasi={verified}, isi_celah={filled_gaps}")
+    return out, {"verified": verified, "filled_gaps": filled_gaps}
+
+
 def verify_episode_funasr(vid_path, segs, dur, drama_context=None,
                           conf_thresh=0.75, gap_thresh=1.0,
                           asr_fn=None, vad_fn=None, wav_dir=None, log_fn=None,
-                          max_chars=20):
+                          max_chars=20, strict_gaps=False):
     _log = log_fn or globals().get("dlog") or (lambda _m: None)
     hotwords = build_funasr_hotwords(drama_context)
     out = [dict(s) for s in segs]
@@ -547,71 +736,13 @@ def verify_episode_funasr(vid_path, segs, dur, drama_context=None,
 
     if callable(asr_fn):
         asr_segs = asr_fn(vid_path, hotwords=hotwords) or []
-        if not asr_segs:
-            return list(segs), {"verified": 0, "filled_gaps": 0}
-
-        for s in out:
-            conf = float(s.get("conf", 1.0))
-            if conf >= float(conf_thresh):
-                continue
-            s0, s1 = float(s.get("start", 0.0)), float(s.get("end", 0.0))
-            ocr_dur = max(0.2, s1 - s0)
-            ov = [a for a in asr_segs if min(s1, float(a["end"])) - max(s0, float(a["start"])) > 0.1]
-            if not ov:
-                continue
-            ov_total = sum(min(s1, float(a["end"])) - max(s0, float(a["start"])) for a in ov)
-            if ov_total < 0.45 * ocr_dur:
-                continue
-            cand = " ".join(_clean_asr_text(a.get("text")) for a in ov if _clean_asr_text(a.get("text")))
-            if not cand or not _CJK_FUNASR_RE.search(cand):
-                continue
-            ocr_cjk = _cjk_count(s.get("text_zh"))
-            cand_cjk = _cjk_count(cand)
-            if ocr_cjk > 0 and not (0.4 <= (cand_cjk / float(ocr_cjk)) <= 2.5):
-                continue
-            if cand != s.get("text_zh"):
-                s["text_zh"] = cand
-                s["source"] = "funasr-verify"
-                verified += 1
-
-        gaps = _compute_ocr_gaps(out, dur, gap_thresh)
-        # Assign each ASR segment to at most ONE best-matching gap (never duplicate across gaps)
-        for a in asr_segs:
-            a0, a1 = float(a["start"]), float(a["end"])
-            a_dur = max(0.35, a1 - a0)
-            txt = _clean_asr_text(a.get("text"))
-            if not _CJK_FUNASR_RE.search(txt):
-                continue
-            best_gap = None
-            best_ov = 0.0
-            for g0, g1 in gaps:
-                left_b = g0 + 0.04 if g0 > 0.0 else g0
-                right_b = g1 - 0.04 if (float(dur or 0.0) <= 0.0 or g1 < float(dur)) else g1
-                ov = min(right_b, a1) - max(left_b, a0)
-                if ov > best_ov:
-                    best_ov = ov
-                    best_gap = (max(left_b, a0), min(right_b, a1))
-            if not best_gap or best_ov < 0.5 * a_dur:
-                continue
-            st_f, en_f = best_gap
-            if not _is_valid_asr_segment(txt, en_f - st_f, for_gap=True):
-                continue
-            if _is_adjacent_ocr_duplicate(txt, st_f, en_f, ocr_snapshot):
-                continue
-            out.append({
-                "start": round(st_f, 3),
-                "end": round(en_f, 3),
-                "text_zh": txt,
-                "bbox": None,
-                "track": "dialog",
-                "source": "funasr-gap",
-            })
-            filled_gaps += 1
-
-        _trim_adjacent_overlaps(out)
-        if verified or filled_gaps:
-            _log(f"[funasr] verifikasi={verified}, isi_celah={filled_gaps}")
-        return out, {"verified": verified, "filled_gaps": filled_gaps}
+        return verify_episode_funasr_with_asr(
+            segs, dur, asr_segs,
+            conf_thresh=conf_thresh,
+            gap_thresh=gap_thresh,
+            strict_gaps=strict_gaps,
+            log_fn=_log,
+        )
 
     # Real FunASR path: slice audio per low-conf OCR segment and per OCR gap
     low_conf_items = [s for s in out if float(s.get("conf", 1.0)) < float(conf_thresh)]

@@ -899,6 +899,9 @@ def cmd_run(args, cli=None):
         "provider": args.provider,
         "blur_mode": args.blur_mode,
         "output_720p": bool(args.output_720p),
+        "output_format": "hardsub" if args.hardsub else "softsub",
+        "hardsub_source": args.hardsub_source,
+        "keep_per_episode_mkv": bool(args.per_episode_mkv),
         "verbose": bool(args.verbose),
         "secret_keys_loaded": sorted(secrets.keys()),
     }
@@ -944,6 +947,9 @@ def cmd_run(args, cli=None):
         "TRANSLATE_PROVIDER": args.provider,
         "BLUR_MODE": args.blur_mode,
         "OUTPUT_720P": bool(args.output_720p),
+        "OUTPUT_FORMAT": "hardsub" if args.hardsub else "softsub",
+        "HARDSUB_SOURCE": args.hardsub_source,
+        "KEEP_PER_EPISODE_MKV": bool(args.per_episode_mkv),
         "MAX_EPISODES": int(args.max_episodes),
         "ENABLE_FUNASR_VERIFY": not args.no_asr,
         "verbose": bool(args.verbose),
@@ -1066,6 +1072,9 @@ def build_parser():
     p_run.add_argument("--provider", choices=("auto", "gemini", "cloudflare"), default="auto")
     p_run.add_argument("--blur-mode", choices=("none", "static", "dynamic"), default="none")
     p_run.add_argument("--720p", dest="output_720p", action="store_true", help="Downscale output ke 720p")
+    p_run.add_argument("--hardsub", action="store_true", help="Bakar subtitle ke MP4 hardsub (default: softsub MKV multi-track)")
+    p_run.add_argument("--hardsub-source", choices=("ocr", "hybrid", "asr"), default="ocr", help="Track sumber untuk mode --hardsub (default: ocr)")
+    p_run.add_argument("--per-episode-mkv", action="store_true", help="Simpan juga file MKV softsub per episode")
     p_run.add_argument("--max-episodes", type=int, default=200)
     p_run.add_argument("--gpu", default=None, help=f"Tipe GPU Colab (default: {DEFAULT_GPU})")
     p_run.add_argument("--high-mem", action="store_true", help="Minta shape high-RAM (Colab Pro/Pro+)")

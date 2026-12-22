@@ -719,7 +719,8 @@ def test_cli_stream_renderer_rich_and_plain_log_file_bridge(tmp_path):
     import io
 
     log_p = tmp_path / "run-test.log"
-    buf = io.StringIO()
+    import io as _io
+    buf = _io.StringIO()
     r = colab_batch._CliStreamRenderer(
         stream=buf,
         is_tty=True,
@@ -776,3 +777,69 @@ def test_colab_batch_parser_log_file_and_no_rich_flags():
     assert args.log_file == "/tmp/x.log"
     assert args.no_rich is True
     assert args.dry_run is True
+
+
+def test_gdrive_resumable_upload_live_progress_has_sys(tmp_path, monkeypatch):
+    from shared.gdrive_api import GDriveClient, RESUMABLE_CHUNK_SIZE
+
+    big_file = tmp_path / "big_softsub.mkv"
+    big_file.write_bytes(b"0" * (RESUMABLE_CHUNK_SIZE + 1024))
+
+    class _FakeResp:
+        def __init__(self, status_code, headers=None, json_data=None):
+            self.status_code = status_code
+            self.headers = headers or {}
+            self._json = json_data or {}
+
+        def json(self):
+            return self._json
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+    class _FakeSession:
+        def __init__(self):
+            self.put_calls = 0
+
+        def request(self, method, url, **kw):
+            if method == "GET":
+                return _FakeResp(200, json_data={"files": []})
+            if method == "POST":
+                return self.post(url, **kw)
+            return self.put(url, **kw)
+
+        def post(self, url, **kw):
+            if "oauth2" in url:
+                return _FakeResp(200, json_data={"access_token": "tok", "expires_in": 3600})
+            return _FakeResp(200, headers={"Location": "https://upload.test/session"})
+
+        def put(self, url, **kw):
+            self.put_calls += 1
+            if self.put_calls == 1:
+                return _FakeResp(308)
+            return _FakeResp(200, json_data={"id": "file-123"})
+
+    import io as _io
+    buf = _io.StringIO()
+    monkeypatch.setenv("SUBA_LIVE_PROGRESS", "1")
+    monkeypatch.setattr(sys, "stdout", buf)
+    client = GDriveClient("cid", "csec", "rtok", session=_FakeSession())
+    fid = client.upload_file(str(big_file), "parent-id", remote_name="big_softsub.mkv")
+    assert fid == "file-123"
+    out = buf.getvalue()
+    assert "@@SUBA_PROG_CLEAR@@" in out
+    assert "big_softsub.mkv: 100%" in out
+
+
+def test_colab_batch_parser_softsub_and_hardsub_flags():
+    p = colab_batch.build_parser()
+    a_def = p.parse_args(["run", "--dry-run"])
+    assert a_def.hardsub is False
+    assert a_def.hardsub_source == "ocr"
+    assert a_def.per_episode_mkv is False
+
+    a_hs = p.parse_args(["run", "--hardsub", "--hardsub-source", "asr", "--per-episode-mkv", "--dry-run"])
+    assert a_hs.hardsub is True
+    assert a_hs.hardsub_source == "asr"
+    assert a_hs.per_episode_mkv is True

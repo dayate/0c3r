@@ -49,6 +49,8 @@ from shared.multisub import (
 from shared.media import (
     uniform_audio_args, probe_streams, stream_sig,
     pick_merge_target_sig, normalize_video_for_merge,
+    probe_exact_duration, find_noto_sans_fonts,
+    build_ffmetadata_chapters, mux_softsub_mkv,
 )
 INPUT_DIR = os.path.join(BASE_DIR, "input")
 OUTPUT_DIR = os.path.join(BASE_DIR, "output")
@@ -1948,6 +1950,85 @@ def merge_outputs(limit=0):
     with open(os.path.join(MERGED_DIR, "chapters.txt"), "w", encoding="utf-8") as f:
         f.write("\n".join(chapters))
     log.info("merge SRT: %d episode, %d baris, durasi %.1f menit", len(jsons), len(merged), offset / 60)
+
+
+def merge_softsub_mkv(limit=0, font_name="Noto Sans"):
+    vids = list_episode_videos(INPUT_DIR, limit or None)
+    if not vids:
+        return None
+    os.makedirs(WORK_DIR, exist_ok=True)
+    os.makedirs(MERGED_DIR, exist_ok=True)
+    sub_dir = os.path.join(WORK_DIR, "merge_sub")
+    norm_dir = os.path.join(WORK_DIR, "merge_norm")
+    os.makedirs(sub_dir, exist_ok=True)
+    concat_vids = vids
+    if len(vids) > 1:
+        ref = stream_sig(probe_streams(vids[0]))
+        if any(stream_sig(probe_streams(v)) != ref for v in vids[1:]):
+            tgt_sig, sig_by_path, _ = pick_merge_target_sig(vids)
+            mapped = []
+            for v in vids:
+                if sig_by_path[v] == tgt_sig:
+                    mapped.append(v)
+                else:
+                    dst = os.path.join(norm_dir, os.path.basename(v))
+                    if not normalize_video_for_merge(v, dst, sig_by_path[v], tgt_sig, crf=CRF):
+                        log.warning("softsub merge normalisasi gagal: %s", os.path.basename(v))
+                        return None
+                    mapped.append(dst)
+            concat_vids = mapped
+    merged_ocr, merged_hyb, merged_asr, chapters, offset = [], [], [], [], 0.0
+    for idx, (vp, norm_p) in enumerate(zip(vids, concat_vids), 1):
+        dur = probe_exact_duration(norm_p) or float(probe(norm_p)[0] or 0.0)
+        stem = os.path.splitext(os.path.basename(vp))[0]
+        chapters.append((f"Episode {idx:03d}", dur))
+        jp = os.path.join(PER_EP_DIR, f"{stem}_ocr.json")
+        if os.path.isfile(jp):
+            with open(jp, encoding="utf-8") as fh:
+                payload = json.load(fh)
+            for bucket, raw in (
+                (merged_ocr, payload.get("segments_ocr") if isinstance(payload.get("segments_ocr"), list) else payload.get("segments", [])),
+                (merged_hyb, payload.get("segments_hybrid") if isinstance(payload.get("segments_hybrid"), list) else []),
+                (merged_asr, payload.get("segments_asr") if isinstance(payload.get("segments_asr"), list) else []),
+            ):
+                for s in (raw or ()):
+                    if not (s.get("text_id") or "").strip():
+                        continue
+                    ns_seg = dict(s)
+                    ns_seg["start"] = round(offset + float(s.get("start", 0.0)), 3)
+                    ns_seg["end"] = round(offset + float(s.get("end", 0.0)), 3)
+                    bucket.append(ns_seg)
+        offset += dur
+    _, vw, vh = probe(concat_vids[0])
+    vw, vh = (vw or 1080), (vh or 1920)
+    font_size = max(20, round(vw * 0.042))
+    margin_v = int(vh * 0.06)
+    tracks = []
+    for key, title, is_def, segs_list in (
+        ("ocr", "Indonesian (OCR)", True, merged_ocr),
+        ("hybrid", "Indonesian (OCR+ASR)", False, merged_hyb),
+        ("asr", "Indonesian (ASR)", False, merged_asr),
+    ):
+        if not segs_list and key != "ocr":
+            continue
+        ass_p = os.path.join(sub_dir, f"merged_{key}.ass")
+        with open(ass_p, "w", encoding="utf-8") as af:
+            af.write(build_ass_content(segs_list, vw, vh, font_name, font_size, margin_v))
+        tracks.append((ass_p, title, is_def))
+    ffmeta = os.path.join(sub_dir, "chapters.ffmeta")
+    with open(ffmeta, "w", encoding="utf-8") as cf:
+        cf.write(build_ffmetadata_chapters(chapters))
+    lst = os.path.join(WORK_DIR, "softsub_concat.txt")
+    with open(lst, "w", encoding="utf-8") as f:
+        for v in concat_vids:
+            f.write("file '" + v.replace("\\", "/").replace("'", "'\\''") + "'\n")
+    out_mkv = os.path.join(MERGED_DIR, "merged_all_episodes_id_softsub.mkv")
+    ok, err = mux_softsub_mkv(["-f", "concat", "-safe", "0", "-i", lst], out_mkv, tracks, chapter_meta_path=ffmeta, font_paths=find_noto_sans_fonts())
+    if ok:
+        log.info("merge softsub MKV: %d episode -> %s", len(concat_vids), out_mkv)
+        return out_mkv
+    log.warning("merge softsub MKV gagal: %s", err[-300:])
+    return None
 
 
 def merge_videos(limit=0):

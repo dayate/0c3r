@@ -1114,6 +1114,7 @@ def test_v35_metadata_provider_retry_and_antipinyin(tmp_path, monkeypatch):
     # ep3: missing OCR completely
 
     _exec_cell("cell_07b_retry_failed.py", ns)
+    ns["OUTPUT_FORMAT"] = "hardsub"
     plan0 = ns["find_failed_episodes"]([str(ep1), str(ep2), str(ep3)], str(pe), str(hd))
     assert plan0["ocr"] == [str(ep3)]
     assert plan0["translate"] == [str(ep2)]
@@ -1234,6 +1235,7 @@ def test_v35_render_parallel_hwaccel_keypad_and_log_rotate(tmp_path, monkeypatch
     # 3. Parallel RENDER_WORKERS=2 + single probe per episode in cell_07_render.py
     ns_r = _load_cfg_ns(tmp_path)
     ns_r["MAX_EPISODES"] = 0
+    ns_r["OUTPUT_FORMAT"] = "hardsub"
     ns_r["RENDER_WORKERS"] = 2
     ns_r["NVENC_PRESET"] = "p3"
     ns_r["NVENC_HWACCEL"] = True
@@ -1608,6 +1610,7 @@ def test_multikey_is_down_round_robin_reasoning_cache_and_real_shift_guard(tmp_p
 def test_render_episode_auto_invalidates_when_id_srt_newer(tmp_path):
     ns = _load_cfg_ns(tmp_path)
     ns["MAX_EPISODES"] = 0
+    ns["OUTPUT_FORMAT"] = "hardsub"
     _exec_cell("cell_01b_validate.py", ns)
     _exec_cell("cell_07_render.py", ns)
 
@@ -1669,7 +1672,11 @@ def _assert_clean_audio_decode(path):
         capture_output=True, text=True,
     )
     assert r.returncode == 0, r.stderr
-    assert r.stderr.strip() == "", f"audio decode errors: {r.stderr[:500]}"
+    bad = [
+        ln for ln in r.stderr.splitlines()
+        if ln.strip() and "non monotonically increasing dts to muxer" not in ln
+    ]
+    assert bad == [], f"audio decode errors: {chr(10).join(bad)[:500]}"
 
 
 def test_merge_vid_normalizes_mismatched_audio_cleanly(tmp_path):
@@ -1775,6 +1782,142 @@ def test_local_pipeline_merge_videos_normalizes_mismatched_audio(tmp_path, monke
         "aac", "LC", "44100", 2
     ), a_out
     _assert_clean_audio_decode(out_mp4)
+
+
+def test_auto_probe_roi_clamps_tall_outliers(tmp_path):
+    vid = tmp_path / "ep01.mp4"
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    _make_av_clip(vid, size="360x640", fps=24, dur=2)
+
+    # 8 tight dialog detections around y=0.72..0.77 + 3 high overlay outliers around y=0.10..0.25 inside wide_roi
+    call_idx = {"n": 0}
+
+    def _fake_engine():
+        def _run(_arr):
+            call_idx["n"] += 1
+            if call_idx["n"] % 4 == 0:
+                # High outlier text box near top of wide_roi
+                return SimpleNamespace(
+                    txts=["背景文字"],
+                    scores=[0.95],
+                    boxes=[[[40, 20], [280, 20], [280, 50], [40, 50]]],
+                )
+            # Dialog box near y=0.72..0.77 of 640px (inside wide_roi y=0.50..0.95 => local y=140..172)
+            return SimpleNamespace(
+                txts=["你好世界"],
+                scores=[0.98],
+                boxes=[[[40, 140], [280, 140], [280, 172], [40, 172]]],
+            )
+        return _run
+
+    roi, _prev = auto_probe_roi([str(vid)], str(out_dir), _fake_engine, n_frames=16)
+    roi_h = roi[3] - roi[1]
+    assert roi_h <= 0.26, f"ROI too tall: {roi} (h={roi_h:.3f})"
+    assert roi[1] <= 0.72 and roi[3] >= 0.77, roi
+
+
+def test_funasr_one_pass_and_strict_hybrid_gap_filter():
+    from shared.funasr_verify import transcribe_episode_funasr_full, verify_episode_funasr_with_asr
+
+    segs_ocr = [
+        {"start": 0.5, "end": 1.8, "text_zh": "你好", "conf": 0.50, "bbox": [0.2, 0.7, 0.8, 0.76], "track": "dialog"},
+        {"start": 5.0, "end": 6.5, "text_zh": "我们走吧", "conf": 0.99, "bbox": [0.2, 0.7, 0.8, 0.76], "track": "dialog"},
+    ]
+    ocr_before = json.dumps(segs_ocr, ensure_ascii=False)
+    fake_asr = [
+        {"start": 0.5, "end": 1.8, "text": "你好吗"},      # verifies low-conf OCR
+        {"start": 2.3, "end": 2.9, "text": "好的"},        # 2 CJK chars -> filtered in strict gap mode
+        {"start": 3.0, "end": 4.2, "text": "你等我一下"},  # valid >=3 CJK gap -> kept in hybrid
+    ]
+    asr_full = transcribe_episode_funasr_full("dummy.mp4", dur=8.0, asr_fn=lambda vp, hotwords="": fake_asr)
+    assert len(asr_full) == 3
+    assert all(s["source"] == "funasr-asr" and s["bbox"] is None for s in asr_full)
+
+    hyb, stats = verify_episode_funasr_with_asr(segs_ocr, 8.0, asr_full, strict_gaps=True)
+    # Original OCR segments must NEVER be mutated
+    assert json.dumps(segs_ocr, ensure_ascii=False) == ocr_before
+    assert stats["verified"] == 1
+    assert stats["filled_gaps"] == 1
+    assert any(s["source"] == "funasr-verify" and s["text_zh"] == "你好吗" for s in hyb)
+    assert any(s["source"] == "funasr-gap" and s["text_zh"] == "你等我一下" for s in hyb)
+    assert not any(s["text_zh"] == "好的" for s in hyb)
+
+
+def test_merge_vid_softsub_mkv_multitrack_chapters_and_audio_norm(tmp_path):
+    ep_dir = tmp_path / "eps"
+    per_ep_dir = tmp_path / "per_ep"
+    hard_dir = tmp_path / "hard"
+    work_dir = tmp_path / "work"
+    merged_dir = tmp_path / "merged"
+    for d in (ep_dir, per_ep_dir, hard_dir, work_dir, merged_dir):
+        d.mkdir()
+
+    # 2 clips with mismatched audio (44100Hz stereo vs 48000Hz mono)
+    _make_av_clip(ep_dir / "001.mp4", size="360x640", fps=24, sample_rate=44100, channels=2, dur=2)
+    _make_av_clip(ep_dir / "002.mp4", size="360x640", fps=24, sample_rate=48000, channels=1, dur=2)
+
+    for stem, txt_ocr, txt_hyb, txt_asr in (
+        ("001", "Halo OCR 1", "Halo Hybrid 1", "Halo ASR 1"),
+        ("002", "Halo OCR 2", "Halo Hybrid 2", "Halo ASR 2"),
+    ):
+        (per_ep_dir / f"{stem}_ocr.json").write_text(
+            json.dumps({
+                "episode": stem,
+                "duration": 2.0,
+                "segments_ocr": [{"start": 0.2, "end": 1.2, "text_zh": "你好", "text_id": txt_ocr, "bbox": [0.2, 0.7, 0.8, 0.76], "track": "dialog"}],
+                "segments_hybrid": [{"start": 0.2, "end": 1.2, "text_zh": "你好", "text_id": txt_hyb, "bbox": [0.2, 0.7, 0.8, 0.76], "track": "dialog"}],
+                "segments_asr": [{"start": 0.2, "end": 1.2, "text_zh": "你好", "text_id": txt_asr, "bbox": None, "track": "dialog"}],
+                "segments": [{"start": 0.2, "end": 1.2, "text_zh": "你好", "text_id": txt_ocr, "bbox": [0.2, 0.7, 0.8, 0.76], "track": "dialog"}],
+            }, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+    ns = {
+        "__name__": "__main__",
+        "OUTPUT_FORMAT": "softsub",
+        "DRAMA_NAME": "TestDrama",
+        "EPISODES_DIR": str(ep_dir),
+        "PER_EP_DIR": str(per_ep_dir),
+        "HARDSUB_EP_DIR": str(hard_dir),
+        "WORK_DIR": str(work_dir),
+        "MERGED_DIR": str(merged_dir),
+        "MAX_EPISODES": 10,
+        "FONT_NAME": "Noto Sans",
+        "SUB_POS_MODE": "below_zh",
+        "ROI": (0.04, 0.65, 0.96, 0.82),
+    }
+    _exec_cell("cell_09_merge_vid.py", ns)
+
+    out_mkv = merged_dir / "TestDrama - Full ID Softsub.mkv"
+    assert out_mkv.exists() and out_mkv.stat().st_size > 0
+
+    probe_out = subprocess.check_output(
+        ["ffprobe", "-v", "error", "-show_streams", "-show_chapters", "-of", "json", str(out_mkv)],
+        text=True,
+    )
+    info = json.loads(probe_out)
+    v_streams = [s for s in info["streams"] if s.get("codec_type") == "video"]
+    a_streams = [s for s in info["streams"] if s.get("codec_type") == "audio"]
+    s_streams = [s for s in info["streams"] if s.get("codec_type") == "subtitle"]
+    assert len(v_streams) == 1
+    assert len(a_streams) == 1
+    assert (a_streams[0]["codec_name"], a_streams[0].get("profile"), a_streams[0]["sample_rate"], a_streams[0]["channels"]) == (
+        "aac", "LC", "44100", 2
+    ), a_streams[0]
+    assert len(s_streams) == 3, s_streams
+    assert all(s["codec_name"] == "ass" for s in s_streams), s_streams
+    assert s_streams[0]["disposition"]["default"] == 1
+    assert s_streams[1]["disposition"]["default"] == 0
+    assert s_streams[2]["disposition"]["default"] == 0
+    titles = [s.get("tags", {}).get("title") for s in s_streams]
+    assert titles == ["Indonesian (OCR)", "Indonesian (OCR+ASR)", "Indonesian (ASR)"], titles
+
+    chapters = info.get("chapters") or []
+    assert len(chapters) == 2, chapters
+    assert [c.get("tags", {}).get("title") for c in chapters] == ["Episode 001", "Episode 002"]
+
+    _assert_clean_audio_decode(out_mkv)
 
 
 

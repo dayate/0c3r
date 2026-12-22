@@ -22,14 +22,16 @@ if globals().get("MAX_EPISODES", 200) != 0 and callable(globals().get("require_s
     require_series_selected("merge_srt")
 
 json_files = list_files_by_suffix(PER_EP_DIR, ("_ocr.json",))[:MAX_EPISODES]
-merged_segs, chapters, ep_density, offset = [], [], [], 0.0
+merged_segs, merged_hyb, merged_asr, chapters, ep_density, offset = [], [], [], [], [], 0.0
+has_hyb = has_asr = False
 
 for jf in json_files:
     with open(jf, encoding="utf-8") as f:
         data = json.load(f)
     ep_name = data.get("episode", os.path.basename(jf))
     dur = float(data.get("duration", 0.0))
-    segs, _ = normalize_segments(data.get("segments", []))
+    ocr_raw = data.get("segments_ocr") if isinstance(data.get("segments_ocr"), list) else data.get("segments", [])
+    segs, _ = normalize_segments(ocr_raw)
     assert_valid_segments(segs, ep_name)
     ep_density.append((ep_name, len(segs), dur))
     chapters.append(f"{fmt_hms(offset)} - {ep_name}")
@@ -40,6 +42,24 @@ for jf in json_files:
             "text_zh": seg.get("text_zh", ""),
             "text_id": seg.get("text_id", ""),
         })
+    if isinstance(data.get("segments_hybrid"), list) and data["segments_hybrid"]:
+        has_hyb = True
+        h_norm, _ = normalize_segments(data["segments_hybrid"])
+        for seg in h_norm:
+            merged_hyb.append({
+                "start": round(offset + float(seg["start"]), 3),
+                "end": round(offset + float(seg["end"]), 3),
+                "text_id": seg.get("text_id", ""),
+            })
+    if isinstance(data.get("segments_asr"), list) and data["segments_asr"]:
+        has_asr = True
+        a_norm, _ = normalize_segments(data["segments_asr"])
+        for seg in a_norm:
+            merged_asr.append({
+                "start": round(offset + float(seg["start"]), 3),
+                "end": round(offset + float(seg["end"]), 3),
+                "text_id": seg.get("text_id", ""),
+            })
     offset += dur
 
 _mpaths = merged_output_paths(
@@ -61,11 +81,21 @@ with open(merged_id_srt, "w", encoding="utf-8") as f_id, open(merged_zh_srt, "w"
             f_zh.write(f"{idx_zh}\n{ts}\n{seg['text_zh'].strip()}\n\n")
             idx_zh += 1
 
+write_srt(merged_segs, _mpaths["srt_id_ocr"], "text_id")
+if has_hyb:
+    write_srt(merged_hyb, _mpaths["srt_id_hybrid"], "text_id")
+if has_asr:
+    write_srt(merged_asr, _mpaths["srt_id_asr"], "text_id")
+
 with open(chapter_txt, "w", encoding="utf-8") as fc:
     fc.write("\n".join(chapters))
 
 print(f"[merge-srt] Total durasi: {fmt_hms(offset)} | Total baris: {len(merged_segs)}")
 print("[merge-srt] SRT ID:", merged_id_srt)
+if has_hyb:
+    print("[merge-srt] SRT ID (OCR+ASR):", _mpaths["srt_id_hybrid"])
+if has_asr:
+    print("[merge-srt] SRT ID (ASR):", _mpaths["srt_id_asr"])
 print("[merge-srt] SRT ZH:", merged_zh_srt)
 
 

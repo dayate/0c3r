@@ -282,3 +282,30 @@ def test_series_sync_single_json_read_fast_done_and_skip_second_discover(tmp_pat
     names = {e["name"] for e in ns["_SERIES_ENTRIES"]}
     assert names == {"OtherSeries", "TargetSeries"}
 
+
+def test_inspect_series_progress_softsub_mkv_done_without_per_ep_mp4(tmp_path):
+    in_dir = tmp_path / "in" / "SoftDrama"
+    out_dir = tmp_path / "out" / "SoftDrama"
+    in_dir.mkdir(parents=True)
+    (out_dir / "per_episode").mkdir(parents=True)
+    (out_dir / "episodes_hardsub_id").mkdir(parents=True)
+    (out_dir / "merged").mkdir(parents=True)
+
+    for idx in (1, 2):
+        stem = f"{idx:03d}"
+        (in_dir / f"{stem}.mp4").write_bytes(b"mp4")
+        (out_dir / "per_episode" / f"{stem}_ocr.json").write_text(
+            json.dumps({"episode": stem, "segments": [{"start": 0.1, "end": 1.0, "text_zh": "你好", "text_id": "Halo"}]}),
+            encoding="utf-8",
+        )
+        (out_dir / "per_episode" / f"{stem}_id.srt").write_text("1\n00:00:00,100 --> 00:00:01,000\nHalo\n", encoding="utf-8")
+
+    (out_dir / "merged" / "SoftDrama - Full ID.srt").write_text("srt", encoding="utf-8")
+    (out_dir / "merged" / "SoftDrama - Full ID Softsub.mkv").write_bytes(b"mkv")
+
+    info = inspect_series_progress(str(in_dir), str(out_dir), fast_done=True)
+    assert info["status"] == "DONE"
+    assert info["merged_srt"] is True
+    assert info["merged_video"] is True
+    assert info["render_done"] == 2
+

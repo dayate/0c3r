@@ -195,6 +195,7 @@ def test_titled_render_merge_and_progress_detection(tmp_path):
     ns["MERGED_DIR"] = str(merged_dir)
     ns["WORK_DIR"] = str(work_dir)
     ns["LOCAL_DIR"] = str(tmp_path / "local")
+    ns["OUTPUT_FORMAT"] = "hardsub"
     ns["MAX_EPISODES"] = 200
     ns["_SERIES_NEEDS_SELECTION"] = False
 

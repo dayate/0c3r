@@ -320,7 +320,92 @@ def render_hardsub(vid_path, out_mp4, segs, vw, vh, mode=None, bar=None, stem=""
     raise RuntimeError("semua encoder gagal")
 
 
+def _select_track_segments(payload, source="ocr"):
+    src = str(source or "ocr").lower()
+    if src == "hybrid":
+        return payload.get("segments_hybrid") or payload.get("segments", [])
+    if src == "asr":
+        return payload.get("segments_asr") or payload.get("segments", [])
+    return payload.get("segments_ocr") or payload.get("segments", [])
+
+
+def render_softsub_episode(vid_path, i=None, total=None, bar=None):
+    stem = os.path.splitext(os.path.basename(vid_path))[0]
+    ep_json = os.path.join(PER_EP_DIR, f"{stem}_ocr.json")
+    id_srt = os.path.join(PER_EP_DIR, f"{stem}_id.srt")
+    tag = f"{i}/{total} " if i is not None else ""
+    if not os.path.exists(ep_json):
+        dlog(f"[render] {tag}{stem}: skip (belum OCR)")
+        if bar is not None:
+            bar.set_postfix_str(f"{stem} skip", refresh=False)
+        return None
+    with open(ep_json, encoding="utf-8") as f:
+        payload = json.load(f)
+    ocr_segs = payload.get("segments_ocr") if isinstance(payload.get("segments_ocr"), list) else payload.get("segments", [])
+    has_missing_id = any((s.get("text_zh") or "").strip() and not s.get("drop") and not (s.get("text_id") or "").strip() for s in ocr_segs)
+    if has_missing_id and not os.path.exists(id_srt):
+        dlog(f"[render] {tag}{stem}: skip (belum selesai translate)")
+        if bar is not None:
+            bar.set_postfix_str(f"{stem} skip", refresh=False)
+        return None
+
+    dur, vw, vh = probe(vid_path)
+    if vw <= 0 or vh <= 0:
+        vw = int(payload.get("width") or 1080)
+        vh = int(payload.get("height") or 1920)
+    mode = globals().get("BLUR_MODE", "none")
+    ocr_norm, _ = normalize_segments(ocr_segs)
+    band = compute_band(ocr_norm, vh)
+    if not band and isinstance(globals().get("ROI"), (list, tuple)) and len(globals().get("ROI")) == 4:
+        r = globals().get("ROI")
+        band = (float(r[0]), float(r[1]), float(r[2]), float(r[3]))
+    font_size = max(20, round(vw * 0.042))
+    margin_v = subtitle_margin_v(mode, band, vw, vh, font_size)
+
+    os.makedirs(PER_EP_DIR, exist_ok=True)
+    ass_ocr = os.path.join(PER_EP_DIR, f"{stem}_id.ass")
+    write_ass(ocr_norm, ass_ocr, vw, vh, font_size, margin_v, blur_mode="none", band=band)
+    tracks = [(ass_ocr, "Indonesian (OCR)", True)]
+
+    hyb_raw = payload.get("segments_hybrid") if isinstance(payload.get("segments_hybrid"), list) else None
+    if hyb_raw:
+        hyb_norm, _ = normalize_segments(hyb_raw)
+        ass_hyb = os.path.join(PER_EP_DIR, f"{stem}_id_hybrid.ass")
+        write_ass(hyb_norm, ass_hyb, vw, vh, font_size, margin_v, blur_mode="none", band=band)
+        tracks.append((ass_hyb, "Indonesian (OCR+ASR)", False))
+
+    asr_raw = payload.get("segments_asr") if isinstance(payload.get("segments_asr"), list) else None
+    if asr_raw:
+        asr_norm, _ = normalize_segments(asr_raw)
+        ass_asr = os.path.join(PER_EP_DIR, f"{stem}_id_asr.ass")
+        write_ass(asr_norm, ass_asr, vw, vh, font_size, margin_v, blur_mode="none", band=band)
+        tracks.append((ass_asr, "Indonesian (ASR)", False))
+
+    if bool(globals().get("KEEP_PER_EPISODE_MKV", False)):
+        _series_title = resolve_series_title(globals().get("DRAMA_CONTEXT"), globals().get("DRAMA_NAME", ""))
+        out_mkv = os.path.join(
+            HARDSUB_EP_DIR,
+            rendered_softsub_filename(stem, title=_series_title, index=i),
+        )
+        ok_mux, mux_err = mux_softsub_mkv(
+            ["-i", resolve_video_path(vid_path)],
+            out_mkv,
+            tracks,
+            font_paths=find_noto_sans_fonts(),
+        )
+        if not ok_mux:
+            raise RuntimeError(f"mux softsub MKV gagal untuk {stem}: {mux_err[-300:]}")
+    dlog(f"[render] {tag}{stem}: softsub ASS OK ({len(tracks)} track)")
+    if bar is not None:
+        bar.set_postfix_str(f"{stem} ASS {len(tracks)}tr", refresh=False)
+    return "softsub-ass", 0.0
+
+
 def render_episode(vid_path, i=None, total=None, bar=None, use_nvenc=None):
+    out_fmt = str(globals().get("OUTPUT_FORMAT", "hardsub") or "hardsub").lower()
+    if out_fmt == "softsub":
+        return render_softsub_episode(vid_path, i=i, total=total, bar=bar)
+
     stem = os.path.splitext(os.path.basename(vid_path))[0]
     ep_json = os.path.join(PER_EP_DIR, f"{stem}_ocr.json")
     id_srt = os.path.join(PER_EP_DIR, f"{stem}_id.srt")
@@ -348,7 +433,8 @@ def render_episode(vid_path, i=None, total=None, bar=None, use_nvenc=None):
         dlog(f"[render] {tag}{stem}: subtitle lebih baru dari hardsub, render ulang")
     with open(ep_json, encoding="utf-8") as f:
         payload = json.load(f)
-    segs = payload.get("segments", [])
+    hs_src = str(globals().get("HARDSUB_SOURCE", "ocr") or "ocr").lower()
+    segs = _select_track_segments(payload, hs_src)
     has_missing_id = any((s.get("text_zh") or "").strip() and not s.get("drop") and not (s.get("text_id") or "").strip() for s in segs)
     if has_missing_id and not os.path.exists(id_srt):
         dlog(f"[render] {tag}{stem}: skip (belum selesai translate)")
@@ -360,7 +446,7 @@ def render_episode(vid_path, i=None, total=None, bar=None, use_nvenc=None):
     segs, _nstats = normalize_segments(segs)
     assert_valid_segments(segs, where=f"render {stem}")
     dur, vw, vh = probe(vid_path)
-    dlog(f"[render] {tag}{stem} | {dur:.1f}s {vw}x{vh} {len(segs)} segmen")
+    dlog(f"[render] {tag}{stem} | {dur:.1f}s {vw}x{vh} {len(segs)} segmen (source={hs_src})")
     if bar is not None:
         bar.set_postfix_str(f"{stem} {dur:.0f}s", refresh=False)
     enc, t_render = render_hardsub(vid_path, out_hard_mp4, segs, vw, vh, bar=bar, stem=stem,

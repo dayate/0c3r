@@ -203,6 +203,25 @@ def auto_probe_roi(videos, base_out_dir, engine_fn, n_frames=18,
         ]
         if dialog_boxes:
             med_h_val = float(med_h) if med_h else _pct_sorted([b[3] - b[1] for b in dialog_boxes], 50)
+            if len(dialog_boxes) >= 3:
+                yc_all = [(b[1] + b[3]) / 2.0 for b in dialog_boxes]
+                win_w = max(0.10, 3.0 * med_h_val)
+                best_cluster = None
+                best_key = (-1, -1.0)
+                for yc_ref in sorted(set(yc_all)):
+                    lo = yc_ref
+                    hi = yc_ref + win_w
+                    grp = [b for b, yc in zip(dialog_boxes, yc_all) if lo <= yc <= hi]
+                    if grp:
+                        grp_med_yc = _pct_sorted([(b[1] + b[3]) / 2.0 for b in grp], 50)
+                        key = (len(grp), grp_med_yc)
+                        if key > best_key:
+                            best_key = key
+                            best_cluster = grp
+                if best_cluster and len(best_cluster) >= min(3, max(2, len(dialog_boxes) // 2)):
+                    if len(best_cluster) >= max(2, len(dialog_boxes) // 2):
+                        dialog_boxes = best_cluster
+
             if len(dialog_boxes) >= 4:
                 y_min = _pct_sorted([b[1] for b in dialog_boxes], 10)
                 y_max = _pct_sorted([b[3] for b in dialog_boxes], 90)
@@ -213,6 +232,13 @@ def auto_probe_roi(videos, base_out_dir, engine_fn, n_frames=18,
             pad_bot = 0.55 * med_h_val
             y_top = round(max(0.0, float(y_min) - pad_top), 4)
             y_bot = round(min(1.0, float(y_max) + pad_bot), 4)
+            max_roi_h = max(0.18, min(0.26, 4.5 * med_h_val))
+            if (y_bot - y_top) > max_roi_h:
+                med_yc = _pct_sorted([(b[1] + b[3]) / 2.0 for b in dialog_boxes], 50)
+                y_top = round(max(0.0, med_yc - max_roi_h * 0.55), 4)
+                y_bot = round(min(1.0, y_top + max_roi_h), 4)
+                if (y_bot - y_top) < max_roi_h:
+                    y_top = round(max(0.0, y_bot - max_roi_h), 4)
             if (y_bot - y_top) >= 0.06:
                 calibrated = (0.04, y_top, 0.96, y_bot)
 

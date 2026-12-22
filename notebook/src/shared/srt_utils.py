@@ -190,6 +190,15 @@ def rendered_episode_filename(stem, title="", index=None):
     return f"{ep_num} - {clean}.mp4" if ep_num else f"{stem} - {clean}.mp4"
 
 
+def rendered_softsub_filename(stem, title="", index=None):
+    """Build per-episode softsub MKV output filename using series title when available."""
+    clean = sanitize_title_name(title)
+    if not clean:
+        return f"{stem}_id_softsub.mkv"
+    ep_num = episode_number_prefix(stem, index=index)
+    return f"{ep_num} - {clean}.mkv" if ep_num else f"{stem} - {clean}.mkv"
+
+
 def find_rendered_episode_path(hardsub_dir, stem, title="", index=None):
     """Locate existing non-empty rendered episode MP4 (new titled or legacy format)."""
     if not hardsub_dir or not os.path.isdir(hardsub_dir):
@@ -219,18 +228,26 @@ def find_rendered_episode_path(hardsub_dir, stem, title="", index=None):
 
 
 def merged_output_paths(merged_dir, title=""):
-    """Build merged output paths (video, SRT ID, SRT ZH, chapters)."""
+    """Build merged output paths (hardsub MP4, softsub MKV, SRT tracks, chapters)."""
     clean = sanitize_title_name(title)
     if not clean:
         return {
             "video": os.path.join(merged_dir, "merged_all_episodes_id_hardsub.mp4"),
+            "video_mkv": os.path.join(merged_dir, "merged_all_episodes_id_softsub.mkv"),
             "srt_id": os.path.join(merged_dir, "merged_all_id.srt"),
+            "srt_id_ocr": os.path.join(merged_dir, "merged_all_id_ocr.srt"),
+            "srt_id_hybrid": os.path.join(merged_dir, "merged_all_id_hybrid.srt"),
+            "srt_id_asr": os.path.join(merged_dir, "merged_all_id_asr.srt"),
             "srt_zh": os.path.join(merged_dir, "merged_all_zh.srt"),
             "chapters": os.path.join(merged_dir, "merged_chapter_timestamps.txt"),
         }
     return {
         "video": os.path.join(merged_dir, f"{clean} - Full ID Hardsub.mp4"),
+        "video_mkv": os.path.join(merged_dir, f"{clean} - Full ID Softsub.mkv"),
         "srt_id": os.path.join(merged_dir, f"{clean} - Full ID.srt"),
+        "srt_id_ocr": os.path.join(merged_dir, f"{clean} - Full ID (OCR).srt"),
+        "srt_id_hybrid": os.path.join(merged_dir, f"{clean} - Full ID (OCR+ASR).srt"),
+        "srt_id_asr": os.path.join(merged_dir, f"{clean} - Full ID (ASR).srt"),
         "srt_zh": os.path.join(merged_dir, f"{clean} - Full ZH.srt"),
         "chapters": os.path.join(merged_dir, f"{clean} - Chapters.txt"),
     }

@@ -471,7 +471,11 @@ def _init_colab_ns(cfg, repo_dir, src_dir):
     import nb_runtime
     ns = {"__name__": "__main__"}
     overrides = {}
-    for key in ("BLUR_MODE", "TRANSLATE_PROVIDER", "OUTPUT_720P", "MAX_EPISODES", "ENABLE_FUNASR_VERIFY", "DUANJU_ROOT", "EPISODES_DIR", "BASE_OUT_DIR"):
+    for key in (
+        "BLUR_MODE", "TRANSLATE_PROVIDER", "OUTPUT_720P", "MAX_EPISODES",
+        "ENABLE_FUNASR_VERIFY", "OUTPUT_FORMAT", "HARDSUB_SOURCE", "KEEP_PER_EPISODE_MKV",
+        "DUANJU_ROOT", "EPISODES_DIR", "BASE_OUT_DIR",
+    ):
         if key in cfg and cfg[key] is not None:
             overrides[key] = cfg[key]
     ns.update(overrides)
@@ -534,9 +538,12 @@ def _run_remote_batch_drive_api(cfg, repo_dir, src_dir):
     )
     stage_lbl = ", ".join(stages) if stages else "calibrate, ocr, translate, render, merge_srt, merge_vid"
     asr_lbl = "ON" if cfg.get("ENABLE_FUNASR_VERIFY", True) else "OFF"
+    fmt_lbl = str(cfg.get("OUTPUT_FORMAT", "softsub")).upper()
+    if fmt_lbl == "HARDSUB":
+        fmt_lbl = f"HARDSUB({cfg.get('HARDSUB_SOURCE', 'ocr')})"
     print(
         f"\n[cli] Suba Batch CLI | {len(targets)} series | order={order} | "
-        f"provider={cfg.get('TRANSLATE_PROVIDER', 'auto')} | ASR={asr_lbl}",
+        f"fmt={fmt_lbl} | provider={cfg.get('TRANSLATE_PROVIDER', 'auto')} | ASR={asr_lbl}",
         flush=True,
     )
     print(f"[cli] Stages: {stage_lbl}", flush=True)

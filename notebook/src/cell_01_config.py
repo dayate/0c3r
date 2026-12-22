@@ -9,6 +9,9 @@ AUTO_DRAMA_CONTEXT = True
 TRANSLATE_PROVIDER = "auto"  # pilihan: "auto" (gemini -> cloudflare), "gemini", "cloudflare" (atau "llama")
 TIPROUTER_ENABLED = False
 ENABLE_FUNASR_VERIFY = True
+OUTPUT_FORMAT = "softsub"  # "softsub" (MKV multi-track, cepat) atau "hardsub" (MP4)
+HARDSUB_SOURCE = "ocr"     # saat OUTPUT_FORMAT="hardsub": "ocr", "hybrid", atau "asr"
+KEEP_PER_EPISODE_MKV = False
 DUANJU_ROOT = "/content/drive/MyDrive/duanju"
 EPISODES_DIR = "/content/drive/MyDrive/duanju/input"
 BASE_OUT_DIR = "/content/drive/MyDrive/duanju/output"
@@ -290,6 +293,7 @@ def apply_notebook_profile(name, preserve_overrides=False):
         OCR_COARSE_STRIDE, OCR_WINDOW_FRAMES, OCR_HWACCEL, OCR_MODEL_VERSION, \
         WHISPER_MODEL, WHISPER_BEAM, BLUR_MODE, BLUR_RADIUS, BLUR_TIME_PAD, ALWAYS_BLUR, \
         CRF, PARALLEL_OCR_WHISPER, VIDEO_CODEC, RENDER_WORKERS, NVENC_PRESET, NVENC_HWACCEL, \
+        OUTPUT_FORMAT, HARDSUB_SOURCE, KEEP_PER_EPISODE_MKV, \
         NVENC_CQ, NVENC_MAXRATE_FACTOR, NVENC_MIN_MAXRATE, \
         BITRATE_FACTOR, OCR_RESIZE_FILTER, \
         MULTI_SUBTITLE, NAMECARD_MODE, SUB_POS_MODE, LLAMA_CHUNK, PER_EP_DIR, \
@@ -327,6 +331,9 @@ def apply_notebook_profile(name, preserve_overrides=False):
         _apply_val("TRACK_FUZZY_MIN", "track_fuzzy_min", float)
         _apply_val("WHISPER_ENABLED", "whisper_enabled", bool)
         _apply_val("ENABLE_FUNASR_VERIFY", "enable_funasr_verify", bool)
+        _apply_val("OUTPUT_FORMAT", "output_format", str)
+        _apply_val("HARDSUB_SOURCE", "hardsub_source", str)
+        _apply_val("KEEP_PER_EPISODE_MKV", "keep_per_episode_mkv", bool)
         _apply_val("AUTO_PROBE_ROI", "auto_probe_roi", bool)
         _apply_val("AUTO_GLOSSARY", "auto_glossary", bool)
         _apply_val("AUTO_SYNC_SERIES", "auto_sync_series", bool)

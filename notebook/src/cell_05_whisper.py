@@ -654,12 +654,23 @@ elif globals().get("ENABLE_FUNASR_VERIFY", False):
                 _n_fa_skip += 1
                 continue
             dur = float(payload.get("duration") or probe(vid_path)[0])
+            segs_ocr = (
+                [dict(s) for s in payload["segments_ocr"]]
+                if isinstance(payload.get("segments_ocr"), list)
+                else [dict(s) for s in payload.get("segments", [])]
+            )
             try:
-                new_segs, _fastats = verify_episode_funasr(
+                asr_segs = transcribe_episode_funasr_full(
                     resolve_video_path(vid_path),
-                    payload.get("segments", []),
                     dur,
                     drama_context=globals().get("DRAMA_CONTEXT"),
+                    log_fn=dlog,
+                )
+                hyb_segs, _fastats = verify_episode_funasr_with_asr(
+                    segs_ocr,
+                    dur,
+                    asr_segs,
+                    strict_gaps=True,
                     log_fn=dlog,
                 )
             except Exception as _ep_err:
@@ -668,11 +679,14 @@ elif globals().get("ENABLE_FUNASR_VERIFY", False):
                 print(_wmsg, flush=True)
                 _n_fa_skip += 1
                 continue
-            payload["segments"] = new_segs
+            payload["segments_ocr"] = segs_ocr
+            payload["segments_hybrid"] = hyb_segs
+            payload["segments_asr"] = asr_segs
+            payload["segments"] = segs_ocr
             payload["funasr_applied"] = True
             payload["funasr_version"] = _fa_ver
             write_json_atomic(ep_json, payload)
-            write_srt(new_segs, os.path.join(PER_EP_DIR, f"{stem}_zh.srt"), "text_zh")
+            write_srt(segs_ocr, os.path.join(PER_EP_DIR, f"{stem}_zh.srt"), "text_zh")
             _tot_ver += int((_fastats or {}).get("verified", 0))
             _tot_gap += int((_fastats or {}).get("filled_gaps", 0))
             _n_fa_proc += 1

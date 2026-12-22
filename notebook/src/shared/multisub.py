@@ -931,7 +931,10 @@ def build_ass_content(segs, vw, vh, font_name, font_size, margin_v,
     )
 
     use_below = (str(sub_pos_mode or "below_zh").lower() == "below_zh") and (blur_mode == "none")
-    med_band = _median_dialog_band(segs) if use_below else None
+    med_band = (
+        _median_dialog_band(segs)
+        or ((float(band[1]), float(band[3])) if band and len(band) >= 4 else None)
+    ) if use_below else None
     gap_dialog = max(12, int(round(vh * 0.008)))
     cx = vw // 2
 

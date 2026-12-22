@@ -296,3 +296,119 @@ def normalize_video_for_merge(src_path, dst_path, src_sig, target_sig,
             except OSError:
                 pass
     return False
+
+
+def probe_exact_duration(path):
+    """Return accurate media duration in seconds for chapter/subtitle offset alignment."""
+    try:
+        out = subprocess.check_output(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", path],
+            text=True,
+        ).strip()
+        if out and out != "N/A":
+            val = float(out)
+            if val > 0:
+                return val
+    except Exception:
+        pass
+    try:
+        out = subprocess.check_output(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", path],
+            text=True,
+        ).strip()
+        if out and out != "N/A":
+            return float(out)
+    except Exception:
+        pass
+    return 0.0
+
+
+def find_noto_sans_fonts():
+    """Locate Noto Sans Regular/Bold TTF files to embed into softsub MKV containers."""
+    search_roots = [
+        "/usr/share/fonts/truetype/noto",
+        "/usr/share/fonts",
+        "/usr/local/share/fonts",
+        os.path.join(os.environ.get("WINDIR", "C:\\Windows"), "Fonts"),
+    ]
+    preferred = ("notosans-regular.ttf", "notosans-bold.ttf")
+    found = {}
+    fallback = []
+    for root_dir in search_roots:
+        if not root_dir or not os.path.isdir(root_dir):
+            continue
+        for cur, _dirs, files in os.walk(root_dir):
+            for fn in files:
+                low = fn.lower()
+                if not low.endswith((".ttf", ".otf")):
+                    continue
+                if low in preferred and low not in found:
+                    found[low] = os.path.join(cur, fn)
+                elif "notosans" in low and ("regular" in low or "bold" in low) and len(fallback) < 2:
+                    fallback.append(os.path.join(cur, fn))
+        if len(found) == len(preferred):
+            break
+    out = [found[k] for k in preferred if k in found]
+    if not out:
+        out = fallback[:2]
+    return out
+
+
+def build_ffmetadata_chapters(episode_entries):
+    """Build FFMETADATA1 chapter text from a list of (title, duration_sec) tuples."""
+    lines = [";FFMETADATA1"]
+    cur_ms = 0
+    for title, dur_s in episode_entries:
+        dur_ms = max(1, int(round(max(0.0, float(dur_s or 0.0)) * 1000.0)))
+        end_ms = cur_ms + dur_ms
+        esc_title = str(title or "").replace("\\", "\\\\").replace("=", "\\=").replace(";", "\\;").replace("#", "\\#").replace("\n", " ")
+        lines.extend([
+            "[CHAPTER]",
+            "TIMEBASE=1/1000",
+            f"START={cur_ms}",
+            f"END={end_ms}",
+            f"title={esc_title}",
+        ])
+        cur_ms = end_ms
+    return "\n".join(lines) + "\n"
+
+
+def mux_softsub_mkv(video_input_args, out_mkv, tracks, chapter_meta_path=None, font_paths=None):
+    """Mux video/audio stream(s), multiple ASS subtitle tracks, chapters, and font attachments into MKV."""
+    os.makedirs(os.path.dirname(os.path.abspath(out_mkv)), exist_ok=True)
+    cmd = ["ffmpeg", "-y", "-v", "error", "-fflags", "+genpts"] + list(video_input_args)
+    for ass_path, _title, _is_def in tracks:
+        cmd += ["-i", ass_path]
+    meta_idx = None
+    if chapter_meta_path and os.path.isfile(chapter_meta_path):
+        meta_idx = 1 + len(tracks)
+        cmd += ["-i", chapter_meta_path]
+
+    cmd += ["-map", "0:v:0", "-map", "0:a?"]
+    for idx in range(len(tracks)):
+        cmd += ["-map", f"{idx + 1}:0"]
+    if meta_idx is not None:
+        cmd += ["-map_metadata", str(meta_idx), "-map_chapters", str(meta_idx)]
+
+    cmd += ["-c:v", "copy", "-c:a", "copy", "-c:s", "ass"]
+    for idx, (_ass_path, title, is_def) in enumerate(tracks):
+        cmd += [
+            f"-metadata:s:s:{idx}", "language=ind",
+            f"-metadata:s:s:{idx}", f"title={title}",
+            f"-disposition:s:{idx}", "default" if is_def else "0",
+        ]
+
+    for att_idx, fp in enumerate(font_paths or ()):
+        if fp and os.path.isfile(fp):
+            cmd += [
+                "-attach", fp,
+                f"-metadata:s:t:{att_idx}", "mimetype=application/x-truetype-font",
+            ]
+
+    cmd.append(out_mkv)
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    ok = r.returncode == 0 and os.path.exists(out_mkv) and os.path.getsize(out_mkv) > 0
+    return ok, (r.stderr or "").strip()

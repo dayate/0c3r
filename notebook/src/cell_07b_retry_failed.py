@@ -72,10 +72,14 @@ def find_failed_episodes(videos, per_ep_dir, hardsub_dir,
                 need_tr.append(vp)
             continue
 
-        if check_render and any_rendered and os.path.exists(id_srt) and not find_rendered_episode_path(
-            hardsub_dir, stem, title=_title, index=idx
-        ):
-            need_render.append(vp)
+        if check_render and any_rendered and os.path.exists(id_srt):
+            out_fmt = str(globals().get("OUTPUT_FORMAT", "hardsub") or "hardsub").lower()
+            keep_ep_mkv = bool(globals().get("KEEP_PER_EPISODE_MKV", False))
+            if out_fmt == "softsub" and not keep_ep_mkv:
+                if not os.path.exists(os.path.join(per_ep_dir, f"{stem}_id.ass")):
+                    need_render.append(vp)
+            elif not find_rendered_episode_path(hardsub_dir, stem, title=_title, index=idx):
+                need_render.append(vp)
 
     return {"ocr": need_ocr, "translate": need_tr, "render": need_render, "any_rendered": any_rendered}
 

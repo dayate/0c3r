@@ -634,6 +634,7 @@ def test_render_cell_and_blur(tmp_path):
                    "width": 640, "height": 360, "segments": segs}, f, ensure_ascii=False)
 
     g["MAX_EPISODES"] = 200
+    g["OUTPUT_FORMAT"] = "hardsub"
     exec(compile(_read_cell("cell_07_render.py"), "rd", "exec"), g)
     hard = os.path.join(out, "episodes_hardsub_id", stem + "_id_hardsub.mp4")
     assert os.path.getsize(hard) > 0, "hardsub tidak dibuat"
