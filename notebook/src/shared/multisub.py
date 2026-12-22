@@ -910,7 +910,7 @@ def merge_consecutive_duplicate_id(segs, max_gap=0.35, max_dur_dialog=7.0, max_d
 
 
 def build_ass_content(segs, vw, vh, font_name, font_size, margin_v,
-                      blur_mode="none", band=None, sub_pos_mode="below_zh"):
+                      blur_mode="none", band=None, sub_pos_mode="below_zh", outline=2):
     sec_top_y = max(24, int(round(vh * 0.045)))
 
     header = (
@@ -921,11 +921,11 @@ def build_ass_content(segs, vw, vh, font_name, font_size, margin_v,
         "BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, "
         "BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
         f"Style: Default,{font_name},{font_size},&H00FFFFFF,&H00FFFFFF,&H00000000,&H64000000,"
-        f"-1,0,0,0,100,100,0,0,1,2,1,2,30,30,{margin_v},1\n"
+        f"-1,0,0,0,100,100,0,0,1,{outline},1,2,30,30,{margin_v},1\n"
         f"Style: Secondary,{font_name},{font_size},&H008CF0FF,&H008CF0FF,&H00000000,&H64000000,"
-        f"-1,0,0,0,100,100,0,0,1,2,1,2,30,30,{margin_v},1\n"
+        f"-1,0,0,0,100,100,0,0,1,{outline},1,2,30,30,{margin_v},1\n"
         f"Style: NameCard,{font_name},{font_size},&H00FFFFFF,&H00FFFFFF,&H00000000,&H64000000,"
-        f"-1,0,0,0,100,100,0,0,1,2,1,8,30,30,{margin_v},1\n\n"
+        f"-1,0,0,0,100,100,0,0,1,{outline},1,8,30,30,{margin_v},1\n\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     )

@@ -1,4 +1,9 @@
-import glob, json, os, re, shutil, subprocess
+import concurrent.futures, glob, json, os, re, shutil, subprocess
+
+try:
+    from tqdm import tqdm
+except ImportError:
+    tqdm = None
 
 if "dlog" not in globals():
     def dlog(msg):
@@ -99,27 +104,54 @@ def _merge_softsub_mkv():
 
     os.makedirs(WORK_DIR, exist_ok=True)
     os.makedirs(MERGED_DIR, exist_ok=True)
-    sub_dir = os.path.join(WORK_DIR, "merge_sub")
-    norm_dir = os.path.join(WORK_DIR, "merge_norm")
+    sub_dir = scratch_dir("merge_sub")
+    norm_dir = scratch_dir("merge_norm")
     os.makedirs(sub_dir, exist_ok=True)
+    os.makedirs(norm_dir, exist_ok=True)
 
     concat_paths = list(src_resolved)
+    norm_temp_files = []
     if not seragam(src_resolved):
         maj_sig, sig_by_path, _ = _pick_majority_sig(src_resolved)
         outliers = [p for p in src_resolved if sig_by_path[p] != maj_sig]
-        _nmsg = f"[merge] softsub normalisasi {len(outliers)}/{len(src_resolved)} episode agar seragam ({maj_sig[0]}, {maj_sig[1]})"
+        n_aud = sum(1 for p in outliers if sig_by_path[p][0] == maj_sig[0])
+        n_vid = len(outliers) - n_aud
+        _nmsg = (
+            f"[merge] softsub normalisasi {len(outliers)}/{len(src_resolved)} episode "
+            f"(audio-only={n_aud}, video+audio={n_vid}) ke {maj_sig}"
+        )
         dlog(_nmsg)
         print(_nmsg, flush=True)
-        mapped = []
-        for p in src_resolved:
-            if sig_by_path[p] == maj_sig:
-                mapped.append(p)
-            else:
+
+        idx_by_path = {}
+        outlier_jobs = []
+        for idx_p, p in enumerate(src_resolved):
+            if sig_by_path[p] != maj_sig:
                 dst = os.path.join(norm_dir, os.path.basename(p))
-                if not _normalize_outlier_video(p, dst, sig_by_path[p], maj_sig):
-                    raise RuntimeError(f"normalisasi video softsub gagal: {os.path.basename(p)}")
-                mapped.append(dst)
-        concat_paths = mapped
+                idx_by_path[p] = idx_p
+                outlier_jobs.append((idx_p, p, dst, sig_by_path[p]))
+
+        max_workers = 4 if n_vid == 0 else 2
+        max_workers = max(1, min(max_workers, len(outlier_jobs)))
+        pbar = tqdm(total=len(outlier_jobs), desc="[merge-norm]", mininterval=1.0) if tqdm is not None else None
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
+                fut_map = {
+                    ex.submit(_normalize_outlier_video, p, dst, src_sig, maj_sig): (idx_p, p, dst)
+                    for idx_p, p, dst, src_sig in outlier_jobs
+                }
+                for fut in concurrent.futures.as_completed(fut_map):
+                    idx_p, p, dst = fut_map[fut]
+                    if not fut.result():
+                        raise RuntimeError(f"normalisasi video softsub gagal: {os.path.basename(p)}")
+                    concat_paths[idx_p] = dst
+                    norm_temp_files.append(dst)
+                    if pbar is not None:
+                        pbar.update(1)
+                        pbar.set_postfix_str(os.path.basename(p)[:24], refresh=False)
+        finally:
+            if pbar is not None:
+                pbar.close()
 
     _norm_fn = globals().get("normalize_segments")
     merged_ocr, merged_hyb, merged_asr = [], [], []
@@ -155,46 +187,68 @@ def _merge_softsub_mkv():
     _, vw, vh = probe(concat_paths[0])
     if vw <= 0 or vh <= 0:
         vw, vh = 1080, 1920
-    font_name = str(globals().get("FONT_NAME", "Noto Sans") or "Noto Sans")
-    font_size = max(20, round(vw * 0.042))
-    margin_v = int(vh * 0.06)
-    band = _compute_ocr_band(merged_ocr, vh)
-    sub_pos = globals().get("SUB_POS_MODE", "below_zh")
+    sub_codec = str(globals().get("SOFTSUB_CODEC", "ass") or "ass").lower()
+    if sub_codec != "srt":
+        sub_codec = "ass"
 
     tracks = []
-    for key, title, is_def, segs_list in (
-        ("ocr", "Indonesian (OCR)", True, merged_ocr),
-        ("hybrid", "Indonesian (OCR+ASR)", False, merged_hyb),
-        ("asr", "Indonesian (ASR)", False, merged_asr),
-    ):
-        if not segs_list and key != "ocr":
-            continue
-        ass_p = os.path.join(sub_dir, f"merged_{key}.ass")
-        content = build_ass_content(
-            segs_list, vw, vh, font_name, font_size, margin_v,
-            blur_mode="none", band=band, sub_pos_mode=sub_pos,
-        )
-        with open(ass_p, "w", encoding="utf-8") as af:
-            af.write(content)
-        tracks.append((ass_p, title, is_def))
+    if sub_codec == "srt":
+        for key, title, is_def, segs_list in (
+            ("ocr", "Indonesian (OCR)", True, merged_ocr),
+            ("hybrid", "Indonesian (OCR+ASR)", False, merged_hyb),
+            ("asr", "Indonesian (ASR)", False, merged_asr),
+        ):
+            if not segs_list and key != "ocr":
+                continue
+            srt_p = os.path.join(sub_dir, f"merged_{key}.srt")
+            write_srt(segs_list, srt_p, "text_id")
+            tracks.append((srt_p, title, is_def))
+    else:
+        font_name = str(globals().get("FONT_NAME", "Noto Sans") or "Noto Sans")
+        # Clean ASS bottom 9% (no \an8\pos) so MX Player / Nova / VLC Android render cleanly below Mandarin
+        font_size = max(24, round(vw * 0.048))
+        margin_v = int(vh * 0.09)
+        band = _compute_ocr_band(merged_ocr, vh)
+        for key, title, is_def, segs_list in (
+            ("ocr", "Indonesian (OCR)", True, merged_ocr),
+            ("hybrid", "Indonesian (OCR+ASR)", False, merged_hyb),
+            ("asr", "Indonesian (ASR)", False, merged_asr),
+        ):
+            if not segs_list and key != "ocr":
+                continue
+            ass_p = os.path.join(sub_dir, f"merged_{key}.ass")
+            content = build_ass_content(
+                segs_list, vw, vh, font_name, font_size, margin_v,
+                blur_mode="none", band=band, sub_pos_mode="bottom", outline=3,
+            )
+            with open(ass_p, "w", encoding="utf-8") as af:
+                af.write(content)
+            tracks.append((ass_p, title, is_def))
 
     ffmeta_path = os.path.join(sub_dir, "chapters.ffmeta")
     with open(ffmeta_path, "w", encoding="utf-8") as cf:
         cf.write(build_ffmetadata_chapters(chapter_entries))
 
-    list_path = os.path.join(WORK_DIR, "softsub_concat.txt")
+    list_path = os.path.join(sub_dir, "softsub_concat.txt")
     _write_concat_list(list_path, concat_paths)
-    fonts = find_noto_sans_fonts()
-    print(f"[merge] mux softsub MKV {len(concat_paths)} episode, {len(tracks)} track ASS, {len(chapter_entries)} chapter...", flush=True)
+    fonts = find_noto_sans_fonts() if sub_codec == "ass" else None
+    print(f"[merge] mux softsub MKV {len(concat_paths)} episode, {len(tracks)} track {sub_codec.upper()}, {len(chapter_entries)} chapter...", flush=True)
     ok_mux, mux_err = mux_softsub_mkv(
         ["-f", "concat", "-safe", "0", "-i", list_path],
         out_merged_mkv,
         tracks,
         chapter_meta_path=ffmeta_path,
         font_paths=fonts,
+        sub_codec=sub_codec,
     )
     if not ok_mux:
         raise RuntimeError(f"mux softsub MKV gagal: {mux_err[-400:]}")
+    for tmp_p in norm_temp_files:
+        try:
+            if os.path.isfile(tmp_p):
+                os.remove(tmp_p)
+        except OSError:
+            pass
     print("[merge-vid] Video maraton softsub MKV selesai:", out_merged_mkv)
     if callable(globals().get("sync_active_series_done")):
         sync_active_series_done("merge_vid")
@@ -247,7 +301,7 @@ if MERGE_ALL_VIDEOS:
                 else:
                     maj_sig, sig_by_path, _ = _pick_majority_sig(hard_vids)
                     outliers = [p for p in hard_vids if sig_by_path[p] != maj_sig]
-                    norm_dir = os.path.join(WORK_DIR, "merge_norm")
+                    norm_dir = scratch_dir("merge_norm")
                     norm_ok = bool(outliers)
                     if norm_ok:
                         _nmsg = f"[merge] normalisasi {len(outliers)} outlier agar cocok mayoritas ({maj_sig[0]})"

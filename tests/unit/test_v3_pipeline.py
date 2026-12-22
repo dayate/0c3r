@@ -1873,14 +1873,18 @@ def test_merge_vid_softsub_mkv_multitrack_chapters_and_audio_norm(tmp_path):
             encoding="utf-8",
         )
 
+    local_dir = tmp_path / "local"
+    local_dir.mkdir()
     ns = {
         "__name__": "__main__",
         "OUTPUT_FORMAT": "softsub",
+        "SOFTSUB_CODEC": "ass",
         "DRAMA_NAME": "TestDrama",
         "EPISODES_DIR": str(ep_dir),
         "PER_EP_DIR": str(per_ep_dir),
         "HARDSUB_EP_DIR": str(hard_dir),
         "WORK_DIR": str(work_dir),
+        "LOCAL_DIR": str(local_dir),
         "MERGED_DIR": str(merged_dir),
         "MAX_EPISODES": 10,
         "FONT_NAME": "Noto Sans",
@@ -1891,6 +1895,12 @@ def test_merge_vid_softsub_mkv_multitrack_chapters_and_audio_norm(tmp_path):
 
     out_mkv = merged_dir / "TestDrama - Full ID Softsub.mkv"
     assert out_mkv.exists() and out_mkv.stat().st_size > 0
+    # Temp merge_norm must NOT pollute WORK_DIR (which gets uploaded to Drive)
+    assert not (work_dir / "merge_norm").exists()
+    # Merged ASS uses clean bottom positioning (no \an8 or \pos) + Outline=3 + MarginV=9%
+    ass_ocr_txt = (local_dir / "merge_sub" / "merged_ocr.ass").read_text(encoding="utf-8")
+    assert "\\an8" not in ass_ocr_txt and "\\pos(" not in ass_ocr_txt
+    assert ",1,3,1,2,30,30,57,1" in ass_ocr_txt, ass_ocr_txt[:600]
 
     probe_out = subprocess.check_output(
         ["ffprobe", "-v", "error", "-show_streams", "-show_chapters", "-of", "json", str(out_mkv)],
@@ -1918,6 +1928,21 @@ def test_merge_vid_softsub_mkv_multitrack_chapters_and_audio_norm(tmp_path):
     assert [c.get("tags", {}).get("title") for c in chapters] == ["Episode 001", "Episode 002"]
 
     _assert_clean_audio_decode(out_mkv)
+
+    # Verify optional plain SRT codec inside MKV (--softsub-codec srt)
+    ns_srt = dict(ns, SOFTSUB_CODEC="srt", FORCE_MERGE_VID=True)
+    _exec_cell("cell_09_merge_vid.py", ns_srt)
+    probe_srt = subprocess.check_output(
+        ["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(out_mkv)],
+        text=True,
+    )
+    srt_streams = [s for s in json.loads(probe_srt)["streams"] if s.get("codec_type") == "subtitle"]
+    assert len(srt_streams) == 3, srt_streams
+    assert all(s["codec_name"] == "subrip" for s in srt_streams), srt_streams
+    assert srt_streams[0]["disposition"]["default"] == 1
+    assert [s.get("tags", {}).get("title") for s in srt_streams] == [
+        "Indonesian (OCR)", "Indonesian (OCR+ASR)", "Indonesian (ASR)"
+    ]
 
 
 

@@ -475,7 +475,7 @@ def _init_colab_ns(cfg, repo_dir, src_dir):
     overrides = {}
     for key in (
         "BLUR_MODE", "TRANSLATE_PROVIDER", "OUTPUT_720P", "MAX_EPISODES",
-        "ENABLE_FUNASR_VERIFY", "OUTPUT_FORMAT", "HARDSUB_SOURCE", "KEEP_PER_EPISODE_MKV",
+        "ENABLE_FUNASR_VERIFY", "OUTPUT_FORMAT", "SOFTSUB_CODEC", "HARDSUB_SOURCE", "KEEP_PER_EPISODE_MKV",
         "DUANJU_ROOT", "EPISODES_DIR", "BASE_OUT_DIR",
     ):
         if key in cfg and cfg[key] is not None:

@@ -2001,8 +2001,8 @@ def merge_softsub_mkv(limit=0, font_name="Noto Sans"):
         offset += dur
     _, vw, vh = probe(concat_vids[0])
     vw, vh = (vw or 1080), (vh or 1920)
-    font_size = max(20, round(vw * 0.042))
-    margin_v = int(vh * 0.06)
+    font_size = max(24, round(vw * 0.048))
+    margin_v = int(vh * 0.09)
     tracks = []
     for key, title, is_def, segs_list in (
         ("ocr", "Indonesian (OCR)", True, merged_ocr),
@@ -2013,7 +2013,10 @@ def merge_softsub_mkv(limit=0, font_name="Noto Sans"):
             continue
         ass_p = os.path.join(sub_dir, f"merged_{key}.ass")
         with open(ass_p, "w", encoding="utf-8") as af:
-            af.write(build_ass_content(segs_list, vw, vh, font_name, font_size, margin_v))
+            af.write(build_ass_content(
+                segs_list, vw, vh, font_name, font_size, margin_v,
+                sub_pos_mode="bottom", outline=3,
+            ))
         tracks.append((ass_p, title, is_def))
     ffmeta = os.path.join(sub_dir, "chapters.ffmeta")
     with open(ffmeta, "w", encoding="utf-8") as cf:

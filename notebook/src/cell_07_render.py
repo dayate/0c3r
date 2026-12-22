@@ -154,11 +154,14 @@ def _ass_time(t):
     return f"{int(t // 3600)}:{int(t % 3600 // 60):02d}:{t % 60:05.2f}"
 
 
-def write_ass(segs, path, vw, vh, font_size, margin_v, blur_mode="none", band=None):
+def write_ass(segs, path, vw, vh, font_size, margin_v, blur_mode="none", band=None,
+              sub_pos_mode=None, outline=2):
+    pos_mode = globals().get("SUB_POS_MODE", "below_zh") if sub_pos_mode is None else sub_pos_mode
     content = build_ass_content(
         segs, vw, vh, FONT_NAME, font_size, margin_v,
         blur_mode=blur_mode, band=band,
-        sub_pos_mode=globals().get("SUB_POS_MODE", "below_zh"),
+        sub_pos_mode=pos_mode,
+        outline=outline,
     )
     with open(path, "w", encoding="utf-8") as f:
         f.write(content)
@@ -353,34 +356,44 @@ def render_softsub_episode(vid_path, i=None, total=None, bar=None):
     if vw <= 0 or vh <= 0:
         vw = int(payload.get("width") or 1080)
         vh = int(payload.get("height") or 1920)
-    mode = globals().get("BLUR_MODE", "none")
     ocr_norm, _ = normalize_segments(ocr_segs)
     band = compute_band(ocr_norm, vh)
     if not band and isinstance(globals().get("ROI"), (list, tuple)) and len(globals().get("ROI")) == 4:
         r = globals().get("ROI")
         band = (float(r[0]), float(r[1]), float(r[2]), float(r[3]))
-    font_size = max(20, round(vw * 0.042))
-    margin_v = subtitle_margin_v(mode, band, vw, vh, font_size)
+    # Clean ASS bottom 9% (no \an8\pos) so mobile players (MX/Nova/VLC) render comfortably below Mandarin
+    font_size = max(24, round(vw * 0.048))
+    margin_v = int(vh * 0.09)
+    sub_codec = str(globals().get("SOFTSUB_CODEC", "ass") or "ass").lower()
 
     os.makedirs(PER_EP_DIR, exist_ok=True)
     ass_ocr = os.path.join(PER_EP_DIR, f"{stem}_id.ass")
-    write_ass(ocr_norm, ass_ocr, vw, vh, font_size, margin_v, blur_mode="none", band=band)
-    tracks = [(ass_ocr, "Indonesian (OCR)", True)]
+    write_ass(ocr_norm, ass_ocr, vw, vh, font_size, margin_v, blur_mode="none", band=band, sub_pos_mode="bottom", outline=3)
+    ass_tracks = [(ass_ocr, "Indonesian (OCR)", True)]
+    srt_tracks = [(id_srt, "Indonesian (OCR)", True)]
 
     hyb_raw = payload.get("segments_hybrid") if isinstance(payload.get("segments_hybrid"), list) else None
     if hyb_raw:
         hyb_norm, _ = normalize_segments(hyb_raw)
         ass_hyb = os.path.join(PER_EP_DIR, f"{stem}_id_hybrid.ass")
-        write_ass(hyb_norm, ass_hyb, vw, vh, font_size, margin_v, blur_mode="none", band=band)
-        tracks.append((ass_hyb, "Indonesian (OCR+ASR)", False))
+        write_ass(hyb_norm, ass_hyb, vw, vh, font_size, margin_v, blur_mode="none", band=band, sub_pos_mode="bottom", outline=3)
+        ass_tracks.append((ass_hyb, "Indonesian (OCR+ASR)", False))
+        hyb_srt = os.path.join(PER_EP_DIR, f"{stem}_id_hybrid.srt")
+        if os.path.isfile(hyb_srt):
+            srt_tracks.append((hyb_srt, "Indonesian (OCR+ASR)", False))
 
     asr_raw = payload.get("segments_asr") if isinstance(payload.get("segments_asr"), list) else None
     if asr_raw:
         asr_norm, _ = normalize_segments(asr_raw)
         ass_asr = os.path.join(PER_EP_DIR, f"{stem}_id_asr.ass")
-        write_ass(asr_norm, ass_asr, vw, vh, font_size, margin_v, blur_mode="none", band=band)
-        tracks.append((ass_asr, "Indonesian (ASR)", False))
+        write_ass(asr_norm, ass_asr, vw, vh, font_size, margin_v, blur_mode="none", band=band, sub_pos_mode="bottom", outline=3)
+        ass_tracks.append((ass_asr, "Indonesian (ASR)", False))
+        asr_srt = os.path.join(PER_EP_DIR, f"{stem}_id_asr.srt")
+        if os.path.isfile(asr_srt):
+            srt_tracks.append((asr_srt, "Indonesian (ASR)", False))
 
+    mux_tracks = srt_tracks if (sub_codec == "srt" and os.path.isfile(id_srt)) else ass_tracks
+    eff_codec = "srt" if (sub_codec == "srt" and os.path.isfile(id_srt)) else "ass"
     if bool(globals().get("KEEP_PER_EPISODE_MKV", False)):
         _series_title = resolve_series_title(globals().get("DRAMA_CONTEXT"), globals().get("DRAMA_NAME", ""))
         out_mkv = os.path.join(
@@ -390,15 +403,16 @@ def render_softsub_episode(vid_path, i=None, total=None, bar=None):
         ok_mux, mux_err = mux_softsub_mkv(
             ["-i", resolve_video_path(vid_path)],
             out_mkv,
-            tracks,
-            font_paths=find_noto_sans_fonts(),
+            mux_tracks,
+            font_paths=find_noto_sans_fonts() if eff_codec == "ass" else None,
+            sub_codec=eff_codec,
         )
         if not ok_mux:
             raise RuntimeError(f"mux softsub MKV gagal untuk {stem}: {mux_err[-300:]}")
-    dlog(f"[render] {tag}{stem}: softsub ASS OK ({len(tracks)} track)")
+    dlog(f"[render] {tag}{stem}: softsub {eff_codec.upper()} OK ({len(mux_tracks)} track)")
     if bar is not None:
-        bar.set_postfix_str(f"{stem} ASS {len(tracks)}tr", refresh=False)
-    return "softsub-ass", 0.0
+        bar.set_postfix_str(f"{stem} {eff_codec.upper()} {len(mux_tracks)}tr", refresh=False)
+    return f"softsub-{eff_codec}", 0.0
 
 
 def render_episode(vid_path, i=None, total=None, bar=None, use_nvenc=None):

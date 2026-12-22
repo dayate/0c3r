@@ -376,12 +376,15 @@ def build_ffmetadata_chapters(episode_entries):
     return "\n".join(lines) + "\n"
 
 
-def mux_softsub_mkv(video_input_args, out_mkv, tracks, chapter_meta_path=None, font_paths=None):
-    """Mux video/audio stream(s), multiple ASS subtitle tracks, chapters, and font attachments into MKV."""
+def mux_softsub_mkv(video_input_args, out_mkv, tracks, chapter_meta_path=None,
+                    font_paths=None, sub_codec="ass"):
+    """Mux video/audio stream(s), multiple ASS/SRT subtitle tracks, chapters, and font attachments into MKV."""
     os.makedirs(os.path.dirname(os.path.abspath(out_mkv)), exist_ok=True)
+    sc = str(sub_codec or "ass").lower()
+    ff_sub_codec = "subrip" if sc == "srt" else "ass"
     cmd = ["ffmpeg", "-y", "-v", "error", "-fflags", "+genpts"] + list(video_input_args)
-    for ass_path, _title, _is_def in tracks:
-        cmd += ["-i", ass_path]
+    for sub_path, _title, _is_def in tracks:
+        cmd += ["-i", sub_path]
     meta_idx = None
     if chapter_meta_path and os.path.isfile(chapter_meta_path):
         meta_idx = 1 + len(tracks)
@@ -393,20 +396,21 @@ def mux_softsub_mkv(video_input_args, out_mkv, tracks, chapter_meta_path=None, f
     if meta_idx is not None:
         cmd += ["-map_metadata", str(meta_idx), "-map_chapters", str(meta_idx)]
 
-    cmd += ["-c:v", "copy", "-c:a", "copy", "-c:s", "ass"]
-    for idx, (_ass_path, title, is_def) in enumerate(tracks):
+    cmd += ["-c:v", "copy", "-c:a", "copy", "-c:s", ff_sub_codec]
+    for idx, (_sub_path, title, is_def) in enumerate(tracks):
         cmd += [
             f"-metadata:s:s:{idx}", "language=ind",
             f"-metadata:s:s:{idx}", f"title={title}",
             f"-disposition:s:{idx}", "default" if is_def else "0",
         ]
 
-    for att_idx, fp in enumerate(font_paths or ()):
-        if fp and os.path.isfile(fp):
-            cmd += [
-                "-attach", fp,
-                f"-metadata:s:t:{att_idx}", "mimetype=application/x-truetype-font",
-            ]
+    if sc == "ass":
+        for att_idx, fp in enumerate(font_paths or ()):
+            if fp and os.path.isfile(fp):
+                cmd += [
+                    "-attach", fp,
+                    f"-metadata:s:t:{att_idx}", "mimetype=application/x-truetype-font",
+                ]
 
     cmd.append(out_mkv)
     r = subprocess.run(cmd, capture_output=True, text=True)
