@@ -377,10 +377,10 @@ def build_ffmetadata_chapters(episode_entries):
 
 
 def mux_softsub_mkv(video_input_args, out_mkv, tracks, chapter_meta_path=None,
-                    font_paths=None, sub_codec="ass"):
-    """Mux video/audio stream(s), multiple ASS/SRT subtitle tracks, chapters, and font attachments into MKV."""
+                    font_paths=None, sub_codec="srt"):
+    """Mux video/audio stream(s), multiple SRT/ASS subtitle tracks, chapters, and font attachments into MKV."""
     os.makedirs(os.path.dirname(os.path.abspath(out_mkv)), exist_ok=True)
-    sc = str(sub_codec or "ass").lower()
+    sc = str(sub_codec or "srt").lower()
     ff_sub_codec = "subrip" if sc == "srt" else "ass"
     cmd = ["ffmpeg", "-y", "-v", "error", "-fflags", "+genpts"] + list(video_input_args)
     for sub_path, _title, _is_def in tracks:

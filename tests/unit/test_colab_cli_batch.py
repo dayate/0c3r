@@ -836,12 +836,12 @@ def test_colab_batch_parser_softsub_and_hardsub_flags():
     p = colab_batch.build_parser()
     a_def = p.parse_args(["run", "--dry-run"])
     assert a_def.hardsub is False
-    assert a_def.softsub_codec == "ass"
+    assert a_def.softsub_codec == "srt"
     assert a_def.hardsub_source == "ocr"
     assert a_def.per_episode_mkv is False
 
-    a_hs = p.parse_args(["run", "--hardsub", "--softsub-codec", "srt", "--hardsub-source", "asr", "--per-episode-mkv", "--dry-run"])
+    a_hs = p.parse_args(["run", "--hardsub", "--softsub-codec", "ass", "--hardsub-source", "asr", "--per-episode-mkv", "--dry-run"])
     assert a_hs.hardsub is True
-    assert a_hs.softsub_codec == "srt"
+    assert a_hs.softsub_codec == "ass"
     assert a_hs.hardsub_source == "asr"
     assert a_hs.per_episode_mkv is True

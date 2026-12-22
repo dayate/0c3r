@@ -364,7 +364,7 @@ def render_softsub_episode(vid_path, i=None, total=None, bar=None):
     # Clean ASS bottom 9% (no \an8\pos) so mobile players (MX/Nova/VLC) render comfortably below Mandarin
     font_size = max(24, round(vw * 0.048))
     margin_v = int(vh * 0.09)
-    sub_codec = str(globals().get("SOFTSUB_CODEC", "ass") or "ass").lower()
+    sub_codec = str(globals().get("SOFTSUB_CODEC", "srt") or "srt").lower()
 
     os.makedirs(PER_EP_DIR, exist_ok=True)
     ass_ocr = os.path.join(PER_EP_DIR, f"{stem}_id.ass")

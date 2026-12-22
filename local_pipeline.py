@@ -1952,7 +1952,7 @@ def merge_outputs(limit=0):
     log.info("merge SRT: %d episode, %d baris, durasi %.1f menit", len(jsons), len(merged), offset / 60)
 
 
-def merge_softsub_mkv(limit=0, font_name="Noto Sans"):
+def merge_softsub_mkv(limit=0, font_name="Noto Sans", sub_codec="srt"):
     vids = list_episode_videos(INPUT_DIR, limit or None)
     if not vids:
         return None
@@ -1999,25 +1999,40 @@ def merge_softsub_mkv(limit=0, font_name="Noto Sans"):
                     ns_seg["end"] = round(offset + float(s.get("end", 0.0)), 3)
                     bucket.append(ns_seg)
         offset += dur
-    _, vw, vh = probe(concat_vids[0])
-    vw, vh = (vw or 1080), (vh or 1920)
-    font_size = max(24, round(vw * 0.048))
-    margin_v = int(vh * 0.09)
+    sc = str(sub_codec or "srt").lower()
+    if sc != "ass":
+        sc = "srt"
     tracks = []
-    for key, title, is_def, segs_list in (
-        ("ocr", "Indonesian (OCR)", True, merged_ocr),
-        ("hybrid", "Indonesian (OCR+ASR)", False, merged_hyb),
-        ("asr", "Indonesian (ASR)", False, merged_asr),
-    ):
-        if not segs_list and key != "ocr":
-            continue
-        ass_p = os.path.join(sub_dir, f"merged_{key}.ass")
-        with open(ass_p, "w", encoding="utf-8") as af:
-            af.write(build_ass_content(
-                segs_list, vw, vh, font_name, font_size, margin_v,
-                sub_pos_mode="bottom", outline=3,
-            ))
-        tracks.append((ass_p, title, is_def))
+    if sc == "srt":
+        for key, title, is_def, segs_list in (
+            ("ocr", "Indonesian (OCR)", True, merged_ocr),
+            ("hybrid", "Indonesian (OCR+ASR)", False, merged_hyb),
+            ("asr", "Indonesian (ASR)", False, merged_asr),
+        ):
+            if not segs_list and key != "ocr":
+                continue
+            srt_p = os.path.join(sub_dir, f"merged_{key}.srt")
+            write_srt(segs_list, srt_p, "text_id")
+            tracks.append((srt_p, title, is_def))
+    else:
+        _, vw, vh = probe(concat_vids[0])
+        vw, vh = (vw or 1080), (vh or 1920)
+        font_size = max(24, round(vw * 0.048))
+        margin_v = int(vh * 0.09)
+        for key, title, is_def, segs_list in (
+            ("ocr", "Indonesian (OCR)", True, merged_ocr),
+            ("hybrid", "Indonesian (OCR+ASR)", False, merged_hyb),
+            ("asr", "Indonesian (ASR)", False, merged_asr),
+        ):
+            if not segs_list and key != "ocr":
+                continue
+            ass_p = os.path.join(sub_dir, f"merged_{key}.ass")
+            with open(ass_p, "w", encoding="utf-8") as af:
+                af.write(build_ass_content(
+                    segs_list, vw, vh, font_name, font_size, margin_v,
+                    sub_pos_mode="bottom", outline=3,
+                ))
+            tracks.append((ass_p, title, is_def))
     ffmeta = os.path.join(sub_dir, "chapters.ffmeta")
     with open(ffmeta, "w", encoding="utf-8") as cf:
         cf.write(build_ffmetadata_chapters(chapters))
@@ -2026,9 +2041,16 @@ def merge_softsub_mkv(limit=0, font_name="Noto Sans"):
         for v in concat_vids:
             f.write("file '" + v.replace("\\", "/").replace("'", "'\\''") + "'\n")
     out_mkv = os.path.join(MERGED_DIR, "merged_all_episodes_id_softsub.mkv")
-    ok, err = mux_softsub_mkv(["-f", "concat", "-safe", "0", "-i", lst], out_mkv, tracks, chapter_meta_path=ffmeta, font_paths=find_noto_sans_fonts())
+    ok, err = mux_softsub_mkv(
+        ["-f", "concat", "-safe", "0", "-i", lst],
+        out_mkv,
+        tracks,
+        chapter_meta_path=ffmeta,
+        font_paths=find_noto_sans_fonts() if sc == "ass" else None,
+        sub_codec=sc,
+    )
     if ok:
-        log.info("merge softsub MKV: %d episode -> %s", len(concat_vids), out_mkv)
+        log.info("merge softsub MKV (%s): %d episode -> %s", sc, len(concat_vids), out_mkv)
         return out_mkv
     log.warning("merge softsub MKV gagal: %s", err[-300:])
     return None

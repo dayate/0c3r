@@ -1075,7 +1075,7 @@ def build_parser():
     p_run.add_argument("--blur-mode", choices=("none", "static", "dynamic"), default="none")
     p_run.add_argument("--720p", dest="output_720p", action="store_true", help="Downscale output ke 720p")
     p_run.add_argument("--hardsub", action="store_true", help="Bakar subtitle ke MP4 hardsub (default: softsub MKV multi-track)")
-    p_run.add_argument("--softsub-codec", choices=("ass", "srt"), default="ass", help="Format track subtitle di dalam MKV softsub: ass (default) atau srt")
+    p_run.add_argument("--softsub-codec", choices=("srt", "ass"), default="srt", help="Format track subtitle di dalam MKV softsub: srt (default) atau ass")
     p_run.add_argument("--hardsub-source", choices=("ocr", "hybrid", "asr"), default="ocr", help="Track sumber untuk mode --hardsub (default: ocr)")
     p_run.add_argument("--per-episode-mkv", action="store_true", help="Simpan juga file MKV softsub per episode")
     p_run.add_argument("--max-episodes", type=int, default=200)

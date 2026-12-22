@@ -1929,8 +1929,9 @@ def test_merge_vid_softsub_mkv_multitrack_chapters_and_audio_norm(tmp_path):
 
     _assert_clean_audio_decode(out_mkv)
 
-    # Verify optional plain SRT codec inside MKV (--softsub-codec srt)
-    ns_srt = dict(ns, SOFTSUB_CODEC="srt", FORCE_MERGE_VID=True)
+    # Verify default omitted SOFTSUB_CODEC produces plain SRT (subrip) inside MKV
+    ns_srt = {k: v for k, v in ns.items() if k != "SOFTSUB_CODEC"}
+    ns_srt["FORCE_MERGE_VID"] = True
     _exec_cell("cell_09_merge_vid.py", ns_srt)
     probe_srt = subprocess.check_output(
         ["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(out_mkv)],

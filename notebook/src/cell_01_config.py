@@ -10,7 +10,7 @@ TRANSLATE_PROVIDER = "auto"  # pilihan: "auto" (gemini -> cloudflare), "gemini",
 TIPROUTER_ENABLED = False
 ENABLE_FUNASR_VERIFY = True
 OUTPUT_FORMAT = "softsub"  # "softsub" (MKV multi-track, cepat) atau "hardsub" (MP4)
-SOFTSUB_CODEC = "ass"      # "ass" (Clean ASS bottom 9%) atau "srt" (plain SRT di MKV)
+SOFTSUB_CODEC = "srt"      # "srt" (plain SRT di MKV, default) atau "ass"
 HARDSUB_SOURCE = "ocr"     # saat OUTPUT_FORMAT="hardsub": "ocr", "hybrid", atau "asr"
 KEEP_PER_EPISODE_MKV = False
 DUANJU_ROOT = "/content/drive/MyDrive/duanju"

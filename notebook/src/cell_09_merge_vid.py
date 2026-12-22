@@ -187,9 +187,9 @@ def _merge_softsub_mkv():
     _, vw, vh = probe(concat_paths[0])
     if vw <= 0 or vh <= 0:
         vw, vh = 1080, 1920
-    sub_codec = str(globals().get("SOFTSUB_CODEC", "ass") or "ass").lower()
-    if sub_codec != "srt":
-        sub_codec = "ass"
+    sub_codec = str(globals().get("SOFTSUB_CODEC", "srt") or "srt").lower()
+    if sub_codec != "ass":
+        sub_codec = "srt"
 
     tracks = []
     if sub_codec == "srt":

@@ -41,7 +41,7 @@ defaults:
   ocr_resize_filter: lanczos
   parallel_ocr_whisper: false
   output_format: softsub
-  softsub_codec: ass
+  softsub_codec: srt
   hardsub_source: ocr
   keep_per_episode_mkv: false
 
