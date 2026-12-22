@@ -46,6 +46,10 @@ from shared.multisub import (
     merge_consecutive_duplicate_id, build_ass_content,
     can_drop_source_zh, is_latin_ocr_noise, detect_batch_alignment_shift,
 )
+from shared.media import (
+    uniform_audio_args, probe_streams, stream_sig,
+    pick_merge_target_sig, normalize_video_for_merge,
+)
 INPUT_DIR = os.path.join(BASE_DIR, "input")
 OUTPUT_DIR = os.path.join(BASE_DIR, "output")
 PER_EP_DIR = os.path.join(OUTPUT_DIR, "per_episode")
@@ -1758,7 +1762,7 @@ def render_hardsub(vid_path, srt_path, out_mp4, segs, vw, vh, blur_mode=None,
             fc = f"{blur_prefix};{bg_label}{sub}[v]"
             vmap = "[v]"
         cmd = ["ffmpeg", "-y", "-v", "error", "-i", vid_path, "-filter_complex", fc,
-               "-map", vmap, "-map", "0:a?", "-c:a", "copy"]
+               "-map", vmap, "-map", "0:a?"] + uniform_audio_args()
     else:
         if blur_mode != "none":
             if band:
@@ -1767,7 +1771,7 @@ def render_hardsub(vid_path, srt_path, out_mp4, segs, vw, vh, blur_mode=None,
                 log.info("[blur] tidak ada bbox teks, blur dilewati")
         vf = f"{sub},scale={out_size[0]}:{out_size[1]}" if out_size else sub
         cmd = ["ffmpeg", "-y", "-v", "error", "-i", vid_path, "-vf", vf, "-map", "0:v:0",
-               "-map", "0:a?", "-c:a", "copy"]
+               "-map", "0:a?"] + uniform_audio_args()
 
     variants = []
     if use_nvenc:
@@ -1952,16 +1956,38 @@ def merge_videos(limit=0):
         vids = vids[:limit]
     if not vids:
         return
-    total_mb = sum(os.path.getsize(v) for v in vids) / 1048576
+    os.makedirs(WORK_DIR, exist_ok=True)
+    os.makedirs(MERGED_DIR, exist_ok=True)
+    concat_vids = vids
+    if len(vids) > 1:
+        ref = stream_sig(probe_streams(vids[0]))
+        if any(stream_sig(probe_streams(v)) != ref for v in vids[1:]):
+            tgt_sig, sig_by_path, _ = pick_merge_target_sig(vids)
+            norm_dir = os.path.join(WORK_DIR, "merge_norm")
+            outliers = [v for v in vids if sig_by_path[v] != tgt_sig]
+            log.info("merge video: normalisasi %d/%d episode ke %s", len(outliers), len(vids), tgt_sig)
+            mapped = []
+            for v in vids:
+                if sig_by_path[v] == tgt_sig:
+                    mapped.append(v)
+                else:
+                    dst = os.path.join(norm_dir, os.path.basename(v))
+                    if not normalize_video_for_merge(v, dst, sig_by_path[v], tgt_sig, crf=CRF):
+                        log.warning("merge video normalisasi gagal: %s", os.path.basename(v))
+                        return
+                    mapped.append(dst)
+            concat_vids = mapped
+    total_mb = sum(os.path.getsize(v) for v in concat_vids) / 1048576
     lst = os.path.join(WORK_DIR, "concat.txt")
     with open(lst, "w", encoding="utf-8") as f:
-        for v in vids:
+        for v in concat_vids:
             f.write("file '" + v.replace("\\", "/").replace("'", "'\\''") + "'\n")
     out = os.path.join(MERGED_DIR, "merged_all_episodes_id_hardsub.mp4")
     r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0",
-                        "-i", lst, "-c", "copy", out], capture_output=True, text=True)
+                        "-i", lst, "-c", "copy", "-movflags", "+faststart", out],
+                       capture_output=True, text=True)
     if r.returncode == 0:
-        log.info("merge video: %d episode, %.0f MB -> %s", len(vids), total_mb, out)
+        log.info("merge video: %d episode, %.0f MB -> %s", len(concat_vids), total_mb, out)
     else:
         log.warning("merge video gagal: %s", (r.stderr or "").strip()[-300:])
 

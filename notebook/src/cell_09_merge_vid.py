@@ -9,100 +9,22 @@ MERGE_ALL_VIDEOS = True
 # @include srt_utils.py
 # @include media.py
 
-
-def probe_streams(path):
-    out = subprocess.check_output([
-        "ffprobe", "-v", "error", "-show_entries",
-        "stream=codec_type,codec_name,width,height,r_frame_rate,sample_rate,channels,pix_fmt,profile",
-        "-of", "json", path])
-    return json.loads(out)["streams"]
-
-
-def _stream_sig(streams):
-    v = next((s for s in streams if s.get("codec_type") == "video" or "width" in s), None)
-    a = next((s for s in streams if s.get("codec_type") == "audio" or ("sample_rate" in s and "width" not in s)), None)
-    v_sig = (
-        v.get("codec_name"), v.get("width"), v.get("height"),
-        v.get("pix_fmt"), v.get("r_frame_rate"),
-    ) if v else None
-    a_sig = (
-        a.get("codec_name"), a.get("sample_rate"), a.get("channels"),
-    ) if a else None
-    return (v_sig, a_sig)
+_stream_sig = stream_sig
 
 
 def _pick_majority_sig(paths):
-    counts = {}
-    first_idx = {}
-    sig_by_path = {}
-    streams_by_path = {}
-    for idx, p in enumerate(paths):
-        st = probe_streams(p)
-        sig = _stream_sig(st)
-        streams_by_path[p] = st
-        sig_by_path[p] = sig
-        counts[sig] = counts.get(sig, 0) + 1
-        first_idx.setdefault(sig, idx)
-    maj_sig = max(counts, key=lambda s: (counts[s], -first_idx[s]))
-    return maj_sig, sig_by_path, streams_by_path
+    return pick_merge_target_sig(paths, probe_fn=probe_streams)
 
 
 def _normalize_outlier_video(src_path, dst_path, src_sig, target_sig):
-    v_src, a_src = src_sig
-    v_tgt, a_tgt = target_sig
-    if not v_tgt:
-        return False
-    os.makedirs(os.path.dirname(os.path.abspath(dst_path)), exist_ok=True)
-    t_codec, tw, th, tpix, tfps = v_tgt
-    s_w, s_h = (v_src[1], v_src[2]) if v_src else (None, None)
-    vf_parts = []
-    if (s_w, s_h) != (tw, th) and tw and th:
-        vf_parts.append(
-            f"scale={tw}:{th}:force_original_aspect_ratio=decrease,"
-            f"pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2"
-        )
-    if tfps:
-        vf_parts.append(f"fps={tfps}")
-    if tpix:
-        vf_parts.append(f"format={tpix}")
-    cmd_base = ["ffmpeg", "-y", "-v", "error", "-i", src_path]
-    if vf_parts:
-        cmd_base += ["-vf", ",".join(vf_parts)]
-
-    if a_tgt:
-        if a_src == a_tgt:
-            aud_flags = ["-c:a", "copy"]
-        else:
-            aud_flags = ["-c:a", a_tgt[0] or "aac", "-ar", str(a_tgt[1] or 44100),
-                         "-ac", str(a_tgt[2] or 2), "-b:a", "64k"]
-    else:
-        aud_flags = ["-an"]
-
-    _crf = str(globals().get("CRF", 26))
-    use_nvenc = has_nvenc()
-    variants = []
-    if t_codec == "hevc":
-        if use_nvenc:
-            variants.append(["-c:v", "hevc_nvenc", "-preset", "p5", "-rc", "vbr",
-                             "-cq", "32", "-b:v", "0", "-maxrate", "2500k", "-bufsize", "5000k"])
-        variants.append(["-c:v", "libx265", "-preset", "fast", "-crf", "28"])
-        variants.append(["-c:v", "libx264", "-preset", "veryfast", "-crf", _crf])
-    else:
-        if use_nvenc:
-            variants.append(["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr",
-                             "-cq", "26", "-b:v", "0", "-maxrate", "2500k", "-bufsize", "5000k"])
-        variants.append(["-c:v", "libx264", "-preset", "veryfast", "-crf", _crf])
-
-    for vflags in variants:
-        r = subprocess.run(cmd_base + vflags + aud_flags + ["-movflags", "+faststart", dst_path])
-        if r.returncode == 0 and os.path.exists(dst_path) and os.path.getsize(dst_path) > 0:
-            return True
-        if os.path.exists(dst_path):
-            try:
-                os.remove(dst_path)
-            except OSError:
-                pass
-    return False
+    return normalize_video_for_merge(
+        src_path,
+        dst_path,
+        src_sig,
+        target_sig,
+        crf=globals().get("CRF", 26),
+        audio_bitrate=str(globals().get("AUDIO_BITRATE", "96k") or "96k"),
+    )
 
 
 def seragam(paths):
@@ -151,6 +73,8 @@ if MERGE_ALL_VIDEOS:
             list_path = os.path.join(WORK_DIR, "hardsub_concat.txt")
             _write_concat_list(list_path, hard_vids)
             concat_done = False
+            mapped_paths = []
+            norm_ok = False
             if seragam(hard_vids):
                 print(f"[merge] concat copy {len(hard_vids)} episode (seragam)...", flush=True)
                 _rc_c = subprocess.run([
@@ -165,8 +89,7 @@ if MERGE_ALL_VIDEOS:
                 maj_sig, sig_by_path, _ = _pick_majority_sig(hard_vids)
                 outliers = [p for p in hard_vids if sig_by_path[p] != maj_sig]
                 norm_dir = os.path.join(WORK_DIR, "merge_norm")
-                mapped_paths = []
-                norm_ok = bool(outliers) and len(outliers) < len(hard_vids)
+                norm_ok = bool(outliers)
                 if norm_ok:
                     _nmsg = f"[merge] normalisasi {len(outliers)} outlier agar cocok mayoritas ({maj_sig[0]})"
                     dlog(_nmsg)
@@ -191,11 +114,18 @@ if MERGE_ALL_VIDEOS:
                                    and os.path.getsize(out_merged_mp4) > 0)
             if not concat_done:
                 print(f"[merge] fallback re-encode penuh ({len(hard_vids)} episode)...", flush=True)
-                _write_concat_list(list_path, hard_vids)
+                fallback_paths = mapped_paths if (norm_ok and mapped_paths) else hard_vids
+                _write_concat_list(list_path, fallback_paths)
                 _crf = str(globals().get("CRF", 26))
                 _codec = str(globals().get("VIDEO_CODEC", "hevc")).lower()
-                _aud_sigs = {sig_by_path[p][1] for p in hard_vids if sig_by_path[p][1] is not None}
-                _aud_flags = ["-c:a", "copy"] if len(_aud_sigs) <= 1 else ["-c:a", "aac", "-b:a", "64k"]
+                if norm_ok and mapped_paths:
+                    _aud_flags = ["-c:a", "copy"] if maj_sig[1] else ["-an"]
+                else:
+                    _aud_sigs = {sig_by_path[p][1] for p in hard_vids}
+                    if len(_aud_sigs) <= 1:
+                        _aud_flags = ["-c:a", "copy"] if any(_aud_sigs) else ["-an"]
+                    else:
+                        _aud_flags = uniform_audio_args(bitrate=str(globals().get("AUDIO_BITRATE", "96k") or "96k"))
                 _base = ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", list_path]
                 _done = False
                 if has_nvenc():

@@ -120,3 +120,179 @@ def scratch_dir(*parts):
         except OSError:
             continue
     return work_base
+
+
+def uniform_audio_args(bitrate="96k", sample_rate=44100, channels=2):
+    """Return canonical AAC-LC ffmpeg arguments so merged episodes share one AudioSpecificConfig."""
+    return [
+        "-c:a", "aac",
+        "-profile:a", "aac_low",
+        "-ar", str(sample_rate or 44100),
+        "-ac", str(channels or 2),
+        "-b:a", str(bitrate or "96k"),
+    ]
+
+
+def probe_streams(path):
+    """Probe video/audio stream metadata needed for concat uniformity checks."""
+    out = subprocess.check_output([
+        "ffprobe", "-v", "error", "-show_entries",
+        "stream=codec_type,codec_name,width,height,r_frame_rate,sample_rate,channels,pix_fmt,profile",
+        "-of", "json", path])
+    return json.loads(out)["streams"]
+
+
+def stream_sig(streams):
+    """Build comparable (video_sig, audio_sig) tuple; keeps audio profile and ignores video profile."""
+    v = next((s for s in streams if s.get("codec_type") == "video" or "width" in s), None)
+    a = next((s for s in streams if s.get("codec_type") == "audio" or ("sample_rate" in s and "width" not in s)), None)
+    v_sig = (
+        v.get("codec_name"), v.get("width"), v.get("height"),
+        v.get("pix_fmt"), v.get("r_frame_rate"),
+    ) if v else None
+    a_sig = (
+        a.get("codec_name"), a.get("profile"), a.get("sample_rate"), a.get("channels"),
+    ) if a else None
+    return (v_sig, a_sig)
+
+
+def pick_merge_target_sig(paths, probe_fn=None):
+    """Pick target (video_sig, audio_sig) for merging; forces canonical AAC-LC when audio differs."""
+    _probe = probe_fn or probe_streams
+    sig_by_path = {}
+    streams_by_path = {}
+    v_counts, v_first = {}, {}
+    sr_ch_counts, sr_ch_first = {}, {}
+
+    for idx, p in enumerate(paths):
+        st = _probe(p)
+        sig = stream_sig(st)
+        streams_by_path[p] = st
+        sig_by_path[p] = sig
+        v_sig, a_sig = sig
+        v_counts[v_sig] = v_counts.get(v_sig, 0) + 1
+        v_first.setdefault(v_sig, idx)
+        if a_sig is not None:
+            key = (a_sig[2], a_sig[3])
+            sr_ch_counts[key] = sr_ch_counts.get(key, 0) + 1
+            sr_ch_first.setdefault(key, idx)
+
+    non_none_v = [vs for vs in v_counts if vs is not None]
+    v_candidates = non_none_v or list(v_counts.keys())
+    v_tgt = max(v_candidates, key=lambda s: (v_counts[s], -v_first[s])) if v_candidates else None
+
+    aud_sigs = {sig_by_path[p][1] for p in paths}
+    if len(aud_sigs) <= 1:
+        a_tgt = next(iter(aud_sigs)) if aud_sigs else None
+    else:
+        if sr_ch_counts:
+            tgt_sr, tgt_ch = max(sr_ch_counts, key=lambda k: (sr_ch_counts[k], -sr_ch_first[k]))
+        else:
+            tgt_sr, tgt_ch = "44100", 2
+        a_tgt = ("aac", "LC", tgt_sr or "44100", tgt_ch or 2)
+
+    return (v_tgt, a_tgt), sig_by_path, streams_by_path
+
+
+def normalize_video_for_merge(src_path, dst_path, src_sig, target_sig,
+                              crf=26, audio_bitrate="96k", use_nvenc=None):
+    """Normalize a single clip to target_sig; uses fast -c:v copy when only audio differs."""
+    v_src, a_src = src_sig
+    v_tgt, a_tgt = target_sig
+    if not v_tgt:
+        return False
+    os.makedirs(os.path.dirname(os.path.abspath(dst_path)), exist_ok=True)
+
+    if a_tgt is None:
+        in_extra = []
+        map_aud = []
+        aud_flags = ["-an"]
+        extra_tail = []
+    elif a_src is None:
+        sr = str(a_tgt[2] or 44100)
+        ch = int(a_tgt[3] or 2)
+        cl = "mono" if ch == 1 else "stereo"
+        in_extra = ["-f", "lavfi", "-i", f"anullsrc=r={sr}:cl={cl}"]
+        map_aud = ["-map", "1:a:0"]
+        aud_flags = uniform_audio_args(bitrate=audio_bitrate, sample_rate=sr, channels=ch)
+        extra_tail = ["-shortest"]
+    elif a_src == a_tgt:
+        in_extra = []
+        map_aud = ["-map", "0:a:0"]
+        aud_flags = ["-c:a", "copy"]
+        extra_tail = []
+    else:
+        sr = str(a_tgt[2] or 44100)
+        ch = int(a_tgt[3] or 2)
+        in_extra = []
+        map_aud = ["-map", "0:a:0"]
+        aud_flags = uniform_audio_args(bitrate=audio_bitrate, sample_rate=sr, channels=ch)
+        extra_tail = []
+
+    if v_src == v_tgt:
+        cmd = (
+            ["ffmpeg", "-y", "-v", "error", "-i", src_path]
+            + in_extra
+            + ["-map", "0:v:0"]
+            + map_aud
+            + ["-c:v", "copy"]
+            + aud_flags
+            + extra_tail
+            + ["-movflags", "+faststart", dst_path]
+        )
+        r = subprocess.run(cmd)
+        if r.returncode == 0 and os.path.exists(dst_path) and os.path.getsize(dst_path) > 0:
+            return True
+        if os.path.exists(dst_path):
+            try:
+                os.remove(dst_path)
+            except OSError:
+                pass
+        return False
+
+    t_codec, tw, th, tpix, tfps = v_tgt
+    s_w, s_h = (v_src[1], v_src[2]) if v_src else (None, None)
+    vf_parts = []
+    if (s_w, s_h) != (tw, th) and tw and th:
+        vf_parts.append(
+            f"scale={tw}:{th}:force_original_aspect_ratio=decrease,"
+            f"pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2"
+        )
+    if tfps:
+        vf_parts.append(f"fps={tfps}")
+    if tpix:
+        vf_parts.append(f"format={tpix}")
+    cmd_base = (
+        ["ffmpeg", "-y", "-v", "error", "-i", src_path]
+        + in_extra
+        + ["-map", "0:v:0"]
+        + map_aud
+    )
+    if vf_parts:
+        cmd_base += ["-vf", ",".join(vf_parts)]
+
+    _crf = str(crf)
+    _use_nvenc = has_nvenc() if use_nvenc is None else bool(use_nvenc)
+    variants = []
+    if t_codec == "hevc":
+        if _use_nvenc:
+            variants.append(["-c:v", "hevc_nvenc", "-preset", "p5", "-rc", "vbr",
+                             "-cq", "32", "-b:v", "0", "-maxrate", "2500k", "-bufsize", "5000k"])
+        variants.append(["-c:v", "libx265", "-preset", "fast", "-crf", "28"])
+        variants.append(["-c:v", "libx264", "-preset", "veryfast", "-crf", _crf])
+    else:
+        if _use_nvenc:
+            variants.append(["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr",
+                             "-cq", "26", "-b:v", "0", "-maxrate", "2500k", "-bufsize", "5000k"])
+        variants.append(["-c:v", "libx264", "-preset", "veryfast", "-crf", _crf])
+
+    for vflags in variants:
+        r = subprocess.run(cmd_base + vflags + aud_flags + extra_tail + ["-movflags", "+faststart", dst_path])
+        if r.returncode == 0 and os.path.exists(dst_path) and os.path.getsize(dst_path) > 0:
+            return True
+        if os.path.exists(dst_path):
+            try:
+                os.remove(dst_path)
+            except OSError:
+                pass
+    return False

@@ -225,6 +225,7 @@ def render_hardsub(vid_path, out_mp4, segs, vw, vh, mode=None, bar=None, stem=""
         blur_prefix, bg_label = None, None
     else:
         blur_prefix, bg_label = build_blur(segs, band, vw, vh, mode) if band else (None, None)
+    audio_args = uniform_audio_args(bitrate=str(globals().get("AUDIO_BITRATE", "96k") or "96k"))
     if blur_prefix and bg_label:
         if out_size:
             fc = f"{blur_prefix};{bg_label}{sub}[v];[v]scale={out_size[0]}:{out_size[1]}[vout]"
@@ -232,7 +233,7 @@ def render_hardsub(vid_path, out_mp4, segs, vw, vh, mode=None, bar=None, stem=""
         else:
             fc = f"{blur_prefix};{bg_label}{sub}[v]"
             vmap = "[v]"
-        tail_args = ["-filter_complex", fc, "-map", vmap, "-map", "0:a?", "-c:a", "copy"]
+        tail_args = ["-filter_complex", fc, "-map", vmap, "-map", "0:a?"] + audio_args
     else:
         if mode != "none":
             if band:
@@ -240,7 +241,7 @@ def render_hardsub(vid_path, out_mp4, segs, vw, vh, mode=None, bar=None, stem=""
             else:
                 dlog("  [blur] tidak ada bbox teks, blur dilewati")
         vf = f"{sub},scale={out_size[0]}:{out_size[1]}" if out_size else sub
-        tail_args = ["-vf", vf, "-map", "0:v:0", "-map", "0:a?", "-c:a", "copy"]
+        tail_args = ["-vf", vf, "-map", "0:v:0", "-map", "0:a?"] + audio_args
 
     base_args = ["ffmpeg", "-y", "-v", "error", "-i", src_vid] + tail_args
     hw_args = ["ffmpeg", "-y", "-v", "error", "-hwaccel", "cuda", "-i", src_vid] + tail_args

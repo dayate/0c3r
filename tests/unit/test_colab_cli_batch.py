@@ -388,6 +388,40 @@ def test_merge_vid_seragam_ignores_profile_and_stream_order(tmp_path, monkeypatc
     assert ns["seragam"](["ep1.mp4", "ep2.mp4"]) is True
 
 
+def test_merge_vid_seragam_detects_audio_profile_mismatch_and_targets_lc(tmp_path, monkeypatch):
+    from build_colab_nb import expand_includes
+    with open(os.path.join(SRC, "cell_09_merge_vid.py"), encoding="utf-8") as f:
+        src_text = expand_includes(f.read())
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    ns = {"__name__": "__main__", "HARDSUB_EP_DIR": str(empty_dir), "MAX_EPISODES": 10}
+    exec(compile(src_text, "cell_09_merge_vid.py", "exec"), ns)
+
+    def _mk_ep(aud_profile):
+        return [
+            {"codec_type": "video", "codec_name": "hevc", "width": 1080, "height": 1920,
+             "pix_fmt": "yuv420p", "r_frame_rate": "30/1", "profile": "Main"},
+            {"codec_type": "audio", "codec_name": "aac", "profile": aud_profile,
+             "sample_rate": "44100", "channels": 2},
+        ]
+
+    mixed = {
+        "ep1.mp4": _mk_ep("HE-AACv2"),
+        "ep2.mp4": _mk_ep("HE-AACv2"),
+        "ep3.mp4": _mk_ep("LC"),
+    }
+    monkeypatch.setitem(ns, "probe_streams", lambda p: mixed[p])
+    assert ns["seragam"](["ep1.mp4", "ep2.mp4", "ep3.mp4"]) is False
+    tgt, _sigs, _streams = ns["_pick_majority_sig"](["ep1.mp4", "ep2.mp4", "ep3.mp4"])
+    assert tgt[1] == ("aac", "LC", "44100", 2), tgt
+
+    all_he = {"ep1.mp4": _mk_ep("HE-AACv2"), "ep2.mp4": _mk_ep("HE-AACv2")}
+    monkeypatch.setitem(ns, "probe_streams", lambda p: all_he[p])
+    assert ns["seragam"](["ep1.mp4", "ep2.mp4"]) is True
+    tgt_he, _sigs_he, _streams_he = ns["_pick_majority_sig"](["ep1.mp4", "ep2.mp4"])
+    assert tgt_he[1] == ("aac", "HE-AACv2", "44100", 2), tgt_he
+
+
 def test_linux_remote_list_and_pick_fallback(tmp_path, capsys, monkeypatch):
     rc_conf = tmp_path / "rclone.conf"
     rc_conf.write_text(

@@ -1645,5 +1645,137 @@ def test_render_episode_auto_invalidates_when_id_srt_newer(tmp_path):
     assert len(render_calls) == 1
 
 
+def _make_av_clip(path, size="320x240", fps=24, sample_rate=44100, channels=2, dur=1):
+    cl = "mono" if channels == 1 else "stereo"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "lavfi", "-i", f"testsrc=size={size}:rate={fps}",
+            "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate={sample_rate}",
+            "-af", f"pan={cl}|c0=c0" if channels == 1 else f"anull",
+            "-t", str(dur),
+            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-profile:a", "aac_low",
+            "-ar", str(sample_rate), "-ac", str(channels),
+            "-shortest", str(path),
+        ],
+        check=True,
+    )
+
+
+def _assert_clean_audio_decode(path):
+    r = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(path), "-vn", "-f", "null", "-"],
+        capture_output=True, text=True,
+    )
+    assert r.returncode == 0, r.stderr
+    assert r.stderr.strip() == "", f"audio decode errors: {r.stderr[:500]}"
+
+
+def test_merge_vid_normalizes_mismatched_audio_cleanly(tmp_path):
+    hard_dir = tmp_path / "hard"
+    work_dir = tmp_path / "work"
+    merged_dir = tmp_path / "merged"
+    hard_dir.mkdir()
+    work_dir.mkdir()
+    merged_dir.mkdir()
+
+    v1 = hard_dir / "001_id_hardsub.mp4"
+    v2 = hard_dir / "002_id_hardsub.mp4"
+    v3 = hard_dir / "003_id_hardsub.mp4"
+    _make_av_clip(v1, sample_rate=44100, channels=2)
+    _make_av_clip(v2, sample_rate=48000, channels=1)
+    _make_av_clip(v3, sample_rate=44100, channels=2)
+
+    m_logs = []
+    ns = {
+        "__name__": "__main__",
+        "HARDSUB_EP_DIR": str(hard_dir),
+        "WORK_DIR": str(work_dir),
+        "MERGED_DIR": str(merged_dir),
+        "MAX_EPISODES": 10,
+        "dlog": m_logs.append,
+    }
+    _exec_cell("cell_09_merge_vid.py", ns)
+    out_mp4 = merged_dir / "merged_all_episodes_id_hardsub.mp4"
+    assert out_mp4.exists() and out_mp4.stat().st_size > 0
+    assert (work_dir / "merge_norm" / "002_id_hardsub.mp4").exists()
+    assert not (work_dir / "merge_norm" / "001_id_hardsub.mp4").exists()
+    streams = ns["probe_streams"](str(out_mp4))
+    a_out = next(s for s in streams if s.get("codec_type") == "audio")
+    assert (a_out["codec_name"], a_out.get("profile"), a_out["sample_rate"], a_out["channels"]) == (
+        "aac", "LC", "44100", 2
+    ), a_out
+    _assert_clean_audio_decode(out_mp4)
+
+
+def test_render_hardsub_reencodes_audio_to_aac_lc_44100_stereo(tmp_path):
+    src = tmp_path / "src_48k_mono.mp4"
+    out_mp4 = tmp_path / "out_hardsub.mp4"
+    _make_av_clip(src, sample_rate=48000, channels=1)
+
+    ns = {
+        "__name__": "__main__",
+        "MAX_EPISODES": 0,
+        "EPISODES_DIR": str(tmp_path),
+        "PER_EP_DIR": str(tmp_path / "per_ep"),
+        "HARDSUB_EP_DIR": str(tmp_path / "hard"),
+        "WORK_DIR": str(tmp_path / "work"),
+        "LOCAL_DIR": str(tmp_path / "local"),
+        "BLUR_MODE": "none",
+        "BLUR_RADIUS": 14,
+        "BLUR_TIME_PAD": 0.4,
+        "BLUR_PAD_X": 0.02,
+        "BLUR_PAD_Y": 0.02,
+        "ALWAYS_BLUR": True,
+        "OUTPUT_720P": False,
+        "FONT_NAME": "DejaVu Sans",
+        "CRF": 26,
+        "VIDEO_CODEC": "h264",
+        "PROGRESS_PCT": 100,
+    }
+    _exec_cell("cell_01b_validate.py", ns)
+    _exec_cell("cell_07_render.py", ns)
+    segs = [{"start": 0.1, "end": 0.9, "text_zh": "你好", "text_id": "Halo", "bbox": [0.2, 0.7, 0.8, 0.8]}]
+    ns["render_hardsub"](str(src), str(out_mp4), segs, 320, 240, mode="none", use_nvenc=False)
+    assert out_mp4.exists() and out_mp4.stat().st_size > 0
+    _exec_cell("cell_09_merge_vid.py", ns)
+    streams = ns["probe_streams"](str(out_mp4))
+    a_out = next(s for s in streams if s.get("codec_type") == "audio")
+    assert (a_out["codec_name"], a_out.get("profile"), a_out["sample_rate"], a_out["channels"]) == (
+        "aac", "LC", "44100", 2
+    ), a_out
+    _assert_clean_audio_decode(out_mp4)
+
+
+def test_local_pipeline_merge_videos_normalizes_mismatched_audio(tmp_path, monkeypatch):
+    import local_pipeline as lp
+
+    hard_dir = tmp_path / "hardsub"
+    work_dir = tmp_path / "work"
+    merged_dir = tmp_path / "merged"
+    hard_dir.mkdir()
+    work_dir.mkdir()
+    merged_dir.mkdir()
+
+    _make_av_clip(hard_dir / "ep1_id_hardsub.mp4", sample_rate=44100, channels=2)
+    _make_av_clip(hard_dir / "ep2_id_hardsub.mp4", sample_rate=48000, channels=1)
+    _make_av_clip(hard_dir / "ep3_id_hardsub.mp4", sample_rate=44100, channels=2)
+
+    monkeypatch.setattr(lp, "HARDSUB_DIR", str(hard_dir))
+    monkeypatch.setattr(lp, "WORK_DIR", str(work_dir))
+    monkeypatch.setattr(lp, "MERGED_DIR", str(merged_dir))
+    lp.merge_videos()
+
+    out_mp4 = merged_dir / "merged_all_episodes_id_hardsub.mp4"
+    assert out_mp4.exists() and out_mp4.stat().st_size > 0
+    streams = lp.probe_streams(str(out_mp4))
+    a_out = next(s for s in streams if s.get("codec_type") == "audio")
+    assert (a_out["codec_name"], a_out.get("profile"), a_out["sample_rate"], a_out["channels"]) == (
+        "aac", "LC", "44100", 2
+    ), a_out
+    _assert_clean_audio_decode(out_mp4)
+
+
 
 
