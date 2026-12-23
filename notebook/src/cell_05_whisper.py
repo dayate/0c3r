@@ -665,45 +665,89 @@ elif globals().get("ENABLE_FUNASR_VERIFY", False):
             print(_msg, flush=True)
 
         if _funasr_ready:
-            _fa_bar = tqdm(_fa_pending, desc="[funasr]", total=len(_fa_pending), mininterval=1.0)
-            for vid_path, stem, ep_json, payload in _fa_bar:
-                dur = float(payload.get("duration") or probe(vid_path)[0])
-                segs_ocr = (
-                    [dict(s) for s in payload["segments_ocr"]]
-                    if isinstance(payload.get("segments_ocr"), list)
-                    else [dict(s) for s in payload.get("segments", []) if s.get("source") != "funasr-gap"]
-                )
+            import concurrent.futures as _cf
+            _audio_dir = scratch_dir("audio") if callable(globals().get("scratch_dir")) else None
+            _ext_wav = globals().get("_extract_wav_16k")
+            _use_prefetch = bool(_audio_dir and callable(_ext_wav) and len(_fa_pending) >= 2)
+
+            def _prefetch_one(vp_raw, st_name):
                 try:
-                    asr_segs = transcribe_episode_funasr_full(
-                        resolve_video_path(vid_path),
-                        dur,
-                        drama_context=globals().get("DRAMA_CONTEXT"),
-                        log_fn=dlog,
+                    dst_w = os.path.join(_audio_dir, f"{st_name}_funasr.wav")
+                    _ext_wav(resolve_video_path(vp_raw), dst_w)
+                    return dst_w
+                except Exception:
+                    return None
+
+            _wav_ex = _cf.ThreadPoolExecutor(max_workers=2) if _use_prefetch else None
+            _wav_futs = {}
+            try:
+                if _wav_ex is not None:
+                    for _k in range(min(2, len(_fa_pending))):
+                        _wav_futs[_k] = _wav_ex.submit(_prefetch_one, _fa_pending[_k][0], _fa_pending[_k][1])
+                _fa_bar = tqdm(_fa_pending, desc="[funasr]", total=len(_fa_pending), mininterval=1.0)
+                for _idx_fa, (vid_path, stem, ep_json, payload) in enumerate(_fa_bar):
+                    if _wav_ex is not None and (_idx_fa + 2) < len(_fa_pending):
+                        _n_k = _idx_fa + 2
+                        _wav_futs[_n_k] = _wav_ex.submit(_prefetch_one, _fa_pending[_n_k][0], _fa_pending[_n_k][1])
+                    _prefetched_wav = None
+                    _pf_fut = _wav_futs.pop(_idx_fa, None)
+                    if _pf_fut is not None:
+                        _prefetched_wav = _pf_fut.result()
+
+                    dur = float(payload.get("duration") or probe(vid_path)[0])
+                    segs_ocr = (
+                        [dict(s) for s in payload["segments_ocr"]]
+                        if isinstance(payload.get("segments_ocr"), list)
+                        else [dict(s) for s in payload.get("segments", []) if s.get("source") != "funasr-gap"]
                     )
-                    hyb_segs, _fastats = verify_episode_funasr_with_asr(
-                        segs_ocr,
-                        dur,
-                        asr_segs,
-                        strict_gaps=True,
-                        log_fn=dlog,
-                    )
-                except Exception as _ep_err:
-                    _wmsg = f"[funasr] {stem}: gagal ({_ep_err}), lanjut OCR apa adanya"
-                    dlog(_wmsg)
-                    print(_wmsg, flush=True)
-                    _n_fa_skip += 1
-                    continue
-                payload["segments_ocr"] = segs_ocr
-                payload["segments_hybrid"] = hyb_segs
-                payload["segments_asr"] = asr_segs
-                payload["segments"] = segs_ocr
-                payload["funasr_applied"] = True
-                payload["funasr_version"] = _fa_ver
-                write_json_atomic(ep_json, payload)
-                write_srt(segs_ocr, os.path.join(PER_EP_DIR, f"{stem}_zh.srt"), "text_zh")
-                _tot_ver += int((_fastats or {}).get("verified", 0))
-                _tot_gap += int((_fastats or {}).get("filled_gaps", 0))
-                _n_fa_proc += 1
+                    try:
+                        asr_segs = transcribe_episode_funasr_full(
+                            resolve_video_path(vid_path),
+                            dur,
+                            drama_context=globals().get("DRAMA_CONTEXT"),
+                            wav_dir=_audio_dir if _use_prefetch else None,
+                            log_fn=dlog,
+                        )
+                        hyb_segs, _fastats = verify_episode_funasr_with_asr(
+                            segs_ocr,
+                            dur,
+                            asr_segs,
+                            strict_gaps=True,
+                            log_fn=dlog,
+                        )
+                    except Exception as _ep_err:
+                        _wmsg = f"[funasr] {stem}: gagal ({_ep_err}), lanjut OCR apa adanya"
+                        dlog(_wmsg)
+                        print(_wmsg, flush=True)
+                        _n_fa_skip += 1
+                        continue
+                    finally:
+                        if _prefetched_wav and os.path.exists(_prefetched_wav):
+                            try:
+                                os.remove(_prefetched_wav)
+                            except OSError:
+                                pass
+                    payload["segments_ocr"] = segs_ocr
+                    payload["segments_hybrid"] = hyb_segs
+                    payload["segments_asr"] = asr_segs
+                    payload["segments"] = segs_ocr
+                    payload["funasr_applied"] = True
+                    payload["funasr_version"] = _fa_ver
+                    write_json_atomic(ep_json, payload)
+                    write_srt(segs_ocr, os.path.join(PER_EP_DIR, f"{stem}_zh.srt"), "text_zh")
+                    _tot_ver += int((_fastats or {}).get("verified", 0))
+                    _tot_gap += int((_fastats or {}).get("filled_gaps", 0))
+                    _n_fa_proc += 1
+            finally:
+                if _wav_ex is not None:
+                    _wav_ex.shutdown(wait=True)
+                    for _rem_fut in _wav_futs.values():
+                        try:
+                            _rp = _rem_fut.result()
+                            if _rp and os.path.exists(_rp):
+                                os.remove(_rp)
+                        except Exception:
+                            pass
             _dt_fa = time.time() - _t_fa0
             if isinstance(globals().get("STAGE_TIMES"), dict):
                 STAGE_TIMES["whisper"] = float(STAGE_TIMES.get("whisper", 0.0)) + _dt_fa

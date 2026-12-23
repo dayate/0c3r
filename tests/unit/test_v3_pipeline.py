@@ -2281,5 +2281,76 @@ def test_render_softsub_skips_unused_ass_in_srt_mode_and_preserves_mtime_in_ass_
     assert ass_p.stat().st_mtime_ns == mt1
 
 
+def test_funasr_wav_prefetch_runs_and_cleans_up(tmp_path):
+    from shared.funasr_verify import FUNASR_VERSION
+
+    ep_dir = tmp_path / "eps"
+    per_ep = tmp_path / "per_ep"
+    audio_dir = tmp_path / "audio"
+    for d in (ep_dir, per_ep, audio_dir):
+        d.mkdir()
+    vids = []
+    for idx in (1, 2):
+        vp = ep_dir / f"{idx:03d}.mp4"
+        vp.write_bytes(b"mp4")
+        vids.append(str(vp))
+        (per_ep / f"{idx:03d}_ocr.json").write_text(
+            json.dumps({
+                "duration": 2.0,
+                "segments": [{"start": 0.1, "end": 1.0, "text_zh": "你好"}],
+            }),
+            encoding="utf-8",
+        )
+
+    extracted = []
+    seen_prefetched = []
+
+    def _fake_extract(src_p, dst_w):
+        extracted.append(os.path.basename(dst_w))
+        Path(dst_w).write_bytes(b"RIFF0000WAVE")
+        return dst_w
+
+    def _fake_transcribe(vid_p, dur=0.0, drama_context=None, wav_dir=None, log_fn=None):
+        stem = os.path.splitext(os.path.basename(vid_p))[0]
+        assert wav_dir == str(audio_dir)
+        expected = Path(wav_dir) / f"{stem}_funasr.wav"
+        seen_prefetched.append(expected.exists())
+        return [{"start": 0.1, "end": 1.0, "text_zh": "你好"}]
+
+    import time as _time
+    ns_fa = {
+        "__name__": "__main__",
+        "os": os,
+        "json": json,
+        "time": _time,
+        "tqdm": lambda it, **_kw: it,
+        "dlog": lambda _m: None,
+        "probe": lambda _p: (2.0, 360, 640),
+        "resolve_video_path": lambda p: p,
+        "write_json_atomic": lambda p, data: Path(p).write_text(json.dumps(data), encoding="utf-8"),
+        "write_srt": lambda segs, p, key: Path(p).write_text("", encoding="utf-8"),
+        "EPISODES_DIR": str(ep_dir),
+        "PER_EP_DIR": str(per_ep),
+        "MAX_EPISODES": 10,
+        "WHISPER_ENABLED": False,
+        "ENABLE_FUNASR_VERIFY": True,
+        "FUNASR_VERSION": FUNASR_VERSION,
+        "STAGE_TIMES": {},
+        "videos": vids,
+        "scratch_dir": lambda name: str(audio_dir) if name == "audio" else str(tmp_path / name),
+        "_get_funasr_model": lambda: object(),
+        "_extract_wav_16k": _fake_extract,
+        "transcribe_episode_funasr_full": _fake_transcribe,
+        "verify_episode_funasr_with_asr": lambda s_ocr, d, a_s, **kw: (list(s_ocr), {"verified": 1, "filled_gaps": 0}),
+    }
+    raw_src = Path(ROOT, "notebook", "src", "cell_05_whisper.py").read_text(encoding="utf-8")
+    marker = 'elif globals().get("ENABLE_FUNASR_VERIFY", False):'
+    snippet = "if False:\n    pass\n" + raw_src[raw_src.index(marker):]
+    exec(compile(snippet, "cell_05_whisper_funasr_branch", "exec"), ns_fa)
+    assert sorted(extracted) == ["001_funasr.wav", "002_funasr.wav"]
+    assert seen_prefetched == [True, True]
+    assert list(audio_dir.glob("*.wav")) == []
+
+
 
 

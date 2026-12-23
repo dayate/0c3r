@@ -52,12 +52,19 @@ def _file_md5(path):
 class GDriveClient:
     """Thread-safe Google Drive API v3 client using OAuth2 refresh token."""
 
-    def __init__(self, client_id, client_secret, refresh_token, session=None, max_workers=4):
+    def __init__(self, client_id, client_secret, refresh_token, session=None, max_workers=6):
         self.client_id = client_id
         self.client_secret = client_secret
         self.refresh_token = refresh_token
-        self.max_workers = max(1, int(max_workers or 4))
-        self._session = session or requests.Session()
+        self.max_workers = max(1, int(max_workers or 6))
+        if session is not None:
+            self._session = session
+        else:
+            sess = requests.Session()
+            adapter = requests.adapters.HTTPAdapter(pool_connections=16, pool_maxsize=16)
+            sess.mount("https://", adapter)
+            sess.mount("http://", adapter)
+            self._session = sess
         self._lock = threading.Lock()
         self._access_token = None
         self._token_expiry = 0.0
@@ -116,7 +123,11 @@ class GDriveClient:
                 refreshed_401 = True
                 self._get_token(force=True)
                 continue
-            if resp.status_code in _RETRYABLE_STATUS and attempt < retries:
+            is_rate_limit_403 = (
+                resp.status_code == 403
+                and "ratelimitexceeded" in (getattr(resp, "text", "") or "").lower()
+            )
+            if (resp.status_code in _RETRYABLE_STATUS or is_rate_limit_403) and attempt < retries:
                 time.sleep(min(8, 2 ** attempt))
                 continue
             return resp
@@ -244,7 +255,7 @@ class GDriveClient:
 
     def download_tree(self, folder_id, local_dir, skip_dirs=None):
         os.makedirs(local_dir, exist_ok=True)
-        skip_set = set(skip_dirs or ())
+        skip_set = set(skip_dirs or ()) | {"__pycache__", "chunks"}
         tasks = []
 
         def _walk(fid, cur_dir):
@@ -382,7 +393,7 @@ class GDriveClient:
     def upload_tree(self, local_dir, parent_id, skip_dirs=None, skip_suffixes=(".tmp", ".part", ".wav", ".pyc")):
         if not os.path.isdir(local_dir):
             return 0
-        skip_dir_set = set(skip_dirs or ()) | {"__pycache__"}
+        skip_dir_set = set(skip_dirs or ()) | {"__pycache__", "chunks"}
         skip_suf = tuple(s.lower() for s in (skip_suffixes or ()))
         small_tasks = []
         large_tasks = []

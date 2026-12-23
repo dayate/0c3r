@@ -952,3 +952,66 @@ def test_drive_push_checkpoint_skips_noop_and_log_only_changes(tmp_path):
     (out_dir / "per_episode" / "001_id.srt").write_text("1\n00:00:00,000 --> 00:00:01,000\nHalo\n", encoding="utf-8")
     colab_cli_runner._drive_push_series_state(fc, "base", state_rec, str(local_root), checkpoint=True)
     assert len(fc.uploaded) == 2
+
+
+def test_gdrive_client_pool_skips_chunks_and_retries_403_ratelimit(tmp_path, monkeypatch):
+    from shared import gdrive_api
+
+    gd = gdrive_api.GDriveClient("cid", "csec", "rtok")
+    assert gd.max_workers == 6
+    adapter = gd._session.get_adapter("https://")
+    assert adapter._pool_maxsize >= 16
+
+    # upload_tree skips work/chunks/*.json and _snapshot_local_tree ignores chunks/
+    up_dir = tmp_path / "up"
+    (up_dir / "work" / "chunks").mkdir(parents=True)
+    (up_dir / "work" / "chunks" / "001.json").write_text("{}", encoding="utf-8")
+    (up_dir / "per_episode").mkdir(parents=True)
+    (up_dir / "per_episode" / "001_id.srt").write_text("1\n00:00:00,000 --> 00:00:01,000\nhi\n", encoding="utf-8")
+    assert "work/chunks/001.json" not in colab_cli_runner._snapshot_local_tree(str(up_dir), ignore_logs=True)
+
+    uploaded_names = []
+    monkeypatch.setattr(gd, "list_children", lambda fid, folders_only=False: [])
+    monkeypatch.setattr(gd, "ensure_folder", lambda fid, nm: f"{fid}/{nm}")
+    monkeypatch.setattr(gd, "upload_file", lambda lp, fid, rn=None, ex=None: uploaded_names.append(rn) or "id")
+    assert gd.upload_tree(str(up_dir), "root") == 1
+    assert uploaded_names == ["001_id.srt"]
+
+    # download_tree skips 'chunks' folders automatically
+    walked = []
+    def _fake_list(fid, folders_only=False):
+        walked.append(fid)
+        if fid == "root":
+            return [
+                {"id": "c-id", "name": "chunks", "mimeType": gdrive_api.FOLDER_MIME},
+                {"id": "p-id", "name": "per_episode", "mimeType": gdrive_api.FOLDER_MIME},
+            ]
+        return []
+    monkeypatch.setattr(gd, "list_children", _fake_list)
+    gd.download_tree("root", str(tmp_path / "dl"))
+    assert "c-id" not in walked and "p-id" in walked
+
+    # _req retries on HTTP 403 userRateLimitExceeded and succeeds on attempt 2
+    calls = {"n": 0}
+    class _FakeResp:
+        def __init__(self, status_code, text=""):
+            self.status_code = status_code
+            self.text = text
+        def json(self):
+            return {"access_token": "tok", "expires_in": 3600}
+        def raise_for_status(self):
+            pass
+
+    class _FakeSess:
+        def post(self, *a, **kw):
+            return _FakeResp(200)
+        def request(self, *a, **kw):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return _FakeResp(403, '{"error":{"errors":[{"reason":"userRateLimitExceeded"}]}}')
+            return _FakeResp(200, "ok")
+
+    monkeypatch.setattr(gdrive_api.time, "sleep", lambda _s: None)
+    gd_r = gdrive_api.GDriveClient("cid", "csec", "rtok", session=_FakeSess())
+    resp = gd_r._req("GET", "https://example.com")
+    assert resp.status_code == 200 and calls["n"] == 2

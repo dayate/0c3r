@@ -330,7 +330,7 @@ def _snapshot_local_tree(directory, ignore_logs=False):
         return snap
     skip_suffixes = (".tmp", ".part", ".wav", ".pyc")
     for cur, dirs, files in os.walk(directory):
-        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        dirs[:] = [d for d in dirs if not d.startswith(".") and d not in ("__pycache__", "chunks")]
         for fn in files:
             if fn.startswith(".") or fn.lower().endswith(skip_suffixes):
                 continue
