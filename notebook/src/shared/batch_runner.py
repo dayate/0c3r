@@ -175,8 +175,9 @@ def check_series_completeness(ns, require_ocr=True, require_translate=True, requ
             out_fmt = str(ns.get("OUTPUT_FORMAT", "hardsub") or "hardsub").lower()
             keep_ep_mkv = bool(ns.get("KEEP_PER_EPISODE_MKV", False))
             if out_fmt == "softsub" and not keep_ep_mkv:
-                ass_p = os.path.join(per_ep_dir, f"{stem}_id.ass")
-                if not os.path.isfile(ass_p):
+                sub_codec = str(ns.get("SOFTSUB_CODEC", "srt") or "srt").lower()
+                req_sub = os.path.join(per_ep_dir, f"{stem}_id.ass") if sub_codec == "ass" else id_srt
+                if not os.path.isfile(req_sub):
                     missing_render.append(vp)
             elif not find_rendered_episode_path(hardsub_dir, stem, title=_title, index=idx):
                 missing_render.append(vp)

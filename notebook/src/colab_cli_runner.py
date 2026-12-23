@@ -336,7 +336,7 @@ def _snapshot_local_tree(directory, ignore_logs=False):
                 continue
             full_p = os.path.join(cur, fn)
             rel_p = os.path.relpath(full_p, directory).replace("\\", "/")
-            if ignore_logs and rel_p == "work/log-colab.txt":
+            if ignore_logs and os.path.basename(rel_p) == "log-colab.txt":
                 continue
             try:
                 st = os.stat(full_p)

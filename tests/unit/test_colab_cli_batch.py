@@ -938,8 +938,9 @@ def test_drive_push_checkpoint_skips_noop_and_log_only_changes(tmp_path):
         "last_out_snap": colab_cli_runner._snapshot_local_tree(str(out_dir), ignore_logs=True),
     }
 
-    # Log-only change -> checkpoint push skips upload_tree completely
+    # Log-only change (both work/log-colab.txt and root log-colab.txt) -> checkpoint push skips upload_tree
     (out_dir / "work" / "log-colab.txt").write_text("line1\nline2\n", encoding="utf-8")
+    (out_dir / "log-colab.txt").write_text("root log\n", encoding="utf-8")
     colab_cli_runner._drive_push_series_state(fc, "base", state_rec, str(local_root), checkpoint=True)
     assert fc.uploaded == []
 

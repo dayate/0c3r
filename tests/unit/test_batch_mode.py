@@ -553,3 +553,53 @@ def test_run_batch_pipeline_offset_and_suppressed_summary(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "[2/5] Series: S1" in out
     assert "RINGKASAN BATCH MODE" not in out
+
+
+def test_check_series_completeness_softsub_srt_does_not_require_ass(tmp_path):
+    ep_dir = tmp_path / "eps"
+    per_ep = tmp_path / "per_ep"
+    hard_dir = tmp_path / "hard"
+    for d in (ep_dir, per_ep, hard_dir):
+        d.mkdir()
+    for idx in (1, 2):
+        stem = f"{idx:03d}"
+        (ep_dir / f"{stem}.mp4").write_bytes(b"mp4")
+        (per_ep / f"{stem}_ocr.json").write_text(
+            json.dumps({"episode": stem, "segments": [{"start": 0.1, "end": 1.0, "text_zh": "你好", "text_id": "Halo"}]}),
+            encoding="utf-8",
+        )
+        (per_ep / f"{stem}_id.srt").write_text("1\n00:00:00,100 --> 00:00:01,000\nHalo\n", encoding="utf-8")
+
+    # Default SRT mode (explicit or omitted SOFTSUB_CODEC) passes without .ass or .mp4
+    for extra in ({"SOFTSUB_CODEC": "srt"}, {}):
+        ns_srt = {
+            "EPISODES_DIR": str(ep_dir),
+            "PER_EP_DIR": str(per_ep),
+            "HARDSUB_EP_DIR": str(hard_dir),
+            "MAX_EPISODES": 10,
+            "OUTPUT_FORMAT": "softsub",
+            "KEEP_PER_EPISODE_MKV": False,
+            **extra,
+        }
+        comp = check_series_completeness(ns_srt, require_ocr=True, require_translate=True, require_render=True)
+        assert comp["ok"] is True
+        assert comp["missing_render"] == []
+
+    # ASS mode still requires *_id.ass
+    ns_ass = {
+        "EPISODES_DIR": str(ep_dir),
+        "PER_EP_DIR": str(per_ep),
+        "HARDSUB_EP_DIR": str(hard_dir),
+        "MAX_EPISODES": 10,
+        "OUTPUT_FORMAT": "softsub",
+        "SOFTSUB_CODEC": "ass",
+        "KEEP_PER_EPISODE_MKV": False,
+    }
+    comp_ass = check_series_completeness(ns_ass, require_ocr=True, require_translate=True, require_render=True)
+    assert comp_ass["ok"] is False
+    assert len(comp_ass["missing_render"]) == 2
+    for idx in (1, 2):
+        (per_ep / f"{idx:03d}_id.ass").write_text("[Script Info]\n", encoding="utf-8")
+    comp_ass_ok = check_series_completeness(ns_ass, require_ocr=True, require_translate=True, require_render=True)
+    assert comp_ass_ok["ok"] is True
+    assert comp_ass_ok["missing_render"] == []
