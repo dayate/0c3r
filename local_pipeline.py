@@ -1970,11 +1970,15 @@ def merge_softsub_mkv(limit=0, font_name="Noto Sans", sub_codec="srt"):
             tgt_sig = plan["target_sig"]
             sig_by_path = plan["sig_by_path"]
             reenc_vid = plan["reencode_all_video"]
+            _use_nvenc = has_nvenc() if reenc_vid else False
+            _mr_k = plan.get("series_maxrate_k")
             mapped = []
             for idx_p, v in enumerate(vids):
                 dst = os.path.join(norm_dir, f"{idx_p:04d}_{os.path.splitext(os.path.basename(v))[0]}.mkv")
                 if not normalize_video_for_merge(
-                    v, dst, sig_by_path[v], tgt_sig, crf=CRF, copy_video=(not reenc_vid)
+                    v, dst, sig_by_path[v], tgt_sig,
+                    crf=CRF, use_nvenc=_use_nvenc,
+                    copy_video=(not reenc_vid), maxrate_k=_mr_k,
                 ):
                     log.warning("softsub merge normalisasi gagal: %s", os.path.basename(v))
                     return None

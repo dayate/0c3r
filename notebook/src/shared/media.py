@@ -1,3 +1,4 @@
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -137,7 +138,7 @@ def probe_streams(path):
     """Probe video/audio stream metadata needed for concat uniformity checks."""
     out = subprocess.check_output([
         "ffprobe", "-v", "error", "-show_entries",
-        "stream=codec_type,codec_name,width,height,r_frame_rate,time_base,sample_rate,channels,pix_fmt,profile,level,has_b_frames,extradata_size",
+        "stream=codec_type,codec_name,width,height,r_frame_rate,time_base,sample_rate,channels,pix_fmt,profile,level,has_b_frames,extradata_size,bit_rate",
         "-of", "json", path])
     return json.loads(out)["streams"]
 
@@ -171,13 +172,18 @@ def softsub_video_sig(streams):
 def pick_merge_target_sig(paths, probe_fn=None):
     """Pick target (video_sig, audio_sig) for merging; forces canonical AAC-LC when audio differs."""
     _probe = probe_fn or probe_streams
+    if probe_fn is None and len(paths) >= 4:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(paths))) as ex:
+            probed_list = list(ex.map(_probe, paths))
+    else:
+        probed_list = [_probe(p) for p in paths]
+
     sig_by_path = {}
     streams_by_path = {}
     v_counts, v_first = {}, {}
     sr_ch_counts, sr_ch_first = {}, {}
 
-    for idx, p in enumerate(paths):
-        st = _probe(p)
+    for idx, (p, st) in enumerate(zip(paths, probed_list)):
         sig = stream_sig(st)
         streams_by_path[p] = st
         sig_by_path[p] = sig
@@ -210,13 +216,39 @@ def plan_softsub_merge(paths, probe_fn=None):
     """Plan MKV softsub concat normalization without mixing incompatible CodecPrivate headers or MP4 timebases."""
     target_sig, sig_by_path, streams_by_path = pick_merge_target_sig(paths, probe_fn=probe_fn)
     v_mkv_sigs = {p: softsub_video_sig(streams_by_path[p]) for p in paths}
-    v_timebases = {
-        p: next(
-            (s.get("time_base") for s in streams_by_path[p] if s.get("codec_type") == "video" or "width" in s),
+    raw_counts = {}
+    for sig in v_mkv_sigs.values():
+        raw_counts[sig] = raw_counts.get(sig, 0) + 1
+    v_mkv_sig_counts = dict(sorted(raw_counts.items(), key=lambda kv: (-kv[1], str(kv[0]))))
+
+    v_timebases = {}
+    bitrates_k = []
+    for p in paths:
+        v_st = next(
+            (s for s in streams_by_path[p] if s.get("codec_type") == "video" or "width" in s),
             None,
         )
-        for p in paths
-    }
+        v_timebases[p] = v_st.get("time_base") if v_st else None
+        if v_st:
+            br_raw = v_st.get("bit_rate")
+            if br_raw is not None:
+                try:
+                    br_val = int(br_raw) // 1000
+                    if br_val > 0:
+                        bitrates_k.append(br_val)
+                except (TypeError, ValueError):
+                    pass
+
+    t_codec = target_sig[0][0] if (target_sig and target_sig[0]) else "hevc"
+    if bitrates_k:
+        med_k = sorted(bitrates_k)[len(bitrates_k) // 2]
+        if t_codec == "hevc":
+            series_maxrate_k = max(750, min(2200, int(round(med_k * 1.25))))
+        else:
+            series_maxrate_k = max(900, min(2500, int(round(med_k * 1.25))))
+    else:
+        series_maxrate_k = 1400 if t_codec == "hevc" else 1800
+
     reencode_all_video = len(set(v_mkv_sigs.values())) > 1
     aud_sigs = {sig_by_path[p][1] for p in paths}
     v_tbs = {tb for tb in v_timebases.values() if tb}
@@ -227,13 +259,15 @@ def plan_softsub_merge(paths, probe_fn=None):
         "target_sig": target_sig,
         "sig_by_path": sig_by_path,
         "v_mkv_sigs": v_mkv_sigs,
+        "v_mkv_sig_counts": v_mkv_sig_counts,
+        "series_maxrate_k": series_maxrate_k,
         "v_timebases": v_timebases,
     }
 
 
 def normalize_video_for_merge(src_path, dst_path, src_sig, target_sig,
                               crf=26, audio_bitrate="96k", use_nvenc=None,
-                              copy_video=None):
+                              copy_video=None, maxrate_k=None):
     """Normalize a single clip to target_sig; uses fast -c:v copy when only audio/container differs."""
     v_src, a_src = src_sig
     v_tgt, a_tgt = target_sig
@@ -293,43 +327,70 @@ def normalize_video_for_merge(src_path, dst_path, src_sig, target_sig,
         return False
 
     t_codec, tw, th, tpix, tfps = v_tgt
-    s_w, s_h = (v_src[1], v_src[2]) if v_src else (None, None)
+    s_w, s_h, s_pix, s_fps = (
+        (v_src[1], v_src[2], v_src[3], v_src[4])
+        if (v_src and len(v_src) >= 5)
+        else (None, None, None, None)
+    )
     vf_parts = []
     if (s_w, s_h) != (tw, th) and tw and th:
         vf_parts.append(
             f"scale={tw}:{th}:force_original_aspect_ratio=decrease,"
             f"pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2"
         )
-    if tfps:
+    if tfps and s_fps != tfps:
         vf_parts.append(f"fps={tfps}")
-    if tpix:
+    if tpix and s_pix != tpix:
         vf_parts.append(f"format={tpix}")
-    cmd_base = (
-        ["ffmpeg", "-y", "-v", "error", "-i", src_path]
-        + in_extra
-        + ["-map", "0:v:0"]
-        + map_aud
-    )
-    if vf_parts:
-        cmd_base += ["-vf", ",".join(vf_parts)]
 
     _crf = str(crf)
     _use_nvenc = has_nvenc() if use_nvenc is None else bool(use_nvenc)
+    if maxrate_k is not None:
+        try:
+            mr_k = int(maxrate_k)
+        except (TypeError, ValueError):
+            mr_k = 0
+    else:
+        mr_k = 0
+    if mr_k <= 0:
+        mr_k = 1400 if t_codec == "hevc" else 1800
+    buf_k = mr_k * 2
+
+    cuda_pre = ["-hwaccel", "cuda"] + (["-hwaccel_output_format", "cuda"] if not vf_parts else [])
     variants = []
     if t_codec == "hevc":
         if _use_nvenc:
-            variants.append(["-c:v", "hevc_nvenc", "-preset", "p5", "-rc", "vbr",
-                             "-cq", "32", "-b:v", "0", "-maxrate", "2500k", "-bufsize", "5000k"])
-        variants.append(["-c:v", "libx265", "-preset", "fast", "-crf", "28"])
-        variants.append(["-c:v", "libx264", "-preset", "veryfast", "-crf", _crf])
+            nv_flags = ["-c:v", "hevc_nvenc", "-preset", "p4", "-rc", "vbr",
+                        "-cq", "34", "-b:v", "0", "-maxrate", f"{mr_k}k", "-bufsize", f"{buf_k}k"]
+            variants.append((cuda_pre, nv_flags))
+            variants.append(([], nv_flags))
+        variants.append(([], ["-c:v", "libx265", "-preset", "fast", "-crf", "28"]))
+        variants.append(([], ["-c:v", "libx264", "-preset", "veryfast", "-crf", _crf]))
     else:
         if _use_nvenc:
-            variants.append(["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr",
-                             "-cq", "26", "-b:v", "0", "-maxrate", "2500k", "-bufsize", "5000k"])
-        variants.append(["-c:v", "libx264", "-preset", "veryfast", "-crf", _crf])
+            nv_flags = ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr",
+                        "-cq", "28", "-b:v", "0", "-maxrate", f"{mr_k}k", "-bufsize", f"{buf_k}k"]
+            variants.append((cuda_pre, nv_flags))
+            variants.append(([], nv_flags))
+        variants.append(([], ["-c:v", "libx264", "-preset", "veryfast", "-crf", _crf]))
 
-    for vflags in variants:
-        r = subprocess.run(cmd_base + vflags + aud_flags + extra_tail + container_flags + [dst_path])
+    vf_tail = ["-vf", ",".join(vf_parts)] if vf_parts else []
+    for pre_in, vflags in variants:
+        cmd = (
+            ["ffmpeg", "-y", "-v", "error"]
+            + pre_in
+            + ["-i", src_path]
+            + in_extra
+            + ["-map", "0:v:0"]
+            + map_aud
+            + vf_tail
+            + vflags
+            + aud_flags
+            + extra_tail
+            + container_flags
+            + [dst_path]
+        )
+        r = subprocess.run(cmd)
         if r.returncode == 0 and os.path.exists(dst_path) and os.path.getsize(dst_path) > 0:
             return True
         if os.path.exists(dst_path):

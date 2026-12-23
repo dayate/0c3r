@@ -2105,5 +2105,86 @@ def test_merge_vid_softsub_mkv_incompatible_video_uniform_reencode(tmp_path):
     _assert_clean_video_and_monotonic_dts(out_mkv, seek_points=(0.5, 2.5))
 
 
+def test_plan_softsub_merge_sig_counts_and_adaptive_maxrate():
+    from shared import media as sm
+
+    def _make_mock(bitrates, levels=None):
+        data = {}
+        for idx, br in enumerate(bitrates):
+            lv = levels[idx] if levels else 186
+            data[f"ep{idx}.mp4"] = [
+                {"codec_type": "video", "codec_name": "hevc", "width": 1080, "height": 1920,
+                 "pix_fmt": "yuv420p", "r_frame_rate": "25/1", "time_base": "1/12800",
+                 "level": lv, "has_b_frames": 4, "extradata_size": 204, "bit_rate": str(br)},
+                {"codec_type": "audio", "codec_name": "aac", "profile": "LC",
+                 "sample_rate": "44100", "channels": 2},
+            ]
+        return data
+
+    low = _make_mock([500_000, 520_000, 480_000])
+    assert sm.plan_softsub_merge(list(low), probe_fn=lambda p: low[p])["series_maxrate_k"] == 750
+
+    mid = _make_mock([1_200_000, 1_100_000, 1_300_000])
+    assert sm.plan_softsub_merge(list(mid), probe_fn=lambda p: mid[p])["series_maxrate_k"] == 1500
+
+    high = _make_mock([5_000_000, 4_800_000])
+    assert sm.plan_softsub_merge(list(high), probe_fn=lambda p: high[p])["series_maxrate_k"] == 2200
+
+    mixed = _make_mock([600_000, 600_000, 600_000, 600_000], levels=[186, 186, 186, 120])
+    plan = sm.plan_softsub_merge(list(mixed), probe_fn=lambda p: mixed[p])
+    assert plan["reencode_all_video"] is True
+    assert list(plan["v_mkv_sig_counts"].values()) == [3, 1]
+
+
+def test_normalize_video_for_merge_cuda_zero_copy_fallback_and_skip_vf(tmp_path, monkeypatch):
+    from shared import media as sm
+
+    cmds = []
+
+    def _fake_run(cmd, *a, **kw):
+        cmds.append(list(cmd))
+        out_p = cmd[-1]
+        if "-hwaccel" in cmd:
+            return subprocess.CompletedProcess(cmd, 1)
+        Path(out_p).write_bytes(b"ok")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(sm.subprocess, "run", _fake_run)
+
+    # A: matching w, h, pix_fmt, fps -> zero-copy CUDA decode + no -vf, fallback to CPU decode + hevc_nvenc
+    dst_a = tmp_path / "a.mkv"
+    src_sig_a = (("hevc", 1080, 1920, "yuv420p", "25/1"), ("aac", "LC", "44100", 2))
+    tgt_sig_a = (("hevc", 1080, 1920, "yuv420p", "25/1"), ("aac", "LC", "44100", 2))
+    ok_a = sm.normalize_video_for_merge(
+        "src_a.mp4", str(dst_a), src_sig_a, tgt_sig_a,
+        use_nvenc=True, copy_video=False, maxrate_k=900,
+    )
+    assert ok_a is True and len(cmds) == 2
+    c0, c1 = cmds
+    assert c0[c0.index("-hwaccel") + 1] == "cuda"
+    assert c0[c0.index("-hwaccel_output_format") + 1] == "cuda"
+    assert "-vf" not in c0
+    assert c0[c0.index("-preset") + 1] == "p4"
+    assert c0[c0.index("-cq") + 1] == "34"
+    assert c0[c0.index("-maxrate") + 1] == "900k"
+    assert c0[c0.index("-bufsize") + 1] == "1800k"
+    assert "-movflags" not in c0
+    assert "-hwaccel" not in c1 and "hevc_nvenc" in c1
+
+    # B: mismatched resolution + fps -> CPU -vf present, CUDA decode WITHOUT hwaccel_output_format
+    cmds.clear()
+    dst_b = tmp_path / "b.mkv"
+    src_sig_b = (("hevc", 720, 1280, "yuv420p", "30/1"), ("aac", "LC", "44100", 2))
+    ok_b = sm.normalize_video_for_merge(
+        "src_b.mp4", str(dst_b), src_sig_b, tgt_sig_a,
+        use_nvenc=True, copy_video=False, maxrate_k=900,
+    )
+    assert ok_b is True and len(cmds) == 2
+    b0 = cmds[0]
+    assert "-hwaccel" in b0 and "-hwaccel_output_format" not in b0
+    vf_val = b0[b0.index("-vf") + 1]
+    assert "scale=" in vf_val and "fps=25/1" in vf_val
+
+
 
 

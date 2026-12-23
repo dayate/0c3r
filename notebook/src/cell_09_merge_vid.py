@@ -1,4 +1,4 @@
-import concurrent.futures, glob, json, os, re, shutil, subprocess
+import concurrent.futures, glob, json, os, re, shutil, subprocess, time
 
 try:
     from tqdm import tqdm
@@ -117,11 +117,16 @@ def _merge_softsub_mkv():
             maj_sig = plan["target_sig"]
             sig_by_path = plan["sig_by_path"]
             reenc_vid = plan["reencode_all_video"]
+            _use_nvenc = has_nvenc() if reenc_vid else False
+            _mr_k = plan.get("series_maxrate_k")
             n_aud_reenc = sum(1 for p in src_resolved if sig_by_path[p][1] != maj_sig[1])
             if reenc_vid:
+                sig_counts = plan.get("v_mkv_sig_counts") or {}
+                sig_detail = " | ".join(f"{k}={v}ep" for k, v in sig_counts.items())
                 _nmsg = (
-                    f"[merge] softsub video tidak kompatibel -> re-encode seragam "
-                    f"{len(src_resolved)}/{len(src_resolved)} episode ke MKV ({maj_sig})"
+                    f"[merge] softsub video tidak kompatibel ({len(sig_counts)} varian: {sig_detail}) "
+                    f"-> re-encode seragam {len(src_resolved)}/{len(src_resolved)} episode ke MKV "
+                    f"({maj_sig}, maxrate={_mr_k}k, nvenc={'ON' if _use_nvenc else 'OFF'})"
                 )
             else:
                 _nmsg = (
@@ -142,18 +147,25 @@ def _merge_softsub_mkv():
                 for idx_p, p in enumerate(src_resolved)
             ]
 
-            max_workers = 2 if reenc_vid else 4
+            max_workers = (3 if _use_nvenc else 2) if reenc_vid else 4
             max_workers = max(1, min(max_workers, len(norm_jobs)))
             pbar = tqdm(total=len(norm_jobs), desc="[merge-norm]", mininterval=1.0) if tqdm is not None else None
             _crf = globals().get("CRF", 26)
             _abr = str(globals().get("AUDIO_BITRATE", "96k") or "96k")
+            total_jobs = len(norm_jobs)
+            done_cnt = 0
+            t_norm0 = time.monotonic()
+            last_log_t = t_norm0
             try:
                 with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
                     fut_map = {
                         ex.submit(
                             normalize_video_for_merge,
                             p, dst, src_sig, maj_sig,
-                            crf=_crf, audio_bitrate=_abr, copy_video=(not reenc_vid),
+                            crf=_crf, audio_bitrate=_abr,
+                            use_nvenc=_use_nvenc,
+                            copy_video=(not reenc_vid),
+                            maxrate_k=_mr_k,
                         ): (idx_p, p, dst)
                         for idx_p, p, dst, src_sig in norm_jobs
                     }
@@ -163,9 +175,21 @@ def _merge_softsub_mkv():
                             raise RuntimeError(f"normalisasi video softsub gagal: {os.path.basename(p)}")
                         concat_paths[idx_p] = dst
                         norm_temp_files.append(dst)
+                        done_cnt += 1
                         if pbar is not None:
                             pbar.update(1)
                             pbar.set_postfix_str(os.path.basename(p)[:24], refresh=False)
+                        now_t = time.monotonic()
+                        if done_cnt % 10 == 0 or done_cnt == total_jobs or (now_t - last_log_t) >= 30.0:
+                            el_s = max(0.0, now_t - t_norm0)
+                            eta_s = (el_s / done_cnt) * (total_jobs - done_cnt) if done_cnt > 0 else 0.0
+                            pct = int(round(done_cnt * 100.0 / total_jobs))
+                            print(
+                                f"[merge-norm] {done_cnt}/{total_jobs} ({pct}%) | "
+                                f"elapsed {el_s:.0f}s | ETA {eta_s:.0f}s",
+                                flush=True,
+                            )
+                            last_log_t = now_t
             finally:
                 if pbar is not None:
                     pbar.close()
@@ -173,9 +197,13 @@ def _merge_softsub_mkv():
     _norm_fn = globals().get("normalize_segments")
     merged_ocr, merged_hyb, merged_asr = [], [], []
     chapter_entries = []
+    if len(concat_paths) >= 4:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(concat_paths))) as ex:
+            durs = list(ex.map(probe_exact_duration, concat_paths))
+    else:
+        durs = [probe_exact_duration(p) for p in concat_paths]
     offset = 0.0
-    for idx, (vp, norm_p, jp) in enumerate(zip(src_vids, concat_paths, ep_jsons), 1):
-        dur = probe_exact_duration(norm_p)
+    for idx, (vp, norm_p, jp, dur) in enumerate(zip(src_vids, concat_paths, ep_jsons, durs), 1):
         if dur <= 0.0:
             dur = float(probe(norm_p)[0] or 0.0)
         ep_num = episode_number_prefix(os.path.splitext(os.path.basename(vp))[0], index=idx)
