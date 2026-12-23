@@ -128,7 +128,8 @@ def test_run_wizard_draft_to_cmd_and_callbacks(monkeypatch):
         bot.handle_callback({"id": "cb1", "data": data, "message": {"chat": {"id": 42}, "message_id": 10}})
 
     _cb("cb:rw:open")
-    assert sent and "SUBA RUN WIZARD" in sent[-1][1]
+    assert sent and "MULAI BATCH" in sent[-1][1]
+    assert "/usr/local/bin/suba" not in sent[-1][1]
     _cb("cb:rw:fmt:ass")
     assert bot._run_drafts[42]["output_fmt"] == "ass"
     _cb("cb:rw:stg:merge_vid")
@@ -167,3 +168,36 @@ def test_log_by_index_and_mask_secrets(tmp_path, monkeypatch):
     assert "abcdefghijklmnop" not in masked
     assert "AIzaSy" not in masked
     assert "hf_abcdefghijklmno" not in masked
+
+
+def test_clean_ui_helpers_and_stuck_guard():
+    assert tb._short_series_name("7460844304173386814_月染爱人") == "月染爱人"
+    assert tb._short_series_name("Angin Laut") == "Angin Laut"
+    assert "exit 124" not in tb._compact_colab_sessions(124, "")
+    assert "sedang mengecek" in tb._compact_colab_sessions(124, "")
+    assert "exit 124" not in tb._compact_colab_usage(124, "")
+
+    kb_s_idle = tb.kb_status(auto_on=False, is_running=False)
+    kb_s_run = tb.kb_status(auto_on=True, is_running=True)
+    assert len(kb_s_idle["inline_keyboard"]) == 2
+    assert len(kb_s_run["inline_keyboard"]) == 2
+    assert len(tb.kb_list()["inline_keyboard"]) == 1
+
+    now = time.time()
+    # Finished old log while new batch just started -> must NOT alert stuck
+    old_done = {"batch_done": True, "session_stopped": True, "mtime": now - 10000, "idle_sec": 10000, "start_ts": now - 11000}
+    pids_new = [(1234, now - 30, "cmd")]
+    assert tb._should_alert_stuck(old_done, pids_new, 900) is False
+
+    # Old unfinished log predating new PID -> must NOT alert stuck
+    old_unfinished = {"batch_done": False, "session_stopped": False, "mtime": now - 5000, "idle_sec": 5000, "start_ts": now - 6000}
+    assert tb._should_alert_stuck(old_unfinished, pids_new, 900) is False
+
+    # Live batch running long enough AND log genuinely idle -> SHOULD alert stuck
+    pids_old = [(1234, now - 1800, "cmd")]
+    live_stuck = {"batch_done": False, "session_stopped": False, "mtime": now - 1000, "idle_sec": 1000, "start_ts": now - 1800}
+    assert tb._should_alert_stuck(live_stuck, pids_old, 900) is True
+
+    # Live batch active & updating -> must NOT alert stuck
+    live_ok = {"batch_done": False, "session_stopped": False, "mtime": now - 10, "idle_sec": 10, "start_ts": now - 1800}
+    assert tb._should_alert_stuck(live_ok, pids_old, 900) is False

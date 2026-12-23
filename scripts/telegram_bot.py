@@ -449,8 +449,10 @@ def _format_free_quota_html(fq):
 
 
 def _compact_colab_usage(rc, raw):
+    if rc == 124:
+        return "<b>Quota:</b> sedang mengecek..."
     if rc != 0:
-        return f"<b>Quota:</b> gagal cek (exit {rc})"
+        return "<b>Quota:</b> belum tersedia"
     txt = raw or ""
     m_b = USAGE_BAL_RE.search(txt)
     m_r = USAGE_RATE_RE.search(txt)
@@ -469,22 +471,46 @@ def _compact_colab_usage(rc, raw):
 
 
 def _compact_colab_sessions(rc, raw):
+    if rc == 124:
+        return "sedang mengecek..."
     if rc != 0:
-        return f"gagal cek (exit {rc})"
+        return "belum tersedia"
     lines = [l.strip() for l in (raw or "").splitlines() if l.strip()]
     if not lines or any("no active sessions" in l.lower() for l in lines):
-        return "Tidak ada sesi aktif"
+        return "Idle"
     out = []
     for l in lines:
         m = COLAB_LINE_RE.match(l)
         if m:
-            sess, hw, shape = m.group(1), m.group(2).strip(), m.group(3).strip()
-            hw_short = hw.upper()
-            extra = f" ({shape})" if shape else ""
-            out.append(f"<code>{esc(sess)}</code> • {esc(hw_short)}{esc(extra)}")
+            hw = m.group(2).strip().upper()
+            out.append(f"{esc(hw)} Aktif")
         else:
-            out.append(f"<code>{esc(l[:80])}</code>")
-    return "\n".join(out)
+            out.append(esc(l[:40]))
+    return ", ".join(out)
+
+
+def _short_series_name(name, max_len=20):
+    s = str(name or "").strip()
+    m = re.match(r"^\d{10,}_(.+)$", s)
+    if m:
+        s = m.group(1).strip()
+    return s[:max_len]
+
+
+def _should_alert_stuck(info, pids, stuck_alert_sec):
+    if not pids or not info:
+        return False
+    if info.get("batch_done") or info.get("session_stopped"):
+        return False
+    pid_starts = [p[1] for p in pids if p[1]]
+    if pid_starts:
+        earliest = min(pid_starts)
+        if info.get("mtime", 0) < (earliest - 30):
+            return False
+    elapsed = _compute_batch_elapsed(pids, info)
+    if elapsed is None or elapsed < stuck_alert_sec:
+        return False
+    return info.get("idle_sec", 0.0) >= stuck_alert_sec
 
 
 def _parse_series_rows(raw_table):
@@ -513,7 +539,7 @@ def _format_series_html(raw_table):
         for idx, status, name in done:
             lines.append(f"{idx}. {esc(name)}")
         lines.append("")
-    lines.append("<i>Tap nomor di bawah untuk buka wizard, atau ketik:</i> <code>/merge 4</code>")
+    lines.append("<i>Tap tombol di bawah untuk mulai.</i>")
     return "\n".join(lines).strip()
 
 
@@ -600,10 +626,10 @@ _PRESET_LABELS = {
 def build_run_wizard_html(draft, rows, smap):
     s_nums = [str(n) for n in (draft.get("series_nums") or ())]
     if s_nums:
-        picked = [f"#{n} {smap.get(n, '?')}" for n in s_nums]
+        picked = [f"#{n} {_short_series_name(smap.get(n, '?'), 22)}" for n in s_nums]
         target_txt = ", ".join(picked)
     else:
-        target_txt = "Semua Aktif (ALL_ACTIVE)"
+        target_txt = "Semua Aktif"
     if draft.get("include_done"):
         target_txt += " (+DONE)"
 
@@ -613,32 +639,27 @@ def build_run_wizard_html(draft, rows, smap):
         stage_txt = ",".join(_draft_stage_list(draft))
 
     fmt_txt = _FMT_LABELS.get(draft.get("output_fmt", "srt"), "Softsub MKV (SRT)")
-    opts = []
-    opts.append("ASR:OFF" if draft.get("no_asr") else "ASR:ON")
-    opts.append("720p" if draft.get("res_720p") else "1080p")
+    res_txt = "720p" if draft.get("res_720p") else "1080p"
+    extras = []
+    if draft.get("no_asr"):
+        extras.append("ASR:OFF")
     if draft.get("per_ep_mkv"):
-        opts.append("Per-Ep MKV")
+        extras.append("Per-Ep MKV")
     if draft.get("keep_gpu"):
-        opts.append("Keep GPU")
-    opts_txt = " • ".join(opts)
+        extras.append("Keep GPU")
+    fmt_line = f"{fmt_txt} • {res_txt}" + (f" • {' • '.join(extras)}" if extras else "")
 
-    cmd_preview = " ".join(build_cmd_from_draft(draft, smap))
     view = draft.get("view", "main")
     sub = {
-        "main": "Atur konfigurasi lalu tap <b>Mulai Batch</b>.",
-        "series": "Pilih target series (multi-select).",
-        "stages": "Pilih preset atau toggle stage.",
-        "format": "Pilih format output video/subtitle.",
-        "opts": "Toggle opsi tambahan.",
+        "series": "<i>Pilih target series:</i>\n\n",
+        "opts": "<i>Atur mode & format:</i>\n\n",
     }.get(view, "")
     return (
-        f"<b>SUBA RUN WIZARD</b>\n"
-        f"<i>{sub}</i>\n\n"
-        f"<b>Target:</b> {esc(target_txt)}\n"
-        f"<b>Stage:</b>  {esc(stage_txt)}\n"
-        f"<b>Format:</b> {esc(fmt_txt)}\n"
-        f"<b>Opsi:</b>   {esc(opts_txt)}\n\n"
-        f"<code>{esc(cmd_preview)}</code>"
+        f"<b>MULAI BATCH</b>\n\n"
+        f"{sub}"
+        f"<b>Target :</b> {esc(target_txt)}\n"
+        f"<b>Mode   :</b> {esc(stage_txt)}\n"
+        f"<b>Format :</b> {esc(fmt_line)}"
     )
 
 
@@ -650,14 +671,14 @@ def kb_run_wizard(draft, rows):
         row_btns = []
         for idx, status, name in (rows or [])[:12]:
             mark = "[x]" if str(idx) in sel else "[ ]"
-            short = name[:18]
+            short = _short_series_name(name, 16)
             row_btns.append({"text": f"{mark} #{idx} {short}", "callback_data": f"cb:rw:tog:{idx}"})
             if len(row_btns) == 2:
                 kb.append(row_btns)
                 row_btns = []
         if row_btns:
             kb.append(row_btns)
-        done_lbl = "Include DONE: ON" if draft.get("include_done") else "Include DONE: OFF"
+        done_lbl = "+DONE: ON" if draft.get("include_done") else "+DONE: OFF"
         kb.append([
             {"text": "Semua Aktif", "callback_data": "cb:rw:all"},
             {"text": done_lbl, "callback_data": "cb:rw:opt:done"},
@@ -668,76 +689,42 @@ def kb_run_wizard(draft, rows):
         ])
         return {"inline_keyboard": kb}
 
-    if view == "stages":
+    if view in ("opts", "stages", "format"):
         preset = draft.get("stage_preset", "full")
-        cur_set = set(_draft_stage_list(draft))
+        fmt = draft.get("output_fmt", "srt")
 
         def _pm(k, lbl):
-            return f"* {lbl}" if preset == k else lbl
-
-        kb = [
-            [
-                {"text": _pm("full", "Full Pipeline"), "callback_data": "cb:rw:stg:full"},
-                {"text": _pm("merge_vid", "Merge MKV Saja"), "callback_data": "cb:rw:stg:merge_vid"},
-            ],
-            [
-                {"text": _pm("ocr_tr", "OCR+TR+SRT"), "callback_data": "cb:rw:stg:ocr_tr"},
-                {"text": _pm("render_merge", "Render+Merge"), "callback_data": "cb:rw:stg:render_merge"},
-            ],
-        ]
-        sbtns = []
-        for st in ORDERED_STAGES:
-            m = "[x]" if st in cur_set else "[ ]"
-            sbtns.append({"text": f"{m} {st}", "callback_data": f"cb:rw:cst:{st}"})
-            if len(sbtns) == 3:
-                kb.append(sbtns)
-                sbtns = []
-        if sbtns:
-            kb.append(sbtns)
-        kb.append([{"text": "Kembali", "callback_data": "cb:rw:view:main"}])
-        return {"inline_keyboard": kb}
-
-    if view == "format":
-        cur = draft.get("output_fmt", "srt")
+            return f"• {lbl}" if preset == k else lbl
 
         def _fm(k, lbl):
-            return f"* {lbl}" if cur == k else lbl
+            return f"• {lbl}" if fmt == k else lbl
 
         return {"inline_keyboard": [
-            [{"text": _fm("srt", "Softsub MKV (SRT)"), "callback_data": "cb:rw:fmt:srt"}],
-            [{"text": _fm("ass", "Softsub MKV (ASS)"), "callback_data": "cb:rw:fmt:ass"}],
             [
-                {"text": _fm("hardsub_ocr", "Hardsub OCR"), "callback_data": "cb:rw:fmt:hardsub_ocr"},
-                {"text": _fm("hardsub_hybrid", "Hardsub OCR+ASR"), "callback_data": "cb:rw:fmt:hardsub_hybrid"},
+                {"text": _pm("full", "Full"), "callback_data": "cb:rw:stg:full"},
+                {"text": _pm("merge_vid", "Merge MKV"), "callback_data": "cb:rw:stg:merge_vid"},
+                {"text": _pm("ocr_tr", "OCR+TR"), "callback_data": "cb:rw:stg:ocr_tr"},
             ],
-            [{"text": _fm("hardsub_asr", "Hardsub ASR"), "callback_data": "cb:rw:fmt:hardsub_asr"}],
-            [{"text": "Kembali", "callback_data": "cb:rw:view:main"}],
-        ]}
-
-    if view == "opts":
-        return {"inline_keyboard": [
+            [
+                {"text": _fm("srt", "SRT"), "callback_data": "cb:rw:fmt:srt"},
+                {"text": _fm("ass", "ASS"), "callback_data": "cb:rw:fmt:ass"},
+                {"text": _fm("hardsub_ocr", "Hardsub"), "callback_data": "cb:rw:fmt:hardsub_ocr"},
+            ],
             [
                 {"text": f"ASR: {'OFF' if draft.get('no_asr') else 'ON'}", "callback_data": "cb:rw:opt:asr"},
-                {"text": f"Resolusi: {'720p' if draft.get('res_720p') else '1080p'}", "callback_data": "cb:rw:opt:720p"},
+                {"text": f"{'720p' if draft.get('res_720p') else '1080p'}", "callback_data": "cb:rw:opt:720p"},
+                {"text": f"+DONE: {'ON' if draft.get('include_done') else 'OFF'}", "callback_data": "cb:rw:opt:done"},
             ],
             [
-                {"text": f"Per-Ep MKV: {'ON' if draft.get('per_ep_mkv') else 'OFF'}", "callback_data": "cb:rw:opt:perep"},
-                {"text": f"Keep GPU: {'ON' if draft.get('keep_gpu') else 'OFF'}", "callback_data": "cb:rw:opt:keep"},
-            ],
-            [
-                {"text": f"Include DONE: {'ON' if draft.get('include_done') else 'OFF'}", "callback_data": "cb:rw:opt:done"},
                 {"text": "Kembali", "callback_data": "cb:rw:view:main"},
+                {"text": "Mulai Batch", "callback_data": "cb:rw:start"},
             ],
         ]}
 
     return {"inline_keyboard": [
         [
-            {"text": "Target Series", "callback_data": "cb:rw:view:series"},
-            {"text": "Preset Stage", "callback_data": "cb:rw:view:stages"},
-        ],
-        [
-            {"text": "Format Output", "callback_data": "cb:rw:view:format"},
-            {"text": "Opsi Lain", "callback_data": "cb:rw:view:opts"},
+            {"text": "Pilih Series", "callback_data": "cb:rw:view:series"},
+            {"text": "Mode & Format", "callback_data": "cb:rw:view:opts"},
         ],
         [
             {"text": "Mulai Batch", "callback_data": "cb:rw:start"},
@@ -820,8 +807,8 @@ def run_cmd(args, timeout=30):
 
 def build_health_html():
     lines = [
-        "<b>SANDBOX HEALTH</b> • <code>sg-sgp08</code>",
-        f"<i>{esc(fmt_wib(fmt='%d %b %Y, %H:%M:%S WIB'))}</i>",
+        "<b>SERVER STATUS</b>",
+        f"<i>{esc(fmt_wib(fmt='%d %b %Y, %H:%M WIB'))}</i>",
         "",
     ]
     try:
@@ -831,82 +818,64 @@ def build_health_html():
         if mem_max_raw.isdigit():
             max_mb = int(mem_max_raw) / 1048576.0
             pct = (cur_mb / max_mb * 100.0) if max_mb else 0.0
-            lines.append(f"<b>RAM</b>   <code>{make_bar(pct, 10)}</code> {pct:.1f}%")
-            lines.append(f"       {cur_mb:.0f} / {max_mb:.0f} MiB")
+            lines.append(f"<b>RAM  :</b> <code>{make_bar(pct, 10)}</code> {pct:.0f}% ({cur_mb:.0f}/{max_mb:.0f} MB)")
         else:
-            lines.append(f"<b>RAM</b>   {cur_mb:.0f} MiB / unlimited")
+            lines.append(f"<b>RAM  :</b> {cur_mb:.0f} MB")
     except Exception:
-        lines.append("<b>RAM</b>   tidak terbaca")
-
-    try:
-        cpu_max = open("/sys/fs/cgroup/cpu.max").read().strip()
-        lines.append(f"<b>CPU</b>   {_format_cpu_quota(cpu_max)}")
-    except Exception:
-        pass
-
-    try:
-        l1, l5, l15 = os.getloadavg()
-        lines.append(f"<b>Load</b>  {l1:.1f} / {l5:.1f} / {l15:.1f}")
-    except Exception:
-        pass
+        lines.append("<b>RAM  :</b> tidak terbaca")
 
     try:
         du = shutil.disk_usage("/")
         used_tb = du.used / (1024 ** 4)
         tot_tb = du.total / (1024 ** 4)
         pct = du.used / du.total * 100.0 if du.total else 0.0
-        lines.append(f"<b>Disk</b>  <code>{make_bar(pct, 10)}</code> {pct:.1f}%")
-        lines.append(f"       {used_tb:.2f}T / {tot_tb:.2f}T")
+        lines.append(f"<b>Disk :</b> <code>{make_bar(pct, 10)}</code> {pct:.0f}% ({used_tb:.1f}/{tot_tb:.1f} TB)")
     except Exception:
         pass
 
-    rc, tmux_out = run_cmd(["tmux", "ls"], timeout=10)
+    pids = find_active_batch_pids()
     lines.append("")
-    lines.append(f"<b>tmux:</b> {_format_tmux_names(tmux_out if rc == 0 else '')}")
-
-    latest = get_latest_run_log()
-    lines.append(f"<b>Log:</b>  <code>{esc(os.path.basename(latest) if latest else '(belum ada)')}</code>")
-    lines.append(f"<b>Bot:</b>  aktif {fmt_duration(time.time() - START_TIME)}")
+    lines.append(f"<b>Job  :</b> {'Aktif' if pids else 'Idle'}")
+    lines.append(f"<b>Bot  :</b> aktif {fmt_duration(time.time() - START_TIME)}")
     return "\n".join(lines)
 
 
 def build_help_html():
     return (
-        "<b>SUBA MONITOR BOT</b>\n\n"
-        "<b>Jalankan Batch</b>\n"
-        "/run — Buka Wizard konfigurasi interaktif\n"
-        "/merge [nomor] — Shortcut merge MKV saja (mis. <code>/merge 4</code>)\n"
-        "/runall — Wizard semua series aktif (ALL_ACTIVE)\n"
-        "/runhelp — Daftar lengkap opsi /run & contoh\n\n"
-        "<b>Monitoring</b>\n"
-        "/status — Status batch, progres & GPU Colab\n"
-        "/live — Status auto-refresh tiap 30 detik\n"
-        "/usage — Saldo & rate compute units Colab\n"
-        "/log [N | #idx] — Baris log terbaru atau log lama (<code>/log #2</code>)\n"
-        "/logs — Daftar 10 file log terbaru + tombol buka\n"
-        "/list [force] — Daftar series Drive + tombol cepat\n"
-        "/health — RAM, CPU, load host, disk & tmux\n\n"
-        "<b>Kontrol</b>\n"
-        "/pull — Update repo (<code>git pull --ff-only</code>)\n"
-        "/stop — Stop batch + matikan GPU (inline confirm)\n"
-        "/colabstop — Kill switch GPU Colab (inline confirm)"
+        "<b>SUBA BOT</b>\n\n"
+        "/status — Progres batch & GPU\n"
+        "/list — Daftar series Drive\n"
+        "/run — Mulai batch baru\n"
+        "/merge — Merge MKV saja\n"
+        "/log — Lihat log terbaru\n"
+        "/stop — Stop batch & GPU\n"
+        "/health — Cek kondisi server\n"
+        "/help — Panduan singkat"
     )
 
 
 def kb_help():
     return {"inline_keyboard": [
-        [{"text": "Run Wizard", "callback_data": "cb:rw:open"}, {"text": "Quick Merge", "callback_data": "cb:rw:merge"}],
-        [{"text": "Status", "callback_data": "cb:status"}, {"text": "List", "callback_data": "cb:list"}],
-        [{"text": "Health", "callback_data": "cb:health"}, {"text": "Log 20", "callback_data": "cb:log_20"}],
+        [
+            {"text": "Status", "callback_data": "cb:status"},
+            {"text": "List", "callback_data": "cb:list"},
+            {"text": "Mulai Batch", "callback_data": "cb:rw:open"},
+        ],
     ]}
 
 
-def kb_status(auto_on=False, interval_s=30):
-    auto_lbl = f"Auto: ON ({int(interval_s)}s)" if auto_on else "Auto: OFF"
+def kb_status(auto_on=False, interval_s=30, is_running=None):
+    if is_running is None:
+        is_running = bool(find_active_batch_pids())
+    auto_lbl = f"Auto: ON ({int(interval_s)}d)" if auto_on else "Auto: OFF"
+    row2 = (
+        [{"text": "Log", "callback_data": "cb:log_20"}, {"text": "Stop", "callback_data": "cb:confirm_ask:stop"}]
+        if is_running
+        else [{"text": "Mulai Batch", "callback_data": "cb:rw:open"}, {"text": "Daftar Series", "callback_data": "cb:list"}]
+    )
     return {"inline_keyboard": [
         [{"text": "Refresh", "callback_data": "cb:status_refresh"}, {"text": auto_lbl, "callback_data": "cb:auto_toggle"}],
-        [{"text": "Run Wizard", "callback_data": "cb:rw:open"}, {"text": "List", "callback_data": "cb:list"}],
-        [{"text": "Log 20", "callback_data": "cb:log_20"}, {"text": "Health", "callback_data": "cb:health"}],
+        row2,
     ]}
 
 
@@ -917,27 +886,12 @@ def kb_health():
 
 
 def kb_list(raw_table=""):
-    rows = _parse_series_rows(raw_table)
-    active = [r for r in rows if r[1] != "DONE"]
-    kb = []
-    if active:
-        qbtns = []
-        for idx, _st, name in active[:4]:
-            qbtns.append({"text": f"Run #{idx} {name[:12]}", "callback_data": f"cb:rw:pick:{idx}"})
-            if len(qbtns) == 2:
-                kb.append(qbtns)
-                qbtns = []
-        if qbtns:
-            kb.append(qbtns)
-    kb.append([
-        {"text": "Run Wizard", "callback_data": "cb:rw:open"},
-        {"text": "Quick Merge", "callback_data": "cb:rw:merge"},
-    ])
-    kb.append([
-        {"text": "Refresh Drive", "callback_data": "cb:list_force"},
-        {"text": "Status", "callback_data": "cb:status"},
-    ])
-    return {"inline_keyboard": kb}
+    return {"inline_keyboard": [
+        [
+            {"text": "Mulai Batch", "callback_data": "cb:rw:open"},
+            {"text": "Refresh", "callback_data": "cb:list_force"},
+        ],
+    ]}
 
 
 def kb_log():
@@ -1150,56 +1104,65 @@ class SubaTelegramBot:
     def build_status_html(self, force_colab=False, auto_on=False):
         pids = find_active_batch_pids()
         info = parse_latest_log(tail_n=10)
-        state = "AKTIF" if pids else "IDLE"
-        lines = [f"<b>SUBA STATUS</b> • <b>{state}</b>"]
-
         if pids:
             elapsed = _compute_batch_elapsed(pids, info)
-            dur = f" • {fmt_duration(elapsed)}" if elapsed is not None else ""
-            pid_txt = ", ".join(str(p[0]) for p in pids)
-            lines.append(f"<i>PID {esc(pid_txt)}{esc(dur)}</i>")
+            dur = f" ({fmt_duration(elapsed)})" if elapsed is not None else ""
+            lines = [f"<b>SUBA</b> • <b>AKTIF</b>{esc(dur)}"]
+        else:
+            lines = ["<b>SUBA</b> • <b>IDLE</b>"]
         lines.append("")
 
         if info:
             if info["series_name"]:
                 idx = f"[{info['series_idx']}] " if info["series_idx"] else ""
-                lines.append(f"<b>Series:</b> {esc(idx + info['series_name'])}")
+                lines.append(f"<b>Series:</b> {esc(idx + _short_series_name(info['series_name'], 32))}")
             if info["stage"]:
                 lines.append(f"<b>Stage:</b>  <code>{esc(info['stage'])}</code>")
             if info["progress_frac"] and info["progress_pct"]:
                 pct_num = info["progress_pct"].rstrip("%")
                 bar = make_bar(pct_num, 10)
-                lbl = f" ({info['progress_label']})" if info["progress_label"] else ""
-                lines.append(f"<b>Progres:</b> <code>{bar}</code> <b>{esc(info['progress_pct'])}</b>{esc(lbl)}")
                 det = _compact_progress_detail(info["progress_detail"])
-                tail_stat = f"{info['progress_frac']}" + (f" • {det}" if det else "")
-                lines.append(f"         {esc(tail_stat)}")
-            if info["last_drive"]:
+                tail = f"{info['progress_frac']}" + (f" • {det}" if det else "")
+                lines.append(f"<code>{bar}</code> <b>{esc(info['progress_pct'])}</b>")
+                lines.append(f"<i>{esc(tail)}</i>")
+            if pids and info["last_drive"] and info["last_drive"].startswith(("pull ", "upload ")):
                 lines.append(f"<b>Drive:</b>  {esc(_compact_drive(info['last_drive']))}")
-            lines.append(f"<b>Log:</b>    <code>{esc(info['name'])}</code> ({info['size_kb']} KB • {esc(info['mtime_str'])})")
             if not pids:
-                if info["batch_done"]:
-                    lines.append("<b>Hasil:</b>  SELESAI")
+                if info["batch_done"] and info.get("has_incomplete"):
+                    lines.append("<b>Hasil:</b>  Selesai (ada INCOMPLETE)")
+                elif info["batch_done"]:
+                    lines.append("<b>Hasil:</b>  Selesai")
                 elif info["recent_errors"]:
-                    lines.append(f"<b>Error:</b>  <code>{esc(info['recent_errors'][-1][:140])}</code>")
+                    lines.append(f"<b>Error:</b>  <code>{esc(info['recent_errors'][-1][:100])}</code>")
         else:
-            lines.append("<i>Belum ada file run-*.log</i>")
+            lines.append("<i>Belum ada riwayat batch.</i>")
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
             f_sess = ex.submit(self.get_colab_sessions, force_colab)
             f_usage = ex.submit(self.get_colab_usage, force_colab)
             rc, colab_out = f_sess.result()
             rc_u, usage_out = f_usage.result()
+        gpu_txt = _compact_colab_sessions(rc, colab_out)
+        fq = parse_free_quota_from_colab_log()
+        gpu_extra = ""
+        if fq and fq.get("remaining_tokens", 0) > 0:
+            total_min = max(0, fq["rem_sec"] // 60)
+            h, m = divmod(total_min, 60)
+            gpu_extra = f" • Sisa ~{h}j {m}m" if h else f" • Sisa ~{m}m"
+        elif rc_u == 0 and USAGE_BAL_RE.search(usage_out or ""):
+            m_b = USAGE_BAL_RE.search(usage_out or "")
+            if float(m_b.group(1)) > 0:
+                gpu_extra = f" • {m_b.group(1)} CU"
         lines.append("")
-        lines.append("<b>Colab GPU</b>")
-        lines.append(_compact_colab_sessions(rc, colab_out))
-        lines.append(_compact_colab_usage(rc_u, usage_out))
-        fq_line = _format_free_quota_html(parse_free_quota_from_colab_log())
-        if fq_line:
-            lines.append(fq_line)
+        lines.append(f"<b>GPU:</b> {gpu_txt}{esc(gpu_extra)}")
+
+        foot_bits = []
+        if info:
+            foot_bits.append(f"Update {info['mtime_str']}")
         if auto_on:
-            lines.append("")
-            lines.append(f"<i>Auto-refresh: ON (tiap {self.auto_refresh_interval}d)</i>")
+            foot_bits.append(f"Auto {self.auto_refresh_interval}d")
+        if foot_bits:
+            lines.append(f"<i>{' • '.join(foot_bits)}</i>")
         return "\n".join(lines)
 
     def build_log_html(self, n=25, log_idx=None):
@@ -1294,29 +1257,30 @@ class SubaTelegramBot:
                 )
         return cmd
 
-    def _launch_batch_cmd(self, chat_id, run_cmd_args):
+    def _launch_batch_cmd(self, chat_id, run_cmd_args, edit_mid=None, summary_html=None):
         pids = find_active_batch_pids()
         if pids:
-            pid_txt = ", ".join(str(p[0]) for p in pids)
-            self.send(
-                chat_id,
-                f"<b>Ditolak:</b> batch masih berjalan (PID <code>{esc(pid_txt)}</code>).\n"
-                "Tunggu selesai atau <code>/stop</code> dulu.",
-                reply_markup=kb_status(),
-            )
+            msg = "<b>Batch masih berjalan.</b>\nTunggu selesai atau <code>/stop</code> dulu."
+            if edit_mid is not None:
+                self.edit(chat_id, edit_mid, msg, reply_markup=kb_status(is_running=True))
+            else:
+                self.send(chat_id, msg, reply_markup=kb_status(is_running=True))
             return False
         sess_name = f"suba-job-{datetime.datetime.now(tz=WIB).strftime('%H%M%S')}"
         rc, out = run_cmd(["tmux", "new-session", "-d", "-s", sess_name, "--", *run_cmd_args], timeout=15)
         if rc != 0:
-            self.send(chat_id, f"<b>Gagal memulai batch</b> (exit {rc})\n<pre>{esc(out)}</pre>")
+            err_msg = f"<b>Gagal memulai batch</b>\n<pre>{esc(out)}</pre>"
+            if edit_mid is not None:
+                self.edit(chat_id, edit_mid, err_msg)
+            else:
+                self.send(chat_id, err_msg)
             return False
-        self.send(
-            chat_id,
-            f"<b>BATCH DIMULAI</b>\n"
-            f"tmux: <code>{esc(sess_name)}</code>\n"
-            f"Cmd:  <code>{esc(' '.join(run_cmd_args))}</code>",
-            reply_markup=kb_status(),
-        )
+        ok_kb = {"inline_keyboard": [[{"text": "Lihat Status", "callback_data": "cb:status"}]]}
+        ok_msg = summary_html or f"<b>BATCH DIMULAI</b>\n<i>Sedang menyiapkan GPU Colab...</i>"
+        if edit_mid is not None:
+            self.edit(chat_id, edit_mid, ok_msg, reply_markup=ok_kb)
+        else:
+            self.send(chat_id, ok_msg, reply_markup=ok_kb)
         return True
 
     def _open_run_wizard(self, chat_id, draft=None, edit_mid=None):
@@ -1433,13 +1397,25 @@ class SubaTelegramBot:
                 elif val == "done":
                     draft["include_done"] = not draft.get("include_done", False)
             elif act == "start":
-                _, smap = self.get_series_list(force=False)
+                txt_l, smap = self.get_series_list(force=False)
                 run_cmd_args = build_cmd_from_draft(draft, smap)
+                s_nums = [str(n) for n in (draft.get("series_nums") or ())]
+                tgt_txt = (
+                    ", ".join(_short_series_name(smap.get(n, n), 24) for n in s_nums)
+                    if s_nums else "Semua Aktif"
+                )
+                mode_txt = _PRESET_LABELS.get(draft.get("stage_preset", "full"), "Full Pipeline")
+                fmt_txt = _FMT_LABELS.get(draft.get("output_fmt", "srt"), "Softsub MKV (SRT)")
+                summary_html = (
+                    f"<b>BATCH DIMULAI</b>\n\n"
+                    f"<b>Target :</b> {esc(tgt_txt)}\n"
+                    f"<b>Mode   :</b> {esc(mode_txt)}\n"
+                    f"<b>Format :</b> {esc(fmt_txt)}"
+                )
                 with self._lock:
                     self._run_drafts.pop(cid, None)
                 self.answer_cb(cb_id, "Memulai batch...")
-                self.edit(cid, mid, f"<i>Mengirim perintah...</i>\n<code>{esc(' '.join(run_cmd_args))}</code>")
-                self._launch_batch_cmd(cid, run_cmd_args)
+                self._launch_batch_cmd(cid, run_cmd_args, edit_mid=mid, summary_html=summary_html)
                 return
             self.answer_cb(cb_id)
             self._open_run_wizard(cid, draft, edit_mid=mid)
@@ -1761,22 +1737,20 @@ class SubaTelegramBot:
                         if was_running:
                             idx = f"[{info['series_idx']}] " if info["series_idx"] else ""
                             self.broadcast(
-                                f"<b>SERIES BARU DIMULAI</b>\n"
-                                f"{esc(idx + info['series_name'])}\n"
-                                f"<i>Log:</i> <code>{esc(info['name'])}</code>",
-                                reply_markup=kb_status(),
+                                f"<b>SERIES DIMULAI</b>\n{esc(idx + _short_series_name(info['series_name'], 36))}",
+                                reply_markup={"inline_keyboard": [[{"text": "Lihat Status", "callback_data": "cb:status"}]]},
                             )
                         last_series_key = cur_key
 
-                if is_running and info and info["idle_sec"] >= self.stuck_alert_sec:
+                if _should_alert_stuck(info, pids, self.stuck_alert_sec):
                     cur_stuck_key = (info["path"], int(info["mtime"]))
                     if cur_stuck_key != stuck_alerted_key:
                         idle_m = int(info["idle_sec"] // 60)
-                        s_lbl = info["series_name"] or "-"
+                        s_lbl = _short_series_name(info["series_name"] or "-", 32)
                         stg_lbl = info["stage"] or "-"
                         tail5 = [mask_secrets(l, self.token) for l in info["tail_lines"][-5:]]
                         head = (
-                            f"<b>PERINGATAN: LOG DIAM &gt;{idle_m}m (KEMUNGKINAN STUCK)</b>\n"
+                            f"<b>PERINGATAN: LOG DIAM &gt;{idle_m}m</b>\n"
                             f"<b>Series:</b> {esc(s_lbl)} • <code>{esc(stg_lbl)}</code>\n"
                             f"<b>Update terakhir:</b> {esc(info['mtime_str'])}"
                         )
@@ -1877,21 +1851,14 @@ class SubaTelegramBot:
     def run(self):
         try:
             self._tg("setMyCommands", {"commands": [
-                {"command": "status", "description": "Status batch, progres & GPU Colab"},
-                {"command": "live", "description": "Status auto-refresh tiap 30 detik"},
-                {"command": "usage", "description": "Saldo & rate compute units Colab"},
-                {"command": "log", "description": "Log terbaru (opsional: /log 40)"},
-                {"command": "logs", "description": "Daftar 10 file log terbaru"},
-                {"command": "list", "description": "Daftar series di Google Drive"},
-                {"command": "health", "description": "RAM, CPU, load host, disk & tmux"},
-                {"command": "run", "description": "Wizard konfigurasi batch baru"},
-                {"command": "merge", "description": "Shortcut merge MKV saja (/merge 4)"},
-                {"command": "runall", "description": "Wizard semua series aktif (ALL_ACTIVE)"},
-                {"command": "runhelp", "description": "Panduan opsi /run & contoh"},
-                {"command": "pull", "description": "Update repo git pull --ff-only"},
-                {"command": "stop", "description": "Stop batch + matikan GPU Colab"},
-                {"command": "colabstop", "description": "Kill switch GPU Colab"},
-                {"command": "help", "description": "Daftar perintah bot"},
+                {"command": "status", "description": "Progres batch & GPU"},
+                {"command": "list", "description": "Daftar series Drive"},
+                {"command": "run", "description": "Mulai batch baru"},
+                {"command": "merge", "description": "Merge MKV saja"},
+                {"command": "log", "description": "Lihat log terbaru"},
+                {"command": "stop", "description": "Stop batch & GPU"},
+                {"command": "health", "description": "Cek kondisi server"},
+                {"command": "help", "description": "Panduan singkat"},
             ]}, timeout=15)
             print("[bot] setMyCommands: OK", flush=True)
         except Exception as exc:
