@@ -625,79 +625,93 @@ elif globals().get("ENABLE_FUNASR_VERIFY", False):
     _tot_ver = 0
     _tot_gap = 0
     _t_fa0 = time.time()
-    _funasr_ready = True
-    try:
-        import gc
-        globals()["_engine"] = None
-        globals()["_CALIB_ENGINE"] = None
-        globals()["_CALIB_ENGINE_KEY"] = None
-        gc.collect()
-        _get_funasr_model()
-    except Exception as _fa_err:
-        _funasr_ready = False
-        _msg = f"[funasr] PERINGATAN: gagal memuat FunASR ({_fa_err}) — lanjut mode OCR murni"
-        dlog(_msg)
-        print(_msg, flush=True)
+    _fa_ver = globals().get("FUNASR_VERSION", "paraformer-zh-v2")
+    _fa_pending = []
+    for vid_path in videos:
+        stem = os.path.splitext(os.path.basename(vid_path))[0]
+        ep_json = os.path.join(PER_EP_DIR, f"{stem}_ocr.json")
+        if not os.path.exists(ep_json):
+            _n_fa_skip += 1
+            continue
+        with open(ep_json, encoding="utf-8") as f:
+            payload = json.load(f)
+        if payload.get("funasr_applied") and payload.get("funasr_version") == _fa_ver:
+            _n_fa_skip += 1
+            continue
+        _fa_pending.append((vid_path, stem, ep_json, payload))
 
-    if _funasr_ready:
-        _fa_ver = globals().get("FUNASR_VERSION", "paraformer-zh-v2")
-        _fa_bar = tqdm(videos, desc="[funasr]", total=len(videos), mininterval=1.0)
-        for vid_path in _fa_bar:
-            stem = os.path.splitext(os.path.basename(vid_path))[0]
-            ep_json = os.path.join(PER_EP_DIR, f"{stem}_ocr.json")
-            if not os.path.exists(ep_json):
-                _n_fa_skip += 1
-                continue
-            with open(ep_json, encoding="utf-8") as f:
-                payload = json.load(f)
-            if payload.get("funasr_applied") and payload.get("funasr_version") == _fa_ver:
-                _n_fa_skip += 1
-                continue
-            dur = float(payload.get("duration") or probe(vid_path)[0])
-            segs_ocr = (
-                [dict(s) for s in payload["segments_ocr"]]
-                if isinstance(payload.get("segments_ocr"), list)
-                else [dict(s) for s in payload.get("segments", []) if s.get("source") != "funasr-gap"]
-            )
-            try:
-                asr_segs = transcribe_episode_funasr_full(
-                    resolve_video_path(vid_path),
-                    dur,
-                    drama_context=globals().get("DRAMA_CONTEXT"),
-                    log_fn=dlog,
-                )
-                hyb_segs, _fastats = verify_episode_funasr_with_asr(
-                    segs_ocr,
-                    dur,
-                    asr_segs,
-                    strict_gaps=True,
-                    log_fn=dlog,
-                )
-            except Exception as _ep_err:
-                _wmsg = f"[funasr] {stem}: gagal ({_ep_err}), lanjut OCR apa adanya"
-                dlog(_wmsg)
-                print(_wmsg, flush=True)
-                _n_fa_skip += 1
-                continue
-            payload["segments_ocr"] = segs_ocr
-            payload["segments_hybrid"] = hyb_segs
-            payload["segments_asr"] = asr_segs
-            payload["segments"] = segs_ocr
-            payload["funasr_applied"] = True
-            payload["funasr_version"] = _fa_ver
-            write_json_atomic(ep_json, payload)
-            write_srt(segs_ocr, os.path.join(PER_EP_DIR, f"{stem}_zh.srt"), "text_zh")
-            _tot_ver += int((_fastats or {}).get("verified", 0))
-            _tot_gap += int((_fastats or {}).get("filled_gaps", 0))
-            _n_fa_proc += 1
+    if not _fa_pending:
         _dt_fa = time.time() - _t_fa0
         if isinstance(globals().get("STAGE_TIMES"), dict):
             STAGE_TIMES["whisper"] = float(STAGE_TIMES.get("whisper", 0.0)) + _dt_fa
         print(
-            f"[funasr] selesai: {_n_fa_proc} diverifikasi (koreksi={_tot_ver}, celah={_tot_gap}), "
+            f"[funasr] selesai: 0 diverifikasi (koreksi=0, celah=0), "
             f"{_n_fa_skip} dilewati, {_dt_fa:.1f} dtk",
             flush=True,
         )
+    else:
+        _funasr_ready = True
+        try:
+            import gc
+            globals()["_engine"] = None
+            globals()["_CALIB_ENGINE"] = None
+            globals()["_CALIB_ENGINE_KEY"] = None
+            gc.collect()
+            _get_funasr_model()
+        except Exception as _fa_err:
+            _funasr_ready = False
+            _msg = f"[funasr] PERINGATAN: gagal memuat FunASR ({_fa_err}) — lanjut mode OCR murni"
+            dlog(_msg)
+            print(_msg, flush=True)
+
+        if _funasr_ready:
+            _fa_bar = tqdm(_fa_pending, desc="[funasr]", total=len(_fa_pending), mininterval=1.0)
+            for vid_path, stem, ep_json, payload in _fa_bar:
+                dur = float(payload.get("duration") or probe(vid_path)[0])
+                segs_ocr = (
+                    [dict(s) for s in payload["segments_ocr"]]
+                    if isinstance(payload.get("segments_ocr"), list)
+                    else [dict(s) for s in payload.get("segments", []) if s.get("source") != "funasr-gap"]
+                )
+                try:
+                    asr_segs = transcribe_episode_funasr_full(
+                        resolve_video_path(vid_path),
+                        dur,
+                        drama_context=globals().get("DRAMA_CONTEXT"),
+                        log_fn=dlog,
+                    )
+                    hyb_segs, _fastats = verify_episode_funasr_with_asr(
+                        segs_ocr,
+                        dur,
+                        asr_segs,
+                        strict_gaps=True,
+                        log_fn=dlog,
+                    )
+                except Exception as _ep_err:
+                    _wmsg = f"[funasr] {stem}: gagal ({_ep_err}), lanjut OCR apa adanya"
+                    dlog(_wmsg)
+                    print(_wmsg, flush=True)
+                    _n_fa_skip += 1
+                    continue
+                payload["segments_ocr"] = segs_ocr
+                payload["segments_hybrid"] = hyb_segs
+                payload["segments_asr"] = asr_segs
+                payload["segments"] = segs_ocr
+                payload["funasr_applied"] = True
+                payload["funasr_version"] = _fa_ver
+                write_json_atomic(ep_json, payload)
+                write_srt(segs_ocr, os.path.join(PER_EP_DIR, f"{stem}_zh.srt"), "text_zh")
+                _tot_ver += int((_fastats or {}).get("verified", 0))
+                _tot_gap += int((_fastats or {}).get("filled_gaps", 0))
+                _n_fa_proc += 1
+            _dt_fa = time.time() - _t_fa0
+            if isinstance(globals().get("STAGE_TIMES"), dict):
+                STAGE_TIMES["whisper"] = float(STAGE_TIMES.get("whisper", 0.0)) + _dt_fa
+            print(
+                f"[funasr] selesai: {_n_fa_proc} diverifikasi (koreksi={_tot_ver}, celah={_tot_gap}), "
+                f"{_n_fa_skip} dilewati, {_dt_fa:.1f} dtk",
+                flush=True,
+            )
 else:
     dlog("[whisper] dilewati (V3 pure OCR: WHISPER_ENABLED=False, ENABLE_FUNASR_VERIFY=False)")
     print("[whisper] dilewati (mode V3 OCR murni)", flush=True)

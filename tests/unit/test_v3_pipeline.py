@@ -2186,5 +2186,100 @@ def test_normalize_video_for_merge_cuda_zero_copy_fallback_and_skip_vf(tmp_path,
     assert "scale=" in vf_val and "fps=25/1" in vf_val
 
 
+def test_funasr_lazy_skips_model_load_when_all_episodes_applied(tmp_path):
+    from shared.funasr_verify import FUNASR_VERSION
+
+    ep_dir = tmp_path / "eps"
+    per_ep = tmp_path / "per_ep"
+    ep_dir.mkdir()
+    per_ep.mkdir()
+    vids = []
+    for idx in (1, 2):
+        vp = ep_dir / f"{idx:03d}.mp4"
+        vp.write_bytes(b"mp4")
+        vids.append(str(vp))
+        (per_ep / f"{idx:03d}_ocr.json").write_text(
+            json.dumps({
+                "duration": 2.0,
+                "funasr_applied": True,
+                "funasr_version": FUNASR_VERSION,
+                "segments": [{"start": 0.1, "end": 1.0, "text_zh": "你好"}],
+            }),
+            encoding="utf-8",
+        )
+
+    def _boom():
+        raise AssertionError("FunASR model should not load when all episodes are already applied")
+
+    ns_fa = {
+        "__name__": "__main__",
+        "EPISODES_DIR": str(ep_dir),
+        "PER_EP_DIR": str(per_ep),
+        "MAX_EPISODES": 10,
+        "WHISPER_ENABLED": False,
+        "ENABLE_FUNASR_VERIFY": True,
+        "FUNASR_VERSION": FUNASR_VERSION,
+        "STAGE_TIMES": {},
+        "list_episode_videos": lambda *_a, **_kw: vids,
+        "_get_funasr_model": _boom,
+    }
+    _exec_cell("cell_05_whisper.py", ns_fa)
+    assert ns_fa["STAGE_TIMES"].get("whisper", 0.0) >= 0.0
+
+
+def test_render_softsub_skips_unused_ass_in_srt_mode_and_preserves_mtime_in_ass_mode(tmp_path):
+    import time as _time
+
+    ep_dir = tmp_path / "eps"
+    per_ep = tmp_path / "per_ep"
+    hard_dir = tmp_path / "hard"
+    for d in (ep_dir, per_ep, hard_dir):
+        d.mkdir()
+    vid = ep_dir / "001.mp4"
+    _make_av_clip(vid, size="360x640", fps=24, sample_rate=44100, channels=2, dur=2)
+    (per_ep / "001_ocr.json").write_text(
+        json.dumps({
+            "episode": "001", "duration": 2.0, "width": 360, "height": 640,
+            "segments_ocr": [{"start": 0.2, "end": 1.0, "text_zh": "你好", "text_id": "Halo", "bbox": [0.2, 0.7, 0.8, 0.76], "track": "dialog"}],
+        }),
+        encoding="utf-8",
+    )
+    (per_ep / "001_id.srt").write_text("1\n00:00:00,200 --> 00:00:01,000\nHalo\n", encoding="utf-8")
+
+    # 1. Default SRT mode without KEEP_PER_EPISODE_MKV -> skips completely, no .ass created
+    ns_srt = {
+        "__name__": "__main__",
+        "OUTPUT_FORMAT": "softsub",
+        "SOFTSUB_CODEC": "srt",
+        "KEEP_PER_EPISODE_MKV": False,
+        "EPISODES_DIR": str(ep_dir),
+        "PER_EP_DIR": str(per_ep),
+        "HARDSUB_EP_DIR": str(hard_dir),
+        "MAX_EPISODES": 0,
+        "FONT_NAME": "Noto Sans",
+        "ROI": (0.04, 0.65, 0.96, 0.82),
+        "BLUR_PAD_X": 0.02,
+        "BLUR_PAD_Y": 0.01,
+        "normalize_segments": lambda segs: (list(segs), {}),
+        "assert_valid_segments": lambda segs, *a, **kw: None,
+    }
+    _exec_cell("cell_07_render.py", ns_srt)
+    assert ns_srt["render_softsub_episode"](str(vid), i=1, total=1) is None
+    assert not (per_ep / "001_id.ass").exists()
+
+    # 2. ASS mode -> first run writes .ass; second identical run skips and keeps mtime intact
+    ns_ass = dict(ns_srt, SOFTSUB_CODEC="ass")
+    _exec_cell("cell_07_render.py", ns_ass)
+    res1 = ns_ass["render_softsub_episode"](str(vid), i=1, total=1)
+    assert res1 == ("softsub-ass", 0.0)
+    ass_p = per_ep / "001_id.ass"
+    assert ass_p.exists()
+    mt1 = ass_p.stat().st_mtime_ns
+    _time.sleep(0.05)
+    res2 = ns_ass["render_softsub_episode"](str(vid), i=1, total=1)
+    assert res2 is None
+    assert ass_p.stat().st_mtime_ns == mt1
+
+
 
 

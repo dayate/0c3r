@@ -324,7 +324,29 @@ def _remote_merged_has_video(client, out_id):
     return False
 
 
-def _drive_push_series_state(client, base_folder_id, state_rec, local_root):
+def _snapshot_local_tree(directory, ignore_logs=False):
+    snap = {}
+    if not directory or not os.path.isdir(directory):
+        return snap
+    skip_suffixes = (".tmp", ".part", ".wav", ".pyc")
+    for cur, dirs, files in os.walk(directory):
+        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        for fn in files:
+            if fn.startswith(".") or fn.lower().endswith(skip_suffixes):
+                continue
+            full_p = os.path.join(cur, fn)
+            rel_p = os.path.relpath(full_p, directory).replace("\\", "/")
+            if ignore_logs and rel_p == "work/log-colab.txt":
+                continue
+            try:
+                st = os.stat(full_p)
+                snap[rel_p] = (st.st_size, st.st_mtime_ns)
+            except OSError:
+                continue
+    return snap
+
+
+def _drive_push_series_state(client, base_folder_id, state_rec, local_root, checkpoint=False):
     in_pair, out_pair = _find_local_series_state(local_root, expected_name=state_rec.get("orig_name"))
     target_in_st = in_pair[0] if in_pair else None
     target_out_st = out_pair[0] if out_pair else None
@@ -349,19 +371,40 @@ def _drive_push_series_state(client, base_folder_id, state_rec, local_root):
             target_out_st = "DONE"
         preserved_done = True
 
-    if in_pair is not None:
+    cur_snap = _snapshot_local_tree(local_out_dir, ignore_logs=True) if local_out_dir else {}
+    need_in_move = bool(
+        in_pair is not None
+        and (target_in_st, in_pair[1]) != state_rec.get("remote_in")
+        and state_rec.get("in_id")
+    )
+    need_out_move = bool(
+        out_pair is not None
+        and state_rec.get("out_id")
+        and old_out is not None
+        and (target_out_st, out_pair[1]) != old_out
+    )
+    if (
+        checkpoint
+        and not need_in_move
+        and not need_out_move
+        and state_rec.get("out_id")
+        and state_rec.get("last_out_snap") is not None
+        and cur_snap == state_rec.get("last_out_snap")
+    ):
+        return in_pair, out_pair
+
+    if need_in_move:
         _, cur_in_nm = in_pair
-        if (target_in_st, cur_in_nm) != state_rec.get("remote_in") and state_rec.get("in_id"):
-            in_root_id = client.ensure_folder(base_folder_id, "input")
-            dst_parent_id = client.ensure_folder(in_root_id, target_in_st)
-            client.move_rename_folder(
-                state_rec["in_id"],
-                state_rec.get("in_parent_id"),
-                dst_parent_id,
-                cur_in_nm,
-            )
-            state_rec["remote_in"] = (target_in_st, cur_in_nm)
-            state_rec["in_parent_id"] = dst_parent_id
+        in_root_id = client.ensure_folder(base_folder_id, "input")
+        dst_parent_id = client.ensure_folder(in_root_id, target_in_st)
+        client.move_rename_folder(
+            state_rec["in_id"],
+            state_rec.get("in_parent_id"),
+            dst_parent_id,
+            cur_in_nm,
+        )
+        state_rec["remote_in"] = (target_in_st, cur_in_nm)
+        state_rec["in_parent_id"] = dst_parent_id
 
     t0 = time.monotonic()
     uploaded = 0
@@ -370,7 +413,7 @@ def _drive_push_series_state(client, base_folder_id, state_rec, local_root):
         out_root_id = client.ensure_folder(base_folder_id, "output")
         dst_parent_id = client.ensure_folder(out_root_id, target_out_st)
         out_id = state_rec.get("out_id")
-        if out_id and old_out is not None and (target_out_st, cur_out_nm) != old_out:
+        if need_out_move:
             client.move_rename_folder(out_id, state_rec.get("out_parent_id"), dst_parent_id, cur_out_nm)
         elif not out_id:
             out_id = client.ensure_folder(dst_parent_id, cur_out_nm)
@@ -378,6 +421,7 @@ def _drive_push_series_state(client, base_folder_id, state_rec, local_root):
         state_rec["out_parent_id"] = dst_parent_id
         state_rec["remote_out"] = (target_out_st, cur_out_nm)
         uploaded = client.upload_tree(local_out_dir, out_id)
+        state_rec["last_out_snap"] = cur_snap
 
     label = (out_pair or in_pair or (None, state_rec.get("orig_name")))[1]
     if preserved_done:
@@ -611,6 +655,11 @@ def _run_remote_batch_drive_api(cfg, repo_dir, src_dir):
     print(f"[cli] Stages: {stage_lbl}", flush=True)
 
     def _init_rec(entry):
+        out_snap = None
+        if entry.get("out_status"):
+            pulled_out = os.path.join(local_root, "output", entry["out_status"], entry["name"])
+            if os.path.isdir(pulled_out):
+                out_snap = _snapshot_local_tree(pulled_out, ignore_logs=True)
         return {
             "orig_name": entry["name"],
             "remote_in": (entry["in_status"], entry["name"]),
@@ -619,6 +668,7 @@ def _run_remote_batch_drive_api(cfg, repo_dir, src_dir):
             "remote_out": (entry["out_status"], entry["name"]) if entry.get("out_status") else None,
             "out_id": entry.get("out_id"),
             "out_parent_id": entry.get("out_parent_id"),
+            "last_out_snap": out_snap,
         }
 
     if order == "stage_first":
@@ -645,7 +695,7 @@ def _run_remote_batch_drive_api(cfg, repo_dir, src_dir):
                     rec = rec_by_orig.get(s_name) or next((r for r in state_recs if r.get("cur_name") == s_name), None)
                     if rec:
                         try:
-                            _, out_p = _drive_push_series_state(client, base_folder_id, rec, local_root)
+                            _, out_p = _drive_push_series_state(client, base_folder_id, rec, local_root, checkpoint=True)
                             if out_p:
                                 rec["cur_name"] = out_p[1]
                         except Exception as ex:
@@ -699,7 +749,7 @@ def _run_remote_batch_drive_api(cfg, repo_dir, src_dir):
                 last_stg["v"] = stg
                 if prev and prev != "extract":
                     try:
-                        _drive_push_series_state(client, base_folder_id, state_rec, local_root)
+                        _drive_push_series_state(client, base_folder_id, state_rec, local_root, checkpoint=True)
                     except Exception as ex:
                         print(f"[drive-api] PERINGATAN checkpoint {entry['name']}: {ex}", flush=True)
 

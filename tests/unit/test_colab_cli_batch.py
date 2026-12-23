@@ -901,3 +901,53 @@ def test_drive_push_preserves_done_when_remote_merged_video_exists(tmp_path):
     assert state_rec["remote_in"] == ("ON-PROGRESS", "Hati yang Liar")
     assert state_rec["remote_out"] == ("ON-PROGRESS", "Hati yang Liar")
     assert len(fc.moved) == 2
+
+
+def test_drive_push_checkpoint_skips_noop_and_log_only_changes(tmp_path):
+    class _FakeClient:
+        def __init__(self):
+            self.moved = []
+            self.uploaded = []
+
+        def ensure_folder(self, parent_id, name):
+            return f"{parent_id}/{name}"
+
+        def move_rename_folder(self, folder_id, old_parent_id, new_parent_id, new_name):
+            self.moved.append((folder_id, old_parent_id, new_parent_id, new_name))
+
+        def upload_tree(self, local_dir, parent_id):
+            self.uploaded.append((local_dir, parent_id))
+            return 1
+
+    local_root = tmp_path / "duanju"
+    (local_root / "input" / "ON-PROGRESS" / "Demo").mkdir(parents=True)
+    out_dir = local_root / "output" / "ON-PROGRESS" / "Demo"
+    (out_dir / "per_episode").mkdir(parents=True)
+    (out_dir / "work").mkdir(parents=True)
+    (out_dir / "work" / "log-colab.txt").write_text("line1\n", encoding="utf-8")
+
+    fc = _FakeClient()
+    state_rec = {
+        "orig_name": "Demo",
+        "remote_in": ("ON-PROGRESS", "Demo"),
+        "in_id": "i-demo",
+        "in_parent_id": "in-op",
+        "remote_out": ("ON-PROGRESS", "Demo"),
+        "out_id": "o-demo",
+        "out_parent_id": "out-op",
+        "last_out_snap": colab_cli_runner._snapshot_local_tree(str(out_dir), ignore_logs=True),
+    }
+
+    # Log-only change -> checkpoint push skips upload_tree completely
+    (out_dir / "work" / "log-colab.txt").write_text("line1\nline2\n", encoding="utf-8")
+    colab_cli_runner._drive_push_series_state(fc, "base", state_rec, str(local_root), checkpoint=True)
+    assert fc.uploaded == []
+
+    # Final push (checkpoint=False) always uploads (including log-colab.txt)
+    colab_cli_runner._drive_push_series_state(fc, "base", state_rec, str(local_root), checkpoint=False)
+    assert len(fc.uploaded) == 1
+
+    # Real artifact change -> checkpoint push DOES upload
+    (out_dir / "per_episode" / "001_id.srt").write_text("1\n00:00:00,000 --> 00:00:01,000\nHalo\n", encoding="utf-8")
+    colab_cli_runner._drive_push_series_state(fc, "base", state_rec, str(local_root), checkpoint=True)
+    assert len(fc.uploaded) == 2
