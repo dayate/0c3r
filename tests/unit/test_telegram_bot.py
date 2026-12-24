@@ -301,3 +301,67 @@ def test_launch_batch_cmd_refuses_when_detached_colab_gpu_active(monkeypatch):
     assert sent[-1][2]["reply_markup"]["inline_keyboard"][0][0]["text"] == "Kill GPU Sekarang"
 
 
+def test_build_status_html_clean_idle_vs_active_and_error(tmp_path, monkeypatch):
+    bot = tb.SubaTelegramBot("dummy", [42])
+    monkeypatch.setattr(tb, "parse_free_quota_from_colab_log", lambda *a, **kw: None)
+    monkeypatch.setattr(bot, "get_colab_usage", lambda force=False: (0, "Current balance: 0.00 compute units"))
+
+    done_info = {
+        "name": "run-done.log",
+        "path": str(tmp_path / "run-done.log"),
+        "mtime": time.time(),
+        "mtime_str": "11:30:00 WIB",
+        "start_ts": time.time() - 60,
+        "series_idx": "1/1",
+        "series_name": "Goda-godaan Kecil Tuan Pei",
+        "stage": "merge_vid",
+        "progress_frac": "84/84",
+        "progress_pct": "100%",
+        "progress_detail": "",
+        "last_drive": "",
+        "batch_done": True,
+        "session_stopped": True,
+        "has_incomplete": False,
+        "series_outcomes": [{"name": "Goda-godaan Kecil Tuan Pei", "status": "DONE", "size": "602.7 MB", "url": "https://drive.google.com/file/d/abc/view", "url_name": "x.mkv"}],
+        "recent_errors": [],
+    }
+    monkeypatch.setattr(tb, "parse_latest_log", lambda tail_n=10: dict(done_info))
+    monkeypatch.setattr(tb, "find_active_batch_pids", lambda: [])
+    monkeypatch.setattr(bot, "get_colab_sessions", lambda force=False: (0, "[colab] No active sessions found on server."))
+
+    idle_html = bot.build_status_html()
+    assert "<b>SUBA</b> • <b>IDLE</b>" in idle_html
+    assert "Tidak ada batch berjalan." in idle_html
+    assert "Goda-godaan Kecil Tuan Pei" not in idle_html
+    assert "merge_vid" not in idle_html
+    assert "100%" not in idle_html
+    assert "Update " not in idle_html
+    assert "<b>GPU:</b>" in idle_html
+
+    # Active batch shows progress details
+    active_info = dict(done_info, batch_done=False, session_stopped=False, progress_frac="40/84", progress_pct="48%")
+    monkeypatch.setattr(tb, "parse_latest_log", lambda tail_n=10: dict(active_info))
+    monkeypatch.setattr(tb, "find_active_batch_pids", lambda: [(999, time.time() - 120, "colab_batch.py run")])
+    act_html = bot.build_status_html()
+    assert "<b>AKTIF</b>" in act_html
+    assert "Goda-godaan Kecil Tuan Pei" in act_html
+    assert "merge_vid" in act_html
+    assert "48%" in act_html
+
+    # Detached GPU in cloud shows series + hint
+    monkeypatch.setattr(tb, "find_active_batch_pids", lambda: [])
+    monkeypatch.setattr(bot, "get_colab_sessions", lambda force=False: (0, "[suba-batch] abc123 | Hardware: T4 | Shape: Standard | Variant: GPU"))
+    det_html = bot.build_status_html()
+    assert "Goda-godaan Kecil Tuan Pei" in det_html
+    assert "GPU Colab masih aktif di cloud" in det_html
+
+    # Abnormal stop with no GPU still surfaces error
+    err_info = dict(done_info, batch_done=False, session_stopped=False, recent_errors=["ERROR: boom"])
+    monkeypatch.setattr(tb, "parse_latest_log", lambda tail_n=10: dict(err_info))
+    monkeypatch.setattr(bot, "get_colab_sessions", lambda force=False: (0, "[colab] No active sessions found on server."))
+    err_html = bot.build_status_html()
+    assert "<b>Error:</b>" in err_html
+    assert "ERROR: boom" in err_html
+
+
+

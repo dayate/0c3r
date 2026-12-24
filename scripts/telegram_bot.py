@@ -1303,6 +1303,19 @@ class SubaTelegramBot:
     def build_status_html(self, force_colab=False, auto_on=False):
         pids = find_active_batch_pids()
         info = parse_latest_log(tail_n=10)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+            f_sess = ex.submit(self.get_colab_sessions, force_colab)
+            f_usage = ex.submit(self.get_colab_usage, force_colab)
+            rc, colab_out = f_sess.result()
+            rc_u, usage_out = f_usage.result()
+        gpu_txt = _compact_colab_sessions(rc, colab_out)
+        gpu_active = bool(rc == 0 and COLAB_LINE_RE.search(colab_out or ""))
+        is_clean_idle = (
+            (not pids)
+            and (not gpu_active)
+            and (not info or info.get("batch_done") or info.get("session_stopped"))
+        )
+
         if pids:
             elapsed = _compute_batch_elapsed(pids, info)
             dur = f" ({fmt_duration(elapsed)})" if elapsed is not None else ""
@@ -1311,7 +1324,9 @@ class SubaTelegramBot:
             lines = ["<b>SUBA</b> • <b>IDLE</b>"]
         lines.append("")
 
-        if info:
+        if is_clean_idle:
+            lines.append("<i>Tidak ada batch berjalan.</i>")
+        elif info:
             if info["series_name"]:
                 idx = f"[{info['series_idx']}] " if info["series_idx"] else ""
                 lines.append(f"<b>Series:</b> {esc(idx + _short_series_name(info['series_name'], 32))}")
@@ -1326,31 +1341,15 @@ class SubaTelegramBot:
                 lines.append(f"<i>{esc(tail)}</i>")
             if pids and info["last_drive"] and info["last_drive"].startswith(("pull ", "upload ")):
                 lines.append(f"<b>Drive:</b>  {esc(_compact_drive(info['last_drive']))}")
-            if not pids:
-                if info["batch_done"] and info.get("has_incomplete"):
-                    lines.append("<b>Hasil:</b>  Selesai (ada INCOMPLETE)")
-                elif info["batch_done"]:
-                    lines.append("<b>Hasil:</b>  Selesai")
-                elif info["recent_errors"]:
-                    lines.append(f"<b>Error:</b>  <code>{esc(info['recent_errors'][-1][:100])}</code>")
-        else:
-            lines.append("<i>Belum ada riwayat batch.</i>")
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
-            f_sess = ex.submit(self.get_colab_sessions, force_colab)
-            f_usage = ex.submit(self.get_colab_usage, force_colab)
-            rc, colab_out = f_sess.result()
-            rc_u, usage_out = f_usage.result()
-        gpu_txt = _compact_colab_sessions(rc, colab_out)
-        gpu_active = bool(rc == 0 and COLAB_LINE_RE.search(colab_out or ""))
-        if not pids and info:
-            for rec in info.get("series_outcomes") or ():
-                if rec.get("status") == "DONE" and rec.get("url"):
-                    lbl = "MKV" if (rec.get("url_name") or "").lower().endswith(".mkv") else "Video"
-                    lines.append(f"<b>{lbl}:</b> <a href=\"{esc(rec['url'])}\">{esc(rec['url'])}</a>")
-                    break
-            if gpu_active:
+            if not pids and info["recent_errors"]:
+                lines.append(f"<b>Error:</b>  <code>{esc(info['recent_errors'][-1][:100])}</code>")
+            if not pids and gpu_active:
                 lines.append("<i>GPU Colab masih aktif di cloud (cek hasil setelah selesai).</i>")
+        elif gpu_active:
+            lines.append("<i>GPU Colab masih aktif di cloud (cek hasil setelah selesai).</i>")
+        else:
+            lines.append("<i>Tidak ada batch berjalan.</i>")
+
         fq = parse_free_quota_from_colab_log()
         gpu_extra = ""
         if fq and fq.get("remaining_tokens", 0) > 0:
@@ -1365,7 +1364,7 @@ class SubaTelegramBot:
         lines.append(f"<b>GPU:</b> {gpu_txt}{esc(gpu_extra)}")
 
         foot_bits = []
-        if info:
+        if not is_clean_idle and info:
             foot_bits.append(f"Update {info['mtime_str']}")
         if auto_on:
             foot_bits.append(f"Auto {self.auto_refresh_interval}d")
@@ -2025,7 +2024,7 @@ class SubaTelegramBot:
                         continue
                     mid = entry["message_id"]
                     if now >= entry.get("expires_at", 0.0) or not is_running:
-                        final_html = self.build_status_html(force_colab=False, auto_on=False)
+                        final_html = self.build_status_html(force_colab=True, auto_on=False)
                         self.edit(cid, mid, final_html, reply_markup=kb_status(auto_on=False, interval_s=self.auto_refresh_interval))
                         with self._lock:
                             cur = self._live_status.get(cid)
