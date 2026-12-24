@@ -374,18 +374,31 @@ def parse_drama_json(path):
     except (TypeError, ValueError):
         ep_count = len(ep_ids)
     chars = []
+    seen_chars = set()
+
+    def _add_char(raw_role, gender="unknown"):
+        cz = str(raw_role or "").strip()
+        if cz.startswith("饰 ") or cz.startswith("饰"):
+            stripped = re.sub(r"^饰\s*", "", cz).strip()
+            if stripped:
+                cz = stripped
+        if not cz or _is_generic_role_name(cz) or cz in seen_chars:
+            return
+        seen_chars.add(cz)
+        chars.append({"name": "", "zh": cz, "aliases": [], "gender": str(gender or "unknown").strip().lower(), "note": ""})
+
     for c in (data.get("cast") or []):
         if isinstance(c, dict):
-            cz = str(c.get("role") or c.get("character") or c.get("zh") or c.get("name") or "").strip()
-            cg = str(c.get("gender") or "unknown").strip().lower()
+            _add_char(c.get("role") or c.get("character") or c.get("zh") or c.get("name"), c.get("gender"))
         elif isinstance(c, str):
-            cz = c.strip()
-            cg = "unknown"
-        else:
-            continue
-        if cz and not _is_generic_role_name(cz):
-            chars.append({"name": "", "zh": cz, "aliases": [], "gender": cg, "note": ""})
+            _add_char(c)
+
+    for c in (data.get("creatorItems") or []):
+        if isinstance(c, dict):
+            _add_char(c.get("role") or c.get("character") or c.get("zh"), c.get("gender"))
+
     return {
+        "series_id": str(data.get("id") or data.get("series_id") or "").strip(),
         "title_zh": title_zh,
         "intro_zh": intro_zh,
         "tags": tags,
