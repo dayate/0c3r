@@ -45,6 +45,7 @@ DRIVE_RE = re.compile(r"^\s*\[drive\] (pull|push|upload) (.+)")
 UPLOAD_100_RE = re.compile(r"^\s*\[drive\] upload (.+?):\s*100%\s*\(([^)]+)\)")
 PUSH_DONE_RE = re.compile(r"^\s*\[drive\] push (.+?)\s*->\s*in=(\S+),\s*out=(\S+)")
 DRIVE_URL_RE = re.compile(r"^\s*\[drive\] url (.+?)\s*\|\s*(.+?)\s*->\s*(https://\S+)")
+RENAME_RE = re.compile(r"^\[rename\] Folder series otomatis diubah:\s*'(.+?)'\s*->\s*'(.+?)'")
 INCOMPLETE_RE = re.compile(r"^\[batch\] (.+?): masih belum lengkap setelah retry")
 ERROR_RE = re.compile(r"(ERROR|Traceback|RuntimeError|gagal:|FAILED)", re.IGNORECASE)
 WARN_RE = re.compile(r"(PERINGATAN|masih belum lengkap|gagal|WARNING)", re.IGNORECASE)
@@ -275,6 +276,26 @@ def parse_log_file(path, tail_n=25):
 
     for line in lines:
         s = line.strip()
+        m_rn = RENAME_RE.match(s)
+        if m_rn:
+            old_nm, new_nm = m_rn.group(1).strip(), m_rn.group(2).strip()
+            if old_nm in outcomes:
+                old_rec = outcomes.pop(old_nm)
+                if new_nm in outcomes:
+                    dst_rec = outcomes[new_nm]
+                    for fk in ("size", "url", "url_name", "note"):
+                        if not dst_rec.get(fk) and old_rec.get(fk):
+                            dst_rec[fk] = old_rec[fk]
+                    if dst_rec.get("status") == "ON-PROGRESS" and old_rec.get("status") in ("DONE", "INCOMPLETE"):
+                        dst_rec["status"] = old_rec["status"]
+                else:
+                    old_rec["name"] = new_nm
+                    outcomes[new_nm] = old_rec
+            else:
+                _ensure_outcome(new_nm)
+            if info["series_name"] == old_nm:
+                info["series_name"] = new_nm
+            continue
         m_st = SERIES_STAGE_RE.match(s)
         if m_st:
             info["series_idx"] = m_st.group(1)
@@ -953,6 +974,106 @@ def _trim_pre_lines(lines, header_len, max_len=MAX_MSG_LEN):
     return "\n".join(kept)
 
 
+def lookup_drive_done_videos(series_names, repo_dir=SUBA_REPO):
+    names = [str(n or "").strip() for n in (series_names or ()) if str(n or "").strip()]
+    if not names:
+        return {}
+    res = {}
+    try:
+        src_dir = os.path.join(repo_dir, "notebook", "src")
+        for p in (repo_dir, src_dir):
+            if os.path.isdir(p) and p not in sys.path:
+                sys.path.insert(0, p)
+        import colab_batch
+        import colab_cli_runner
+        from shared.gdrive_api import GDriveClient
+
+        env = colab_batch.load_env_file(os.path.join(repo_dir, ".env.colab"))
+        rclone_conf = colab_batch.find_rclone_config()
+        remote = env.get("RCLONE_REMOTE", "gdrive")
+        subpath = env.get("RCLONE_DRIVE_SUBPATH", "duanju").strip("/")
+        creds = colab_batch.extract_rclone_oauth_creds(rclone_conf, remote)
+        client = GDriveClient(
+            creds["GDRIVE_CLIENT_ID"],
+            creds["GDRIVE_CLIENT_SECRET"],
+            creds["GDRIVE_REFRESH_TOKEN"],
+        )
+        base_id = client.resolve_path(subpath, create=False)
+        if not base_id:
+            return {}
+        out_root = client.find_child(base_id, "output", folders_only=True)
+        if not out_root:
+            return {}
+        done_root = client.find_child(out_root["id"], "DONE", folders_only=True)
+        if not done_root:
+            return {}
+        for sn in dict.fromkeys(names):
+            sf = client.find_child(done_root["id"], sn, folders_only=True)
+            if not sf:
+                continue
+            mv = colab_cli_runner._find_remote_merged_video_item(client, sf["id"])
+            if not mv:
+                continue
+            mv_name, mv_id = mv
+            size_str = ""
+            try:
+                mf = client.find_child(sf["id"], "merged", folders_only=True)
+                if mf:
+                    for item in (client.list_children(mf["id"], folders_only=False) or ()):
+                        if str(item.get("id") or "") == mv_id:
+                            sz_b = int(item.get("size") or 0)
+                            if sz_b > 0:
+                                size_str = f"{sz_b / 1048576.0:.1f} MB"
+                            break
+            except Exception:
+                pass
+            res[sn] = {
+                "url": f"https://drive.google.com/file/d/{mv_id}/view",
+                "url_name": mv_name,
+                "size": size_str,
+            }
+    except Exception:
+        return {}
+    return res
+
+
+def enrich_outcomes_with_drive_urls(info_fin, lookup_fn=None):
+    if not info_fin or not info_fin.get("series_outcomes"):
+        return info_fin
+    need = [
+        r["name"]
+        for r in info_fin["series_outcomes"]
+        if r.get("status") != "INCOMPLETE" and (r.get("status") != "DONE" or not r.get("url"))
+    ]
+    if not need:
+        return info_fin
+    try:
+        found = (lookup_fn or lookup_drive_done_videos)(need) or {}
+    except Exception:
+        found = {}
+    for rec in info_fin["series_outcomes"]:
+        hit = found.get(rec["name"])
+        if not hit or not hit.get("url"):
+            continue
+        rec["status"] = "DONE"
+        cur_is_mkv = (rec.get("url_name") or "").lower().endswith(".mkv")
+        new_is_mkv = (hit.get("url_name") or "").lower().endswith(".mkv")
+        if not rec.get("url") or (not cur_is_mkv and new_is_mkv):
+            rec["url"] = hit["url"]
+            rec["url_name"] = hit.get("url_name", "")
+        if not rec.get("size") and hit.get("size"):
+            rec["size"] = hit["size"]
+    if (
+        info_fin["series_outcomes"]
+        and not info_fin.get("has_incomplete")
+        and all(r.get("status") == "DONE" for r in info_fin["series_outcomes"])
+    ):
+        if not info_fin.get("batch_done"):
+            info_fin["batch_done"] = True
+            info_fin["recovered_via_drive"] = True
+    return info_fin
+
+
 def build_batch_done_notification(info_fin, rc_col, col_out, token=""):
     gpu_still_on = bool(rc_col == 0 and COLAB_LINE_RE.search(col_out or ""))
     if info_fin and info_fin["batch_done"]:
@@ -969,6 +1090,8 @@ def build_batch_done_notification(info_fin, rc_col, col_out, token=""):
         if info_fin.get("start_ts") and info_fin["mtime"] >= info_fin["start_ts"]:
             dur_txt = f" • {fmt_duration(info_fin['mtime'] - info_fin['start_ts'])}"
         parts.append(f"<b>Log:</b> <code>{esc(info_fin['name'])}</code> ({info_fin['size_kb']} KB{dur_txt})")
+        if info_fin.get("recovered_via_drive"):
+            parts.append("<i>(Terverifikasi selesai di Google Drive setelah koneksi log terputus)</i>")
         if info_fin.get("series_outcomes"):
             parts.append("<b>Ringkasan Series:</b>")
             for rec in info_fin["series_outcomes"]:
@@ -1219,6 +1342,15 @@ class SubaTelegramBot:
             rc, colab_out = f_sess.result()
             rc_u, usage_out = f_usage.result()
         gpu_txt = _compact_colab_sessions(rc, colab_out)
+        gpu_active = bool(rc == 0 and COLAB_LINE_RE.search(colab_out or ""))
+        if not pids and info:
+            for rec in info.get("series_outcomes") or ():
+                if rec.get("status") == "DONE" and rec.get("url"):
+                    lbl = "MKV" if (rec.get("url_name") or "").lower().endswith(".mkv") else "Video"
+                    lines.append(f"<b>{lbl}:</b> <a href=\"{esc(rec['url'])}\">{esc(rec['url'])}</a>")
+                    break
+            if gpu_active:
+                lines.append("<i>GPU Colab masih aktif di cloud (cek hasil setelah selesai).</i>")
         fq = parse_free_quota_from_colab_log()
         gpu_extra = ""
         if fq and fq.get("remaining_tokens", 0) > 0:
@@ -1341,6 +1473,22 @@ class SubaTelegramBot:
                 self.edit(chat_id, edit_mid, msg, reply_markup=kb_status(is_running=True))
             else:
                 self.send(chat_id, msg, reply_markup=kb_status(is_running=True))
+            return False
+        rc_c, col_out = self.get_colab_sessions(force=True)
+        if rc_c == 0 and COLAB_LINE_RE.search(col_out or ""):
+            msg = (
+                "<b>Sesi GPU Colab masih aktif di cloud.</b>\n"
+                "Kemungkinan batch sebelumnya masih berjalan (mis. setelah container restart). "
+                "Tunggu selesai atau hentikan GPU dulu dengan <code>/stop</code>."
+            )
+            kb = {"inline_keyboard": [
+                [{"text": "Kill GPU Sekarang", "callback_data": "cb:confirm_ask:colabstop"}],
+                [{"text": "Lihat Status", "callback_data": "cb:status"}],
+            ]}
+            if edit_mid is not None:
+                self.edit(chat_id, edit_mid, msg, reply_markup=kb)
+            else:
+                self.send(chat_id, msg, reply_markup=kb)
             return False
         sess_name = f"suba-job-{datetime.datetime.now(tz=WIB).strftime('%H%M%S')}"
         rc, out = run_cmd(["tmux", "new-session", "-d", "-s", sess_name, "--", *run_cmd_args], timeout=15)
@@ -1781,6 +1929,8 @@ class SubaTelegramBot:
             flush=True,
         )
         stuck_alerted_key = None
+        was_detached_gpu = False
+        notified_done_log = None
         tick = 0
         while not self._stop_event.wait(self.watch_interval):
             tick += 1
@@ -1836,12 +1986,29 @@ class SubaTelegramBot:
                 else:
                     stuck_alerted_key = None
 
+                if is_running:
+                    was_detached_gpu = False
+                elif info and not info["batch_done"] and info["path"] != notified_done_log and tick % 4 == 0:
+                    rc_c, col_out = self.get_colab_sessions(force=True)
+                    gpu_now = bool(rc_c == 0 and COLAB_LINE_RE.search(col_out or ""))
+                    if was_detached_gpu and not gpu_now:
+                        info_fin = parse_latest_log(tail_n=12)
+                        enrich_outcomes_with_drive_urls(info_fin)
+                        if info_fin and info_fin.get("batch_done"):
+                            msg_head, reply_kb = build_batch_done_notification(info_fin, rc_c, col_out, token=self.token)
+                            self.broadcast(msg_head, reply_markup=reply_kb)
+                            notified_done_log = info_fin["path"]
+                    was_detached_gpu = gpu_now
+
                 if was_running and not is_running:
                     time.sleep(3)
                     info_fin = parse_latest_log(tail_n=12)
+                    enrich_outcomes_with_drive_urls(info_fin)
                     rc_col, col_out = self.get_colab_sessions(force=True)
                     msg_head, reply_kb = build_batch_done_notification(info_fin, rc_col, col_out, token=self.token)
                     self.broadcast(msg_head, reply_markup=reply_kb)
+                    if info_fin:
+                        notified_done_log = info_fin["path"]
                     last_series_key = None
 
                 # Auto-refresh active /live status messages (rate-limit safe)

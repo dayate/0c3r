@@ -236,3 +236,68 @@ def test_parse_drive_url_and_batch_done_notification(tmp_path):
     assert first_btn["text"] == "Buka MKV di Drive"
     assert first_btn["url"] == "https://drive.google.com/file/d/mkvid/view"
 
+
+def test_parse_rename_dedup_and_drive_recovery(tmp_path):
+    log_p = tmp_path / "run-20261224-102310.log"
+    log_p.write_text(
+        "\n".join([
+            "[cli] [1/1] 7510151965645474878_裴先生的小撩精 | stage=calibrate",
+            "[rename] Folder series otomatis diubah: '7510151965645474878_裴先生的小撩精' -> 'Goda-godaan Kecil Tuan Pei'",
+            "[cli] [1/1] Goda-godaan Kecil Tuan Pei | stage=ocr",
+            "[cli] [ocr] 78/84 (93%) | 11.7s/ep | ETA 01:10",
+            "[drive-api] Tidak ada series cocok untuk selection=['7510151965645474878_裴先生的小撩精'].",
+            "[colab] Stopping session 'suba-batch'...",
+            "[colab] Session terminated.",
+        ]),
+        encoding="utf-8",
+    )
+    info = tb.parse_log_file(str(log_p), tail_n=10)
+    assert len(info["series_outcomes"]) == 1
+    assert info["series_outcomes"][0]["name"] == "Goda-godaan Kecil Tuan Pei"
+    assert info["batch_done"] is False
+
+    seen = []
+
+    def _fake_lookup(names):
+        seen.extend(names)
+        return {
+            "Goda-godaan Kecil Tuan Pei": {
+                "url": "https://drive.google.com/file/d/1hIgeay8s0KVtJTf-foxLfLv-jiYRjlh4/view",
+                "url_name": "Goda-godaan Kecil Tuan Pei - Full ID Softsub.mkv",
+                "size": "602.7 MB",
+            }
+        }
+
+    tb.enrich_outcomes_with_drive_urls(info, lookup_fn=_fake_lookup)
+    assert seen == ["Goda-godaan Kecil Tuan Pei"]
+    assert info["batch_done"] is True
+    assert info["recovered_via_drive"] is True
+    rec = info["series_outcomes"][0]
+    assert rec["status"] == "DONE"
+    assert rec["size"] == "602.7 MB"
+    assert rec["url"] == "https://drive.google.com/file/d/1hIgeay8s0KVtJTf-foxLfLv-jiYRjlh4/view"
+
+    msg_html, kb = tb.build_batch_done_notification(info, 0, "[colab] No active sessions found on server.")
+    assert "<b>BATCH SUBA SELESAI</b>" in msg_html
+    assert "Terverifikasi selesai di Google Drive" in msg_html
+    assert 'href="https://drive.google.com/file/d/1hIgeay8s0KVtJTf-foxLfLv-jiYRjlh4/view"' in msg_html
+    assert kb["inline_keyboard"][0][0]["text"] == "Buka MKV di Drive"
+
+
+def test_launch_batch_cmd_refuses_when_detached_colab_gpu_active(monkeypatch):
+    bot = tb.SubaTelegramBot("dummy", [42])
+    sent = []
+    monkeypatch.setattr(tb, "find_active_batch_pids", lambda: [])
+    monkeypatch.setattr(
+        bot, "get_colab_sessions",
+        lambda force=False: (0, "[suba-batch] abc123 | Hardware: T4 | Shape: Standard | Variant: GPU"),
+    )
+    monkeypatch.setattr(bot, "send", lambda cid, txt, **kw: sent.append((cid, txt, kw)) or 1)
+    monkeypatch.setattr(tb, "run_cmd", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not launch tmux")))
+
+    ok = bot._launch_batch_cmd(42, [tb.SUBA_BIN, "run", "--series", "ALL_ACTIVE"])
+    assert ok is False
+    assert sent and "GPU Colab masih aktif di cloud" in sent[-1][1]
+    assert sent[-1][2]["reply_markup"]["inline_keyboard"][0][0]["text"] == "Kill GPU Sekarang"
+
+
