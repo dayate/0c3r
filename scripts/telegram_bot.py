@@ -613,10 +613,10 @@ def build_cmd_from_draft(draft, smap):
         names = [smap[n] for n in s_nums if n in smap]
         if names:
             cmd.extend(["--series", *names])
+        else:
+            cmd.extend(["--series", "ALL" if draft.get("include_done") else "ALL_ACTIVE"])
     else:
-        cmd.extend(["--series", "ALL_ACTIVE"])
-    if draft.get("include_done"):
-        cmd.append("--include-done")
+        cmd.extend(["--series", "ALL" if draft.get("include_done") else "ALL_ACTIVE"])
     stages = _draft_stage_list(draft)
     if set(stages) != set(ORDERED_STAGES):
         cmd.extend(["--stages", ",".join(stages)])
@@ -1407,6 +1407,7 @@ class SubaTelegramBot:
 
     def _parse_run_args(self, tokens):
         cmd = [SUBA_BIN, "run"]
+        want_done = False
         for tok in tokens:
             low = tok.lower()
             if low == "noasr":
@@ -1424,7 +1425,7 @@ class SubaTelegramBot:
             elif low == "perep":
                 cmd.append("--per-episode-mkv")
             elif low == "done":
-                cmd.append("--include-done")
+                want_done = True
             elif low == "all":
                 cmd.extend(["--series", "ALL_ACTIVE"])
             elif low.startswith("source="):
@@ -1463,6 +1464,8 @@ class SubaTelegramBot:
                     "Opsi valid: all, done, hardsub, ass, srt, source=<ocr|hybrid|asr>, "
                     "perep, noasr, 720p, keep, max=<N>, stages=<a,b>, series=<1,2>"
                 )
+        if want_done and "ALL_ACTIVE" in cmd:
+            cmd[cmd.index("ALL_ACTIVE")] = "ALL"
         return cmd
 
     def _launch_batch_cmd(self, chat_id, run_cmd_args, edit_mid=None, summary_html=None):

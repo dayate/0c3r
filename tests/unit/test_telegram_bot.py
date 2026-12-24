@@ -71,7 +71,7 @@ def test_parse_run_args_all_v3_options(monkeypatch):
     ])
     assert calls["n"] == 2  # auto-refreshed when #2 missing from cache
     assert "--series" in cmd and "Drama Satu" in cmd and "Drama Dua" in cmd
-    assert "--include-done" in cmd
+    assert "--include-done" not in cmd
     assert "--stages" in cmd and "merge_vid" in cmd
     assert "--hardsub" in cmd
     assert "--hardsub-source" in cmd and "hybrid" in cmd
@@ -99,7 +99,7 @@ def test_run_wizard_draft_to_cmd_and_callbacks(monkeypatch):
     d2["output_fmt"] = "ass"
     d2["no_asr"] = True
     assert tb.build_cmd_from_draft(d2, smap) == [
-        tb.SUBA_BIN, "run", "--series", "Drama B", "--include-done",
+        tb.SUBA_BIN, "run", "--series", "Drama B",
         "--stages", "merge_vid", "--softsub-codec", "ass", "--no-asr",
     ]
 
