@@ -517,6 +517,8 @@ def _translate_segments_episode_mode(segs, bar=None, stem=""):
     n_passthrough = n_noise = 0
     ep_items = []
     for idx, s in enumerate(segs):
+        if s.get("drop"):
+            continue
         zh = (s.get("text_zh") or "").strip()
         if not zh:
             s["text_id"] = ""
@@ -870,6 +872,54 @@ def _track_missing_count(segs):
     )
 
 
+def _reuse_ocr_translations_for_hybrid(ocr_segs, hyb_segs):
+    exact_map = {}
+    start_map = {}
+    for s in (ocr_segs or ()):
+        zh = (s.get("text_zh") or "").strip()
+        if not zh:
+            continue
+        is_drop = bool(s.get("drop"))
+        tid = (s.get("text_id") or "").strip()
+        if not is_drop and not tid:
+            continue
+        try:
+            st2 = round(float(s.get("start", 0.0)), 2)
+            en2 = round(float(s.get("end", 0.0)), 2)
+        except (TypeError, ValueError):
+            continue
+        val = (tid, is_drop)
+        exact_map.setdefault((st2, en2, zh), val)
+        start_map.setdefault((st2, zh), val)
+
+    reused = 0
+    for s in (hyb_segs or ()):
+        if s.get("drop") or (s.get("text_id") or "").strip():
+            continue
+        src = str(s.get("source") or "").strip().lower()
+        if src in ("funasr-gap", "funasr-verify"):
+            continue
+        zh = (s.get("text_zh") or "").strip()
+        if not zh:
+            continue
+        try:
+            st2 = round(float(s.get("start", 0.0)), 2)
+            en2 = round(float(s.get("end", 0.0)), 2)
+        except (TypeError, ValueError):
+            continue
+        hit = exact_map.get((st2, en2, zh)) or start_map.get((st2, zh))
+        if hit is None:
+            continue
+        tid, is_drop = hit
+        if is_drop:
+            s["drop"] = True
+            s["text_id"] = ""
+        else:
+            s["text_id"] = tid
+        reused += 1
+    return reused
+
+
 def _translate_extra_track(segs, stem, tag, label, out_srt, bar=None):
     if not isinstance(segs, list) or not segs:
         return segs, True
@@ -1014,12 +1064,16 @@ def translate_episode(vid_path, i=None, total=None, bar=None):
             if s.get("drop"):
                 row["reason"] = "noise_pendek"
             _nonzh.append(row)
+    ocr_pre_norm = [dict(s) for s in segs]
     segs = merge_consecutive_duplicate_id(segs)
     segs, _nstats = normalize_segments(segs)
     assert_valid_segments(segs, where=f"translate {stem}")
     payload["segments"] = segs
     payload["segments_ocr"] = segs
     if hyb_raw:
+        _reused_hyb = _reuse_ocr_translations_for_hybrid(ocr_pre_norm, hyb_raw)
+        if _reused_hyb:
+            dlog(f"[tr] {tag}{stem} (hybrid): reuse {_reused_hyb}/{len(hyb_raw)} segmen dari OCR")
         hyb_done, _hyb_ok = _translate_extra_track(hyb_raw, stem, tag, "hybrid", out_hyb_srt, bar=bar)
         payload["segments_hybrid"] = hyb_done
     if asr_raw:

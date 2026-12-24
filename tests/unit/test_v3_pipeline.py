@@ -2352,5 +2352,128 @@ def test_funasr_wav_prefetch_runs_and_cleans_up(tmp_path):
     assert list(audio_dir.glob("*.wav")) == []
 
 
+def test_hybrid_reuses_ocr_translations_episode_mode(tmp_path, monkeypatch):
+    ns = _load_cfg_ns(tmp_path)
+    ns["MAX_EPISODES"] = 0
+    ns["TRANSLATE_MODE"] = "episode"
+    ns["GLOSSARY_HASH"] = "gh-test"
+    _exec_cell("cell_01b_validate.py", ns)
+    _exec_cell("cell_06_translate.py", ns)
+
+    per_ep = Path(ns["PER_EP_DIR"])
+    per_ep.mkdir(parents=True, exist_ok=True)
+    ep_vid = Path(ns["EPISODES_DIR"]) / "ep01.mp4"
+    ep_vid.write_bytes(b"mp4")
+    (per_ep / "ep01_ocr.json").write_text(
+        json.dumps({
+            "segments_ocr": [
+                {"start": 0.0, "end": 1.0, "text_zh": "你好", "text_id": "Halo", "track": "dialog"},
+                {"start": 1.5, "end": 2.5, "text_zh": "谢谢", "text_id": "Terima kasih", "track": "dialog"},
+                {"start": 3.0, "end": 4.0, "text_zh": "22 能C正", "text_id": "", "drop": True, "track": "dialog"},
+            ],
+            "segments_hybrid": [
+                {"start": 0.0, "end": 1.0, "text_zh": "你好", "track": "dialog"},
+                {"start": 1.5, "end": 2.3, "text_zh": "谢谢", "track": "dialog"},
+                {"start": 2.4, "end": 2.9, "text_zh": "快走", "track": "dialog", "source": "funasr-gap"},
+                {"start": 3.0, "end": 4.0, "text_zh": "22 能C正", "track": "dialog"},
+            ],
+            "glossary_hash": "gh-test",
+        }, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    (per_ep / "ep01_id.srt").write_text("1\n00:00:00,000 --> 00:00:01,000\nHalo\n\n", encoding="utf-8")
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gem-tok")
+    calls = []
+
+    def _fake_gemini(lines, model, context_lines=None):
+        calls.append(list(lines))
+        return ["Cepat pergi" for _ in lines]
+
+    ns["gemini_translate"] = _fake_gemini
+    ns["cf_translate"] = lambda *a, **kw: None
+    ns["tiprouter_translate"] = lambda *a, **kw: None
+
+    assert ns["translate_episode"](str(ep_vid), 1, 1) is True
+    assert calls == [["[ASR] 快走"]]
+    saved = json.loads((per_ep / "ep01_ocr.json").read_text(encoding="utf-8"))
+    hyb_out = saved["segments_hybrid"]
+    by_zh = {s["text_zh"]: s for s in hyb_out}
+    assert by_zh["你好"]["text_id"] == "Halo"
+    assert by_zh["谢谢"]["text_id"] == "Terima kasih"
+    assert by_zh["快走"]["text_id"] == "Cepat pergi"
+    assert "22 能C正" not in by_zh
+
+
+def test_name_shift_relaxed_clause_reorders_and_strict_clusters():
+    # Real ep 009 3-line split from Cinta yang Tak Terelakkan
+    assert detect_batch_alignment_shift(
+        ["您对朗晟集团", "未来的计划", "是什么样子的"],
+        ["Bagaimana rencana Anda", "untuk masa depan", "Grup Lang Sheng?"],
+        glossary_names={"朗晟": "Lang Sheng"},
+    ) is None
+
+    # Two distant benign splits in a larger batch should be allowed
+    zh_batch = [
+        "就是陆寒舟的", "亡妻了吧", "真可怜",
+        "今天天气不错", "我们去吃饭吧", "好主意",
+        "今天是我和心蕊", "新幼儿园的家长班会", "走吧",
+    ]
+    id_batch = [
+        "Itu milik", "mendiang istri Lu Hanzhou, kan?", "Kasihan sekali",
+        "Cuaca hari ini bagus", "Ayo pergi makan", "Ide bagus",
+        "Hari ini adalah", "rapat orang tua TK baru aku dan Xin Rui", "Ayo pergi",
+    ]
+    assert detect_batch_alignment_shift(
+        zh_batch, id_batch, glossary_names={"陆寒舟": "Lu Hanzhou", "心蕊": "Xin Rui"}
+    ) is None
+
+    # Clustered same-direction shift (<=3 lines apart) must still be rejected
+    assert detect_batch_alignment_shift(
+        ["就是陆寒舟的", "沈南乔的", "新衣服", "真好看"],
+        ["Itu milik", "baju baru Lu Hanzhou", "milik Shen Nanqiao", "bagus sekali"],
+        glossary_names={"陆寒舟": "Lu Hanzhou", "沈南乔": "Shen Nanqiao"},
+    ) is not None
+
+    # Punctuated / backward shift must still be rejected
+    assert detect_batch_alignment_shift(
+        ["沈南乔来了。", "快点走吧", "陆寒舟呢"],
+        ["Cepat pergi", "Shen Nanqiao datang", "Mana Lu Hanzhou"],
+        glossary_names={"沈南乔": "Shen Nanqiao"},
+    ) is not None
+    assert detect_batch_alignment_shift(
+        ["快点走吧", "沈南乔来了", "陆寒舟呢"],
+        ["Shen Nanqiao datang", "Cepat pergi", "Mana Lu Hanzhou"],
+        glossary_names={"沈南乔": "Shen Nanqiao"},
+    ) is not None
+
+
+def test_merge_auto_glossary_swaps_inverted_cjk_and_drops_non_cjk(tmp_path):
+    ctx_path = tmp_path / "drama_context.yaml"
+    ctx_path.write_text("locked: false\nnames:\n  苏泠: Su Ling\nterms: {}\n", encoding="utf-8")
+    updated, changed = merge_auto_glossary(
+        str(ctx_path),
+        {
+            "names": {
+                "Qing Mei": "青湄",
+                "Shen Yuan": "沈鸢",
+                "No Cjk Name": "Just Latin",
+            },
+            "terms": {
+                "Yun Shui Xiao Yuan": "Penginapan Yunshui",
+                "Penginapan Yunshui": "云水小院",
+            },
+        },
+    )
+    assert changed is True
+    assert updated["names"]["青湄"] == "Qing Mei"
+    assert updated["names"]["沈鸢"] == "Shen Yuan"
+    assert "Qing Mei" not in updated["names"]
+    assert "No Cjk Name" not in updated["names"]
+    assert "Yun Shui Xiao Yuan" not in updated["terms"]
+    assert updated["terms"]["云水小院"] == "Penginapan Yunshui"
+
+
+
 
 

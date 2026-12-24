@@ -346,6 +346,45 @@ def _snapshot_local_tree(directory, ignore_logs=False):
     return snap
 
 
+def _find_remote_merged_video_item(client, out_id, local_out_dir=""):
+    if not out_id:
+        return None
+    merged_folder = client.find_child(out_id, "merged", folders_only=True)
+    if not merged_folder:
+        return None
+    children = client.list_children(merged_folder["id"], folders_only=False)
+    folder_mime = "application/vnd.google-apps.folder"
+    vids = [
+        item for item in (children or ())
+        if item.get("mimeType") != folder_mime
+        and str(item.get("name") or "").lower().endswith((".mkv", ".mp4"))
+        and item.get("id")
+    ]
+    if not vids:
+        return None
+    local_names = set()
+    if local_out_dir:
+        local_merged = os.path.join(local_out_dir, "merged")
+        if os.path.isdir(local_merged):
+            for fn in os.listdir(local_merged):
+                if fn.lower().endswith((".mkv", ".mp4")):
+                    local_names.add(fn)
+
+    def _score(item):
+        nm = str(item.get("name") or "")
+        low = nm.lower()
+        return (
+            1 if (local_names and nm in local_names) else 0,
+            1 if low.endswith(".mkv") else 0,
+            1 if "softsub" in low else 0,
+            1 if "full id" in low else 0,
+            nm,
+        )
+
+    best = max(vids, key=_score)
+    return str(best["name"]), str(best["id"])
+
+
 def _drive_push_series_state(client, base_folder_id, state_rec, local_root, checkpoint=False):
     in_pair, out_pair = _find_local_series_state(local_root, expected_name=state_rec.get("orig_name"))
     target_in_st = in_pair[0] if in_pair else None
@@ -430,6 +469,15 @@ def _drive_push_series_state(client, base_folder_id, state_rec, local_root, chec
     out_lbl = target_out_st if out_pair else "-"
     dt = time.monotonic() - t0
     print(f"  [drive] push {label} -> in={in_lbl}, out={out_lbl} ({uploaded} file, {_fmt_dur(dt)})", flush=True)
+    if state_rec.get("out_id") and (target_out_st == "DONE" or not checkpoint):
+        try:
+            mv = _find_remote_merged_video_item(client, state_rec["out_id"], local_out_dir=local_out_dir)
+            if mv:
+                mv_name, mv_id = mv
+                mv_url = f"https://drive.google.com/file/d/{mv_id}/view"
+                print(f"  [drive] url {label} | {mv_name} -> {mv_url}", flush=True)
+        except Exception:
+            pass
     return in_pair, out_pair
 
 

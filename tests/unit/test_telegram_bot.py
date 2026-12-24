@@ -201,3 +201,38 @@ def test_clean_ui_helpers_and_stuck_guard():
     # Live batch active & updating -> must NOT alert stuck
     live_ok = {"batch_done": False, "session_stopped": False, "mtime": now - 10, "idle_sec": 10, "start_ts": now - 1800}
     assert tb._should_alert_stuck(live_ok, pids_old, 900) is False
+
+
+def test_parse_drive_url_and_batch_done_notification(tmp_path):
+    log_p = tmp_path / "run-20261224-090000.log"
+    log_p.write_text(
+        "\n".join([
+            "[cli] [1/2] Drama Satu | stage=merge_vid",
+            "  [drive] upload Drama Satu - Full ID Softsub.mkv: 100% (512.0 MB)",
+            "  [drive] push Drama Satu -> in=DONE, out=DONE (2 file, 18.0s)",
+            "  [drive] url Drama Satu | Drama Satu - Full ID Hardsub.mp4 -> https://drive.google.com/file/d/mp4id/view",
+            "  [drive] url Drama Satu | Drama Satu - Full ID Softsub.mkv -> https://drive.google.com/file/d/mkvid/view",
+            "  [drive] url Drama Satu | Drama Satu - Full ID Hardsub.mp4 -> https://drive.google.com/file/d/mp4id2/view",
+            "[cli] [2/2] Drama Dua | stage=render",
+            "  [drive] url Drama Dua | Drama Dua - Full ID Softsub.mkv -> https://drive.google.com/file/d/incid/view",
+            "[batch] Drama Dua: masih belum lengkap setelah retry — lewati merge_vid dan pertahankan di ON-PROGRESS",
+            "[cli] Batch selesai.",
+            "[colab] Session terminated.",
+        ]),
+        encoding="utf-8",
+    )
+    info = tb.parse_log_file(str(log_p), tail_n=10)
+    by_name = {r["name"]: r for r in info["series_outcomes"]}
+    assert by_name["Drama Satu"]["status"] == "DONE"
+    assert by_name["Drama Satu"]["url"] == "https://drive.google.com/file/d/mkvid/view"
+    assert by_name["Drama Satu"]["url_name"] == "Drama Satu - Full ID Softsub.mkv"
+    assert by_name["Drama Dua"]["status"] == "INCOMPLETE"
+
+    msg_html, kb = tb.build_batch_done_notification(info, 0, "[colab] No active sessions found on server.")
+    assert 'href="https://drive.google.com/file/d/mkvid/view"' in msg_html
+    assert "MKV:" in msg_html
+    assert 'href="https://drive.google.com/file/d/incid/view"' not in msg_html
+    first_btn = kb["inline_keyboard"][0][0]
+    assert first_btn["text"] == "Buka MKV di Drive"
+    assert first_btn["url"] == "https://drive.google.com/file/d/mkvid/view"
+

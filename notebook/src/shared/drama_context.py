@@ -949,15 +949,27 @@ def merge_auto_glossary(ctx_path, new_data, log_fn=None):
     terms = dict(existing.get("terms") or {})
     added_n = added_t = 0
 
-    for k, v in (raw_new.get("names") or {}).items():
+    def _normalize_cjk_pair(k, v):
         ks, vs = str(k or "").strip(), str(v or "").strip()
+        if not ks or not vs:
+            return "", ""
+        k_cjk = bool(_CJK_CHAR_RE.search(ks))
+        v_cjk = bool(_CJK_CHAR_RE.search(vs))
+        if not k_cjk and v_cjk:
+            ks, vs = vs, ks
+        if not _CJK_CHAR_RE.search(ks) or _CJK_CHAR_RE.search(vs):
+            return "", ""
+        return ks, vs
+
+    for k, v in (raw_new.get("names") or {}).items():
+        ks, vs = _normalize_cjk_pair(k, v)
         if not ks or not vs or ks in names or _is_generic_role_name(ks):
             continue
         names[ks] = vs
         added_n += 1
 
     for k, v in (raw_new.get("terms") or {}).items():
-        ks, vs = str(k or "").strip(), str(v or "").strip()
+        ks, vs = _normalize_cjk_pair(k, v)
         if (not ks or not vs or ks in terms or ks in names
                 or ks in _COMMON_NON_NAME_WORDS or _is_raw_pinyin_term(ks, vs)):
             continue

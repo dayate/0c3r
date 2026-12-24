@@ -44,6 +44,7 @@ MERGE_NORM_RE = re.compile(r"^\[merge-norm\] (\d+/\d+) \((\d+%)\)(?: \| (.*))?")
 DRIVE_RE = re.compile(r"^\s*\[drive\] (pull|push|upload) (.+)")
 UPLOAD_100_RE = re.compile(r"^\s*\[drive\] upload (.+?):\s*100%\s*\(([^)]+)\)")
 PUSH_DONE_RE = re.compile(r"^\s*\[drive\] push (.+?)\s*->\s*in=(\S+),\s*out=(\S+)")
+DRIVE_URL_RE = re.compile(r"^\s*\[drive\] url (.+?)\s*\|\s*(.+?)\s*->\s*(https://\S+)")
 INCOMPLETE_RE = re.compile(r"^\[batch\] (.+?): masih belum lengkap setelah retry")
 ERROR_RE = re.compile(r"(ERROR|Traceback|RuntimeError|gagal:|FAILED)", re.IGNORECASE)
 WARN_RE = re.compile(r"(PERINGATAN|masih belum lengkap|gagal|WARNING)", re.IGNORECASE)
@@ -269,7 +270,7 @@ def parse_log_file(path, tail_n=25):
         if not nm:
             return None
         if nm not in outcomes:
-            outcomes[nm] = {"name": nm, "status": "ON-PROGRESS", "size": "", "note": ""}
+            outcomes[nm] = {"name": nm, "status": "ON-PROGRESS", "size": "", "note": "", "url": "", "url_name": ""}
         return outcomes[nm]
 
     for line in lines:
@@ -313,6 +314,18 @@ def parse_log_file(path, tail_n=25):
             rec = _ensure_outcome(m_pd.group(1))
             if rec is not None and m_pd.group(2) == "DONE" and m_pd.group(3) == "DONE":
                 rec["status"] = "DONE"
+            continue
+        m_url = DRIVE_URL_RE.match(line)
+        if m_url:
+            rec = _ensure_outcome(m_url.group(1))
+            new_nm = m_url.group(2).strip()
+            new_url = m_url.group(3).strip()
+            if rec is not None:
+                cur_is_mkv = (rec.get("url_name") or "").lower().endswith(".mkv")
+                new_is_mkv = new_nm.lower().endswith(".mkv")
+                if not rec.get("url") or not (cur_is_mkv and not new_is_mkv):
+                    rec["url"] = new_url
+                    rec["url_name"] = new_nm
             continue
         m_dr = DRIVE_RE.match(line)
         if m_dr:
@@ -938,6 +951,69 @@ def _trim_pre_lines(lines, header_len, max_len=MAX_MSG_LEN):
         used += len(el) + 1
     kept.reverse()
     return "\n".join(kept)
+
+
+def build_batch_done_notification(info_fin, rc_col, col_out, token=""):
+    gpu_still_on = bool(rc_col == 0 and COLAB_LINE_RE.search(col_out or ""))
+    if info_fin and info_fin["batch_done"]:
+        if info_fin.get("has_incomplete"):
+            title = "<b>BATCH SELESAI (ADA SERIES INCOMPLETE)</b>"
+        else:
+            title = "<b>BATCH SUBA SELESAI</b>"
+    else:
+        title = "<b>BATCH SUBA BERHENTI / CEK LOG</b>"
+    parts = [title]
+    done_urls = []
+    if info_fin:
+        dur_txt = ""
+        if info_fin.get("start_ts") and info_fin["mtime"] >= info_fin["start_ts"]:
+            dur_txt = f" • {fmt_duration(info_fin['mtime'] - info_fin['start_ts'])}"
+        parts.append(f"<b>Log:</b> <code>{esc(info_fin['name'])}</code> ({info_fin['size_kb']} KB{dur_txt})")
+        if info_fin.get("series_outcomes"):
+            parts.append("<b>Ringkasan Series:</b>")
+            for rec in info_fin["series_outcomes"]:
+                extra = []
+                if rec.get("size"):
+                    extra.append(rec["size"])
+                if rec.get("note"):
+                    extra.append(rec["note"])
+                ex_txt = f" ({', '.join(extra)})" if extra else ""
+                parts.append(f"• {esc(rec['name'])} — <b>{esc(rec['status'])}</b>{esc(ex_txt)}")
+                if info_fin.get("batch_done") and rec.get("status") == "DONE" and rec.get("url"):
+                    nm_f = rec.get("url_name") or ""
+                    lbl = "MKV" if nm_f.lower().endswith(".mkv") else "Video"
+                    parts.append(f"  {lbl}: <a href=\"{esc(rec['url'])}\">{esc(rec['url'])}</a>")
+                    done_urls.append((rec["name"], rec["url"], nm_f))
+        elif info_fin["series_name"]:
+            idx = f"[{info_fin['series_idx']}] " if info_fin["series_idx"] else ""
+            parts.append(f"<b>Terakhir:</b> {esc(idx + info_fin['series_name'])} • <code>{esc(info_fin['stage'] or '-')}</code>")
+    parts.append("")
+    parts.append("<b>Colab GPU</b>")
+    parts.append(_compact_colab_sessions(rc_col, col_out))
+    reply_kb = kb_status()
+    if gpu_still_on:
+        parts.append("<b>PERINGATAN:</b> Sesi GPU Colab masih aktif!")
+        reply_kb = {"inline_keyboard": [
+            [{"text": "Kill GPU Sekarang", "callback_data": "cb:confirm_ask:colabstop"}],
+            [{"text": "Refresh", "callback_data": "cb:status_refresh"}, {"text": "Log 20", "callback_data": "cb:log_20"}],
+        ]}
+    elif done_urls:
+        url_rows = []
+        if len(done_urls) == 1:
+            _nm, url, nm_f = done_urls[0]
+            btn_lbl = "Buka MKV di Drive" if nm_f.lower().endswith(".mkv") else "Buka Video di Drive"
+            url_rows.append([{"text": btn_lbl, "url": url}])
+        else:
+            for nm, url, nm_f in done_urls[:3]:
+                kind = "MKV" if nm_f.lower().endswith(".mkv") else "Video"
+                url_rows.append([{"text": f"{kind}: {_short_series_name(nm, 22)}", "url": url}])
+        reply_kb = {"inline_keyboard": url_rows + list(reply_kb.get("inline_keyboard") or [])}
+    msg_head = "\n".join(parts)
+    if info_fin and info_fin["tail_lines"]:
+        safe_tail = [mask_secrets(l, token) for l in info_fin["tail_lines"]]
+        body = _trim_pre_lines(safe_tail, len(msg_head))
+        msg_head = f"{msg_head}\n\n<b>12 baris terakhir</b>\n<pre>{body}</pre>"
+    return msg_head, reply_kb
 
 
 def _compute_batch_elapsed(pids, info):
@@ -1764,48 +1840,7 @@ class SubaTelegramBot:
                     time.sleep(3)
                     info_fin = parse_latest_log(tail_n=12)
                     rc_col, col_out = self.get_colab_sessions(force=True)
-                    gpu_still_on = bool(rc_col == 0 and COLAB_LINE_RE.search(col_out or ""))
-                    if info_fin and info_fin["batch_done"]:
-                        if info_fin.get("has_incomplete"):
-                            title = "<b>BATCH SELESAI (ADA SERIES INCOMPLETE)</b>"
-                        else:
-                            title = "<b>BATCH SUBA SELESAI</b>"
-                    else:
-                        title = "<b>BATCH SUBA BERHENTI / CEK LOG</b>"
-                    parts = [title]
-                    if info_fin:
-                        dur_txt = ""
-                        if info_fin.get("start_ts") and info_fin["mtime"] >= info_fin["start_ts"]:
-                            dur_txt = f" • {fmt_duration(info_fin['mtime'] - info_fin['start_ts'])}"
-                        parts.append(f"<b>Log:</b> <code>{esc(info_fin['name'])}</code> ({info_fin['size_kb']} KB{dur_txt})")
-                        if info_fin.get("series_outcomes"):
-                            parts.append("<b>Ringkasan Series:</b>")
-                            for rec in info_fin["series_outcomes"]:
-                                extra = []
-                                if rec.get("size"):
-                                    extra.append(rec["size"])
-                                if rec.get("note"):
-                                    extra.append(rec["note"])
-                                ex_txt = f" ({', '.join(extra)})" if extra else ""
-                                parts.append(f"• {esc(rec['name'])} — <b>{esc(rec['status'])}</b>{esc(ex_txt)}")
-                        elif info_fin["series_name"]:
-                            idx = f"[{info_fin['series_idx']}] " if info_fin["series_idx"] else ""
-                            parts.append(f"<b>Terakhir:</b> {esc(idx + info_fin['series_name'])} • <code>{esc(info_fin['stage'] or '-')}</code>")
-                    parts.append("")
-                    parts.append("<b>Colab GPU</b>")
-                    parts.append(_compact_colab_sessions(rc_col, col_out))
-                    reply_kb = kb_status()
-                    if gpu_still_on:
-                        parts.append("<b>PERINGATAN:</b> Sesi GPU Colab masih aktif!")
-                        reply_kb = {"inline_keyboard": [
-                            [{"text": "Kill GPU Sekarang", "callback_data": "cb:confirm_ask:colabstop"}],
-                            [{"text": "Refresh", "callback_data": "cb:status_refresh"}, {"text": "Log 20", "callback_data": "cb:log_20"}],
-                        ]}
-                    msg_head = "\n".join(parts)
-                    if info_fin and info_fin["tail_lines"]:
-                        safe_tail = [mask_secrets(l, self.token) for l in info_fin["tail_lines"]]
-                        body = _trim_pre_lines(safe_tail, len(msg_head))
-                        msg_head = f"{msg_head}\n\n<b>12 baris terakhir</b>\n<pre>{body}</pre>"
+                    msg_head, reply_kb = build_batch_done_notification(info_fin, rc_col, col_out, token=self.token)
                     self.broadcast(msg_head, reply_markup=reply_kb)
                     last_series_key = None
 

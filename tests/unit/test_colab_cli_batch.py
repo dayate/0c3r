@@ -779,6 +779,54 @@ def test_colab_batch_parser_log_file_and_no_rich_flags():
     assert args.dry_run is True
 
 
+def test_drive_push_series_state_emits_mkv_url_preferring_mkv_over_mp4(tmp_path, capsys):
+    src_dir = tmp_path / "duanju"
+    local_merged = src_dir / "output" / "DONE" / "DramaX" / "merged"
+    local_merged.mkdir(parents=True)
+    (local_merged / "DramaX - Full ID Softsub.mkv").write_bytes(b"mkv")
+    (src_dir / "input" / "DONE" / "DramaX").mkdir(parents=True)
+
+    class _FakeClient:
+        def ensure_folder(self, parent_id, name):
+            return f"{parent_id}/{name}"
+
+        def move_rename_folder(self, *a, **kw):
+            pass
+
+        def upload_tree(self, local_dir, out_id):
+            return 1
+
+        def find_child(self, parent_id, name, folders_only=False):
+            if parent_id == "out-123" and name == "merged":
+                return {"id": "merged-456", "name": "merged", "mimeType": "application/vnd.google-apps.folder"}
+            return None
+
+        def list_children(self, parent_id, folders_only=False):
+            if parent_id == "merged-456":
+                return [
+                    {"id": "mp4-id", "name": "DramaX - Full ID Hardsub.mp4", "mimeType": "video/mp4"},
+                    {"id": "mkv-id", "name": "DramaX - Full ID Softsub.mkv", "mimeType": "video/x-matroska"},
+                    {"id": "srt-id", "name": "DramaX - Full ID.srt", "mimeType": "text/plain"},
+                ]
+            return []
+
+    import colab_cli_runner as runner
+    state_rec = {
+        "orig_name": "DramaX",
+        "in_id": "in-123",
+        "in_parent_id": "in-done",
+        "out_id": "out-123",
+        "out_parent_id": "out-done",
+        "remote_in": ("DONE", "DramaX"),
+        "remote_out": ("DONE", "DramaX"),
+        "last_out_snap": None,
+    }
+    runner._drive_push_series_state(_FakeClient(), "base-id", state_rec, str(src_dir), checkpoint=False)
+    out = capsys.readouterr().out
+    assert "[drive] url DramaX | DramaX - Full ID Softsub.mkv -> https://drive.google.com/file/d/mkv-id/view" in out
+
+
+
 def test_gdrive_resumable_upload_live_progress_has_sys(tmp_path, monkeypatch):
     from shared.gdrive_api import GDriveClient, RESUMABLE_CHUNK_SIZE
 

@@ -744,6 +744,17 @@ def detect_batch_alignment_shift(zh_lines, id_lines, glossary_names=None):
     ]
     _split_tail_chars = ("的", "和", "跟", "与", "给", "把", "被", "在", "让", "对", "向")
     _split_head_chars = ("把", "被", "让", "给", "这")
+    _split_preps_before_name = ("对", "向", "跟", "和", "与", "给", "把", "被", "让", "关于", "在", "从", "替", "帮", "比", "连", "除了")
+    _split_name_suffixes = ("的", "集团", "公司", "总裁", "总", "家", "先生", "小姐", "夫人", "少爷", "医生")
+    _next_cont_heads = (
+        "把", "被", "让", "给", "还有", "还是", "但是", "可是", "却", "就", "才", "也", "都",
+        "的", "是", "在", "未来", "以后", "之前", "之后", "怎么", "什么", "为什么", "难道",
+    )
+    _id_dangle_tail = (
+        "dengan", "untuk", "dari", "yang", "ke", "di", "oleh", "tentang", "mengenai",
+        "pada", "sebagai", "dan", "atau", "bahwa", "jika", "kalau", "karena", "milik",
+        "adalah", "akan", "atas", "terhadap", "bagi", "bersama", "selain",
+    )
     name_hits = []
     for zk, iv in gnames:
         for i in range(n):
@@ -753,23 +764,37 @@ def detect_batch_alignment_shift(zh_lines, id_lines, glossary_names=None):
                     j = i + d
                     if 0 <= j < n and zk not in zh_lines[j] and iv in id_lines[j].lower():
                         zh_j = str(zh_lines[j] or "").strip()
-                        _next_cont_heads = ("把", "被", "让", "给", "还有", "还是", "但是", "可是", "却", "就", "才", "也", "都")
-                        is_benign_split = (
-                            d == 1
-                            and not zh_i.endswith(("。", "！", "？", "!", "?"))
-                            and (
-                                zh_i.endswith(_split_tail_chars)
-                                or zh_i.startswith(_split_head_chars)
-                                or zh_i.endswith(zk)
-                                or f"{zk}的" in zh_i
-                                or "除了" in zh_i
-                                or zh_j.startswith(_next_cont_heads)
-                            )
+                        no_term_between = d in (1, 2) and all(
+                            not str(zh_lines[k] or "").strip().endswith(("。", "！", "？", "!", "?"))
+                            and not str(id_lines[k] or "").strip().endswith((".", "!", "?"))
+                            for k in range(i, j)
+                        )
+                        zk_pos = zh_i.find(zk)
+                        id_j_s = str(id_lines[j] or "").strip()
+                        id_i_words = str(id_lines[i] or "").strip().split()
+                        id_i_last = re.sub(r"[^a-zA-Z]+", "", id_i_words[-1]).lower() if id_i_words else ""
+                        is_benign_split = no_term_between and (
+                            zh_i.endswith(_split_tail_chars)
+                            or zh_i.startswith(_split_head_chars)
+                            or zh_i.endswith(zk)
+                            or f"{zk}的" in zh_i
+                            or "除了" in zh_i
+                            or zh_j.startswith(_next_cont_heads)
+                            or (zk_pos > 0 and any(p in zh_i[:zk_pos] for p in _split_preps_before_name))
+                            or any(zh_i.endswith(f"{zk}{suf}") for suf in _split_name_suffixes)
+                            or id_j_s[:1].islower()
+                            or id_i_last in _id_dangle_tail
                         )
                         name_hits.append((zk, i, j, is_benign_split))
                         break
-    if any(not h[3] for h in name_hits) or len({h[1] for h in name_hits}) >= 2:
-        first_bad = next((h for h in name_hits if not h[3]), name_hits[0])
+    bad_hits = [h for h in name_hits if not h[3]]
+    has_clustered_shift = any(
+        a[1] != b[1] and abs(a[1] - b[1]) <= 3 and (a[2] - a[1]) == (b[2] - b[1])
+        for idx_a, a in enumerate(name_hits)
+        for b in name_hits[idx_a + 1:]
+    )
+    if bad_hits or has_clustered_shift:
+        first_bad = bad_hits[0] if bad_hits else name_hits[0]
         return f"name_shift:{first_bad[0]}@{first_bad[1] + 1}->{first_bad[2] + 1}"
     for i in range(n):
         id_i = str(id_lines[i] or "").strip()
