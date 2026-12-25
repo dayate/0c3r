@@ -983,5 +983,57 @@ def test_consensus_drop_on_long_cjk_ocr_gibberish(tmp_path, monkeypatch):
     assert failed_cached == [] and all(s.get("drop") is True for s in out_cached)
 
 
+def test_drama_context_retries_failed_llm_cache_on_resume(tmp_path, monkeypatch):
+    eps = tmp_path / "eps"
+    out = tmp_path / "out"
+    eps.mkdir()
+    out.mkdir()
+    meta_file = eps / "series.json"
+    meta_file.write_text(json.dumps({"id": "7721247827073960984", "title": "与他隐婚的第三年", "intro": "Sinopsis"}, ensure_ascii=False), encoding="utf-8")
+
+    from shared.drama_context import collect_local_metadata, find_context_metadata_files, hash_files
+    metas = find_context_metadata_files(str(eps))
+    _, valid_metas = collect_local_metadata(metas)
+    h = hash_files(valid_metas)
+    (out / "drama_context.yaml").write_text(
+        yaml.safe_dump({
+            "locked": False,
+            "images_hash": h,
+            "title_zh": "与他隐婚的第三年",
+            "title_id": "",
+            "names": {},
+        }, allow_unicode=True),
+        encoding="utf-8",
+    )
+
+    calls = {"http": 0}
+    payload_json = {
+        "title_zh": "与他隐婚的第三年",
+        "title_id": "Tahun Ketiga Nikah Diam-Diam",
+        "synopsis": "Drama nikah rahasia.",
+        "names": {"陆沉": "Lu Chen"},
+    }
+
+    class _FakeResp:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self):
+            return json.dumps({"choices": [{"message": {"content": json.dumps(payload_json, ensure_ascii=False)}}]}).encode("utf-8")
+
+    def _fake_urlopen(req, timeout=None):
+        calls["http"] += 1
+        return _FakeResp()
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+    ctx1, _ = load_or_build_drama_context(str(eps), str(out), gemini_key="gem-test")
+    assert calls["http"] == 1
+    assert ctx1["title_id"] == "Tahun Ketiga Nikah Diam-Diam"
+    assert ctx1["names"]["陆沉"] == "Lu Chen"
+
+    ctx2, _ = load_or_build_drama_context(str(eps), str(out), gemini_key="gem-test")
+    assert calls["http"] == 1
+    assert ctx2["title_id"] == "Tahun Ketiga Nikah Diam-Diam"
+
+
 
 

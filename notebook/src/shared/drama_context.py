@@ -703,6 +703,17 @@ def _has_semantic_context(raw):
     ))
 
 
+def _cache_needs_llm_retry(existing, has_llm_creds):
+    if not has_llm_creds or not isinstance(existing, dict) or existing.get("locked") is True:
+        return False
+    if existing.get("llm_extracted") is False:
+        return True
+    title_zh = str(existing.get("title_zh") or "").strip()
+    title_id = str(existing.get("title_id") or "").strip()
+    names = existing.get("names") or {}
+    return bool(title_zh) and not title_id and not names
+
+
 def load_or_build_drama_context(episodes_dir, base_out_dir, glossary_file="",
                                 gemini_key="", gemini_url=_DEFAULT_GEMINI_URL,
                                 gemini_models=_DEFAULT_GEMINI_MODELS,
@@ -715,6 +726,7 @@ def load_or_build_drama_context(episodes_dir, base_out_dir, glossary_file="",
     meta_seed, valid_metas = collect_local_metadata(metas) if metas else (None, [])
     all_srcs = valid_metas + imgs
     img_hash = hash_files(all_srcs) if all_srcs else ""
+    has_llm_creds = bool(str(gemini_key or "").strip() or callable(text_llm_fn))
 
     existing = _load_yaml_dict(ctx_path) if ctx_path else {}
     if existing:
@@ -723,10 +735,12 @@ def load_or_build_drama_context(episodes_dir, base_out_dir, glossary_file="",
             norm = _normalize_context_dict(existing)
             return _attach_meta_fields(norm, existing), context_hash(norm)
         if all_srcs and existing.get("images_hash") == img_hash:
-            _log(f"[context] pakai cache drama_context.yaml ({len(valid_metas)} metadata, {len(imgs)} gambar sama)")
-            norm = _normalize_context_dict(existing)
-            return _attach_meta_fields(norm, existing), context_hash(norm)
-        if not all_srcs and _has_semantic_context(existing):
+            if not _cache_needs_llm_retry(existing, has_llm_creds):
+                _log(f"[context] pakai cache drama_context.yaml ({len(valid_metas)} metadata, {len(imgs)} gambar sama)")
+                norm = _normalize_context_dict(existing)
+                return _attach_meta_fields(norm, existing), context_hash(norm)
+            _log("[context] cache drama_context.yaml belum punya hasil LLM, mencoba ekstraksi ulang...")
+        elif not all_srcs and _has_semantic_context(existing):
             _log(f"[context] pakai drama_context.yaml tersimpan: {ctx_path}")
             norm = _normalize_context_dict(existing)
             return _attach_meta_fields(norm, existing), context_hash(norm)
@@ -743,8 +757,10 @@ def load_or_build_drama_context(episodes_dir, base_out_dir, glossary_file="",
             text_llm_fn=text_llm_fn,
         )
         if extracted is not None:
+            llm_ok = bool(extracted.get("title_id") or extracted.get("names"))
             payload = {
                 "locked": False,
+                "llm_extracted": llm_ok,
                 "images_hash": img_hash,
                 "source_metadata": [os.path.basename(p) for p in used_meta],
                 "source_images": [os.path.basename(p) for p in imgs],
@@ -755,13 +771,17 @@ def load_or_build_drama_context(episodes_dir, base_out_dir, glossary_file="",
             if meta_seed and meta_seed.get("episode_ids"):
                 payload["episode_ids"] = list(meta_seed["episode_ids"])
             if isinstance(existing, dict):
-                for meta_k in ("roi", "roi_locked", "auto_glossary_done"):
+                for meta_k in ("roi", "roi_locked", "auto_glossary_done", "source_folder_name"):
                     if meta_k in existing:
                         payload[meta_k] = existing[meta_k]
             if ctx_path:
                 _save_yaml_atomic(ctx_path, payload)
                 _log(f"[context] tersimpan ke {ctx_path} ({len(extracted['names'])} nama)")
             return _attach_meta_fields(extracted, payload), context_hash(extracted)
+        if existing and _has_semantic_context(existing):
+            _log("[context] ekstraksi ulang gagal, tetap pakai drama_context.yaml sebelumnya")
+            norm = _normalize_context_dict(existing)
+            return _attach_meta_fields(norm, existing), context_hash(norm)
         _log("[context] ekstraksi konteks gagal/dilewati, fallback ke glosarium")
 
     if glossary_file and os.path.exists(glossary_file):
