@@ -1063,3 +1063,15 @@ def test_gdrive_client_pool_skips_chunks_and_retries_403_ratelimit(tmp_path, mon
     gd_r = gdrive_api.GDriveClient("cid", "csec", "rtok", session=_FakeSess())
     resp = gd_r._req("GET", "https://example.com")
     assert resp.status_code == 200 and calls["n"] == 2
+
+
+def test_write_temp_secrets_file_preserves_comma_for_multiline_gemini_keys():
+    tmp_path = colab_batch._write_temp_secrets_file(
+        {"GEMINI_API_KEYS": "AIza1\nAIza2\r\nAIza3, AIza2", "GEMINI_API_KEY": "AIza1\n"}
+    )
+    try:
+        with open(tmp_path, encoding="utf-8") as f:
+            lines = [ln.strip() for ln in f if ln.strip()]
+    finally:
+        os.remove(tmp_path)
+    assert lines == ["GEMINI_API_KEYS=AIza1,AIza2,AIza3", "GEMINI_API_KEY=AIza1"]

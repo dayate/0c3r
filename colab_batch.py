@@ -799,7 +799,17 @@ def _write_temp_secrets_file(secrets_dict):
         pass
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         for k, v in secrets_dict.items():
-            safe_v = str(v).replace("\n", "").replace("\r", "")
+            if k == "GEMINI_API_KEYS":
+                parts = []
+                seen = set()
+                for item in re.split(r"[,;\r\n\s]+", str(v or "")):
+                    tok = item.strip()
+                    if tok and tok not in seen:
+                        seen.add(tok)
+                        parts.append(tok)
+                safe_v = ",".join(parts)
+            else:
+                safe_v = str(v).replace("\n", "").replace("\r", "")
             f.write(f"{k}={safe_v}\n")
     return tmp_path
 
