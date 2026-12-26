@@ -381,3 +381,44 @@ def test_s4_02_filter_noise_non_mandarin(tmp_path):
     cleaned, nstats = ns["normalize_segments"](out_segs)
     assert nstats["dropped"] == 3
     assert [s["text_id"] for s in cleaned] == ["Hello world"]
+
+
+def test_drama_context_propagates_context_note(tmp_path):
+    import json
+    import sys
+
+    if str(SHARED) not in sys.path:
+        sys.path.insert(0, str(SHARED))
+    import drama_context as dc
+
+    series_json = tmp_path / "series.json"
+    series_json.write_text(
+        json.dumps(
+            {
+                "id": "7700112233",
+                "title": "月下重逢",
+                "intro": "古装宫廷",
+                "contextNote": "Gaya kolosal baku, panggil Tuan Gu sebagai Yang Mulia Gu",
+                "episodes": [],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    parsed = dc.parse_drama_json(str(series_json))
+    assert parsed is not None
+    assert "Yang Mulia Gu" in parsed["context_note"]
+
+    merged, used = dc.collect_local_metadata([str(series_json)])
+    assert used == [str(series_json)]
+    assert merged is not None
+    assert "Yang Mulia Gu" in merged["context_note"]
+
+    ctx, _ = dc.extract_context_from_sources([str(series_json)], [])
+    assert ctx is not None
+    assert "Yang Mulia Gu" in ctx["user_note"]
+
+    prompt = dc.build_translate_system_prompt(ctx)
+    assert "PRIORITAS TINGGI" in prompt
+    assert "Yang Mulia Gu" in prompt
+

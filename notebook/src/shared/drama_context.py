@@ -312,6 +312,7 @@ def _normalize_context_dict(raw):
         "terms": _str_map(raw.get("terms")),
         "role_words": rw,
         "translation_style": str(raw.get("translation_style") or "").strip(),
+        "user_note": str(raw.get("user_note") or raw.get("context_note") or "").strip(),
     }
 
 
@@ -397,6 +398,8 @@ def parse_drama_json(path):
         if isinstance(c, dict):
             _add_char(c.get("role") or c.get("character") or c.get("zh"), c.get("gender"))
 
+    context_note = str(data.get("contextNote") or data.get("context_note") or data.get("subaNote") or "").strip()
+
     return {
         "series_id": str(data.get("id") or data.get("series_id") or "").strip(),
         "title_zh": title_zh,
@@ -405,6 +408,7 @@ def parse_drama_json(path):
         "episode_count": ep_count,
         "episode_ids": ep_ids,
         "characters": chars,
+        "context_note": context_note,
     }
 
 
@@ -471,9 +475,11 @@ def collect_local_metadata(meta_paths):
         "episode_count": 0,
         "episode_ids": [],
         "characters": [],
+        "context_note": "",
     }
     char_by_zh = {}
     seen_tags = set()
+    seen_notes = []
     used_paths = []
     for p in (meta_paths or ()):
         low = os.path.basename(p).lower()
@@ -493,6 +499,9 @@ def collect_local_metadata(meta_paths):
             merged["episode_count"] = parsed["episode_count"]
         if parsed["episode_ids"] and not merged["episode_ids"]:
             merged["episode_ids"] = list(parsed["episode_ids"])
+        p_note = str(parsed.get("context_note") or "").strip()
+        if p_note and p_note not in seen_notes:
+            seen_notes.append(p_note)
         for ch in parsed["characters"]:
             cz = ch["zh"]
             if cz not in char_by_zh:
@@ -505,6 +514,8 @@ def collect_local_metadata(meta_paths):
                 for al in ch.get("aliases") or ():
                     if al not in cur["aliases"]:
                         cur["aliases"].append(al)
+    if seen_notes:
+        merged["context_note"] = "\n".join(seen_notes)
     return (merged, used_paths) if used_paths else (None, [])
 
 
@@ -523,6 +534,8 @@ def _format_metadata_seed(meta):
     if meta.get("characters"):
         c_rows = [f"{c['zh']} (gender={c.get('gender') or 'unknown'})" for c in meta["characters"]]
         lines.append("- Tokoh resmi (本剧饰演, JANGAN masukkan nama aktornya): " + "; ".join(c_rows))
+    if meta.get("context_note"):
+        lines.append(f"- Catatan konteks & instruksi khusus pengguna (WAJIB DIPATUHI): {meta['context_note']}")
     return "\n".join(lines)
 
 
@@ -557,6 +570,8 @@ def _merge_seed_characters(ctx, meta):
     out["characters"] = chars
     if meta.get("title_zh") and not out.get("title_zh"):
         out["title_zh"] = meta["title_zh"]
+    if meta.get("context_note") and not out.get("user_note"):
+        out["user_note"] = str(meta["context_note"]).strip()
     return out
 
 
@@ -630,6 +645,7 @@ def extract_context_from_sources(meta_paths, image_paths, gemini_key="", gemini_
             "synopsis": meta.get("intro_zh", ""),
             "names": {},
             "characters": meta.get("characters", []),
+            "user_note": meta.get("context_note", ""),
         }
         return _normalize_context_dict(fallback_raw), used_meta
     return None, used_meta
@@ -699,7 +715,7 @@ def _has_semantic_context(raw):
         return False
     return any(bool(raw.get(k)) for k in (
         "title_zh", "title_id", "synopsis", "names", "overrides",
-        "characters", "terms", "translation_style",
+        "characters", "terms", "translation_style", "user_note",
     ))
 
 
@@ -898,6 +914,10 @@ def build_translate_system_prompt(ctx, names_override=None):
     style = str(ctx.get("translation_style") or "").strip()
     if style:
         parts.append(f"Gaya terjemahan: {style}")
+
+    user_note = str(ctx.get("user_note") or "").strip()
+    if user_note:
+        parts.append(f"Instruksi khusus pengguna untuk drama ini (PRIORITAS TINGGI): {user_note}")
 
     parts.append(
         "Terjemahkan idiom, slang, dan sapaan drama Mandarin secara maknawi ke "
