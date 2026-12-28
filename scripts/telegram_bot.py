@@ -1,5 +1,6 @@
 #!/root/suba-0c3r/.venv/bin/python
 import concurrent.futures
+import configparser
 import datetime
 try:
     import fcntl
@@ -23,6 +24,11 @@ ENV_FILE = os.path.join(BOT_DIR, ".env")
 SUBA_REPO = "/root/suba-0c3r"
 SUBA_BIN = "/usr/local/bin/suba"
 COLAB_BIN = "/usr/local/bin/colab"
+VAULT_ENV_FILE = os.environ.get("HGDL_ENV_FILE", "/root/hgdl-data/.env")
+SUBA_ENV_FILE = os.environ.get("SUBA_ENV_FILE", os.path.join(SUBA_REPO, ".env.colab"))
+RCLONE_CONF_PATH = os.environ.get("RCLONE_CONFIG", os.path.expanduser("~/.config/rclone/rclone.conf"))
+CONFIGURABLE_ENV_KEYS = ("GEMINI_API_KEYS", "CF_ACCOUNT_ID", "CF_API_TOKEN", "HGDL_AUTH_TOKEN", "RCLONE_DRIVE_SUBPATH")
+AUTH_FLOW_TTL_SEC = 600
 LOG_DIR = "/root/suba-logs"
 COLAB_LOG_FILE = "/root/.config/colab-cli/colab.log"
 COLAB_LOG_MAX_BYTES = 5 * 1024 * 1024
@@ -482,7 +488,14 @@ def _format_free_quota_html(fq):
     return f"<b>Free GPU:</b> {time_part}{extra}{refill}{est}"
 
 
+def _is_colab_auth_prompt(raw):
+    low = str(raw or "").lower()
+    return ("to authorize colab-cli" in low) or ("enter the authorization code" in low)
+
+
 def _compact_colab_usage(rc, raw):
+    if _is_colab_auth_prompt(raw):
+        return "<b>Quota:</b> Perlu login ulang (/auth colab)"
     if rc == 124:
         return "<b>Quota:</b> sedang mengecek..."
     if rc != 0:
@@ -505,6 +518,8 @@ def _compact_colab_usage(rc, raw):
 
 
 def _compact_colab_sessions(rc, raw):
+    if _is_colab_auth_prompt(raw):
+        return "Perlu login ulang (/auth colab)"
     if rc == 124:
         return "sedang mengecek..."
     if rc != 0:
@@ -824,6 +839,7 @@ def run_cmd(args, timeout=30):
     try:
         res = subprocess.run(
             list(args),
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -874,6 +890,239 @@ def build_health_html():
     return "\n".join(lines)
 
 
+def check_colab_auth_status():
+    rc, out = run_cmd([COLAB_BIN, "sessions"], timeout=15)
+    if _is_colab_auth_prompt(out):
+        return False, "Token kedaluwarsa — kirim /auth colab"
+    if rc != 0:
+        return False, f"Error (exit {rc})"
+    return True, "OK"
+
+
+def _read_rclone_token_dict(conf_path=RCLONE_CONF_PATH, remote="gdrive"):
+    if not conf_path or not os.path.isfile(conf_path):
+        return None, None
+    cp = configparser.RawConfigParser()
+    cp.read(conf_path, encoding="utf-8")
+    if not cp.has_section(remote):
+        return cp, None
+    raw_tok = cp.get(remote, "token", fallback="").strip()
+    if not raw_tok:
+        return cp, None
+    try:
+        return cp, json.loads(raw_tok)
+    except ValueError:
+        return cp, None
+
+
+def check_rclone_auth_status(conf_path=RCLONE_CONF_PATH, remote="gdrive"):
+    cp, tok = _read_rclone_token_dict(conf_path=conf_path, remote=remote)
+    if cp is None:
+        return False, "rclone.conf tidak ditemukan"
+    if not cp.has_section(remote) or not isinstance(tok, dict):
+        return False, f"remote [{remote}] / token tidak valid"
+    cid = cp.get(remote, "client_id", fallback="").strip() or tok.get("client_id", "")
+    csec = cp.get(remote, "client_secret", fallback="").strip() or tok.get("client_secret", "")
+    rtok = str(tok.get("refresh_token") or "").strip()
+    if not rtok:
+        return False, "refresh_token kosong"
+    if not cid or not csec:
+        return True, "token tersedia (client_id default rclone)"
+    try:
+        r = requests.post(
+            "https://oauth2.googleapis.com/token",
+            data={
+                "client_id": cid,
+                "client_secret": csec,
+                "refresh_token": rtok,
+                "grant_type": "refresh_token",
+            },
+            timeout=8,
+        )
+        if r.status_code == 200 and (r.json() or {}).get("access_token"):
+            return True, "OAuth OK"
+        return False, f"HTTP {r.status_code}"
+    except Exception as exc:
+        return False, f"{type(exc).__name__}"
+
+
+def count_env_secrets():
+    merged = {}
+    for p in (SUBA_ENV_FILE, VAULT_ENV_FILE):
+        merged.update(load_env(p))
+    raw_keys = merged.get("GEMINI_API_KEYS") or merged.get("GEMINI_API_KEY") or ""
+    keys = [k.strip() for k in re.split(r"[,;\r\n\s]+", str(raw_keys)) if k.strip()]
+    for i in range(1, 11):
+        v = (merged.get(f"GEMINI_API_KEY_{i}") or "").strip()
+        if v and v not in keys:
+            keys.append(v)
+    cf_ready = bool((merged.get("CF_ACCOUNT_ID") or "").strip() and (merged.get("CF_API_TOKEN") or "").strip())
+    vault_auth_on = bool((merged.get("HGDL_AUTH_TOKEN") or "").strip())
+    return {
+        "gemini_count": len(keys),
+        "cf_ready": cf_ready,
+        "vault_auth_on": vault_auth_on,
+        "drive_subpath": (merged.get("RCLONE_DRIVE_SUBPATH") or "duanju").strip(),
+    }
+
+
+def start_colab_oauth_flow():
+    os.environ["PYTHON_KEYRING_BACKEND"] = "keyrings.alt.file.PlaintextKeyring"
+    from importlib import resources
+    from colab_cli import auth as colab_auth
+    from google_auth_oauthlib.flow import InstalledAppFlow
+
+    cfg_path = os.path.expanduser("~/.colab-cli-oauth-config.json")
+    client_config = None
+    if os.path.isfile(cfg_path):
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            client_config = json.load(f)
+    else:
+        res = resources.files("colab_cli").joinpath("oauth_config.json")
+        if res.is_file():
+            client_config = json.loads(res.read_text(encoding="utf-8"))
+    if not client_config:
+        raise RuntimeError("OAuth client config colab-cli tidak ditemukan")
+
+    flow = InstalledAppFlow.from_client_config(client_config, colab_auth.PUBLIC_SCOPES)
+    flow.redirect_uri = colab_auth.REMOTE_REDIRECT_URI
+    auth_url, _ = flow.authorization_url(prompt="consent", token_usage="remote")
+    return flow, auth_url
+
+
+def complete_colab_oauth_flow(flow, code):
+    os.environ["PYTHON_KEYRING_BACKEND"] = "keyrings.alt.file.PlaintextKeyring"
+    from colab_cli import auth as colab_auth
+
+    cleaned = str(code or "").strip()
+    if not cleaned:
+        raise ValueError("Authorization code kosong")
+    flow.oauth2session.scope = None
+    token = flow.fetch_token(code=cleaned)
+    flow.oauth2session.scope = token.get("scope")
+    colab_auth._save_token_to_keyring(flow.credentials.to_json())
+    try:
+        colab_auth._remove_legacy_token()
+    except Exception:
+        pass
+    return check_colab_auth_status()
+
+
+def update_env_key_in_file(path, key, value):
+    key = str(key or "").strip().upper()
+    if key not in CONFIGURABLE_ENV_KEYS:
+        raise ValueError(f"Key tidak diizinkan: {key}")
+    val = str(value or "").replace("\r", "").replace("\n", "").strip()
+    disable_auth = key == "HGDL_AUTH_TOKEN" and val.upper() in ("", "OFF", "NONE")
+
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    lines = []
+    if os.path.isfile(path):
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+
+    new_lines = []
+    replaced = False
+    pat = re.compile(rf"^\s*#?\s*(?:export\s+)?{re.escape(key)}\s*=")
+    for ln in lines:
+        if pat.match(ln):
+            if not replaced:
+                new_lines.append(f"# {key}=" if disable_auth else f"{key}={val}")
+                replaced = True
+            continue
+        new_lines.append(ln)
+    if not replaced:
+        new_lines.append(f"# {key}=" if disable_auth else f"{key}={val}")
+
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("\n".join(new_lines) + "\n")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    return not disable_auth
+
+
+def update_rclone_token_json(raw_json, conf_path=RCLONE_CONF_PATH, remote="gdrive"):
+    parsed = json.loads(str(raw_json or "").strip())
+    if not isinstance(parsed, dict) or not (parsed.get("refresh_token") or parsed.get("access_token")):
+        raise ValueError("JSON token harus berisi refresh_token atau access_token")
+    cp = configparser.RawConfigParser()
+    if os.path.isfile(conf_path):
+        cp.read(conf_path, encoding="utf-8")
+    if not cp.has_section(remote):
+        cp.add_section(remote)
+        cp.set(remote, "type", "drive")
+    cp.set(remote, "token", json.dumps(parsed, separators=(",", ":")))
+    os.makedirs(os.path.dirname(os.path.abspath(conf_path)), exist_ok=True)
+    tmp = f"{conf_path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        cp.write(f)
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, conf_path)
+    try:
+        os.chmod(conf_path, 0o600)
+    except OSError:
+        pass
+    return check_rclone_auth_status(conf_path=conf_path, remote=remote)
+
+
+def build_auth_status_html():
+    c_ok, c_msg = check_colab_auth_status()
+    r_ok, r_msg = check_rclone_auth_status()
+    sec = count_env_secrets()
+    return "\n".join([
+        "<b>STATUS AUTH &amp; CREDENTIALS</b>",
+        "",
+        f"<b>Colab CLI :</b> {'OK' if c_ok else 'PERLU LOGIN'} — {esc(c_msg)}",
+        f"<b>Drive     :</b> {'OK' if r_ok else 'ERROR'} — {esc(r_msg)}",
+        f"<b>Gemini    :</b> {sec['gemini_count']} key terdaftar",
+        f"<b>CF AI     :</b> {'Siap' if sec['cf_ready'] else 'Belum diisi'}",
+        f"<b>Vault Auth:</b> {'ON' if sec['vault_auth_on'] else 'OFF'}",
+        f"<b>Subpath   :</b> <code>{esc(sec['drive_subpath'])}</code>",
+        "",
+        "<i>Gunakan tombol di bawah atau</i> <code>/auth help</code>.",
+    ])
+
+
+def build_auth_help_html():
+    return "\n".join([
+        "<b>PANDUAN /auth</b>",
+        "",
+        "<code>/auth</code> — Cek status Colab, Drive, &amp; API keys",
+        "<code>/auth colab</code> — Login ulang OAuth Google Colab",
+        "<code>/auth code &lt;KODE&gt;</code> — Kirim kode otorisasi (pesan otomatis dihapus)",
+        "<code>/auth set &lt;KEY&gt; &lt;VAL&gt;</code> — Ubah env secret (pesan otomatis dihapus)",
+        "<code>/auth rclone &lt;JSON&gt;</code> — Perbarui token OAuth Drive (pesan otomatis dihapus)",
+        "",
+        "<b>Key yang diizinkan:</b>",
+        "<code>GEMINI_API_KEYS</code>, <code>CF_ACCOUNT_ID</code>, <code>CF_API_TOKEN</code>, "
+        "<code>HGDL_AUTH_TOKEN</code> (isi <code>OFF</code> untuk mematikan), <code>RCLONE_DRIVE_SUBPATH</code>",
+    ])
+
+
+def kb_auth():
+    return {"inline_keyboard": [
+        [
+            {"text": "Login Colab", "callback_data": "cb:auth:colab"},
+            {"text": "Cek Ulang", "callback_data": "cb:auth:refresh"},
+        ],
+        [
+            {"text": "Panduan Keys", "callback_data": "cb:auth:help"},
+            {"text": "Status Batch", "callback_data": "cb:status"},
+        ],
+    ]}
+
+
 def build_help_html():
     return (
         "<b>SUBA BOT</b>\n\n"
@@ -883,6 +1132,7 @@ def build_help_html():
         "/merge — Merge MKV saja\n"
         "/log — Lihat log terbaru\n"
         "/stop — Stop batch & GPU\n"
+        "/auth — Kelola login Colab, Drive & API keys\n"
         "/health — Cek kondisi server\n"
         "/help — Panduan singkat"
     )
@@ -1166,10 +1416,19 @@ class SubaTelegramBot:
         self._usage_cache = (0.0, 0, "")
         self._live_status = {}
         self._pending_confirms = {}
+        self._pending_auth = {}
         self._run_drafts = {}
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._offset = None
+
+    def delete_message(self, chat_id, message_id):
+        if message_id is None:
+            return
+        try:
+            self._tg("deleteMessage", {"chat_id": chat_id, "message_id": message_id}, timeout=8)
+        except Exception:
+            pass
 
     def _tg(self, method, payload=None, timeout=35):
         url = f"{self.api_base}/{method}"
@@ -1750,13 +2009,77 @@ class SubaTelegramBot:
         elif data == "cb:log_40":
             self.answer_cb(cb_id)
             self.send(cid, self.build_log_html(40), reply_markup=kb_log())
+        elif data == "cb:auth:open":
+            self.answer_cb(cb_id)
+            self.send(cid, build_auth_status_html(), reply_markup=kb_auth())
+        elif data == "cb:auth:refresh":
+            self.answer_cb(cb_id, "Mengecek auth...")
+            self.edit(cid, mid, build_auth_status_html(), reply_markup=kb_auth())
+        elif data == "cb:auth:help":
+            self.answer_cb(cb_id)
+            self.send(cid, build_auth_help_html(), reply_markup=kb_auth())
+        elif data == "cb:auth:colab":
+            self.answer_cb(cb_id, "Membuat link OAuth...")
+            self._start_colab_auth_cmd(cid)
         else:
             self.answer_cb(cb_id)
 
-    def handle_command(self, chat_id, text):
-        parts = text.strip().split()
+    def _start_colab_auth_cmd(self, chat_id):
+        try:
+            flow, auth_url = start_colab_oauth_flow()
+        except Exception as exc:
+            self.send(chat_id, f"<b>Gagal memulai OAuth Colab</b>\n<code>{esc(exc)}</code>")
+            return
+        with self._lock:
+            self._pending_auth[chat_id] = {"flow": flow, "expires_at": time.time() + AUTH_FLOW_TTL_SEC}
+        self.send(
+            chat_id,
+            "<b>LOGIN ULANG COLAB CLI</b>\n\n"
+            f"1. Buka link ini di browser:\n{esc(auth_url)}\n\n"
+            "2. Approve akun Google lalu salin authorization code.\n"
+            "3. Balas chat ini dengan kode tersebut (atau <code>/auth code &lt;KODE&gt;</code>).\n"
+            "<i>Pesan kode akan otomatis dihapus. Berlaku 10 menit.</i>",
+            html_mode=True,
+        )
+
+    def _finish_colab_auth_cmd(self, chat_id, code, message_id=None):
+        self.delete_message(chat_id, message_id)
+        with self._lock:
+            entry = self._pending_auth.get(chat_id)
+        if not entry or time.time() >= entry["expires_at"]:
+            with self._lock:
+                self._pending_auth.pop(chat_id, None)
+            self.send(chat_id, "Tidak ada sesi login Colab aktif. Kirim <code>/auth colab</code> dulu.")
+            return
+        try:
+            ok, msg = complete_colab_oauth_flow(entry["flow"], code)
+        except Exception as exc:
+            self.send(chat_id, f"<b>Login Colab gagal</b>\n<code>{esc(mask_secrets(exc, self.token))}</code>")
+            return
+        with self._lock:
+            self._pending_auth.pop(chat_id, None)
+            self._sessions_cache = (0.0, 0, "")
+            self._usage_cache = (0.0, 0, "")
+        if ok:
+            self.send(
+                chat_id,
+                f"<b>Login Colab berhasil</b> ({esc(msg)})\nKedua antrean drama di Drive siap dijalankan.",
+                reply_markup={"inline_keyboard": [[{"text": "Mulai Batch", "callback_data": "cb:rw:open"}, {"text": "Cek Auth", "callback_data": "cb:auth:open"}]]},
+            )
+        else:
+            self.send(chat_id, f"<b>Token tersimpan, verifikasi gagal:</b> {esc(msg)}", reply_markup=kb_auth())
+
+    def handle_command(self, chat_id, text, message_id=None):
+        raw_text = text.strip()
+        parts = raw_text.split()
         if not parts:
             return
+        if not raw_text.startswith("/"):
+            with self._lock:
+                pend = self._pending_auth.get(chat_id)
+            if pend and time.time() < pend["expires_at"]:
+                self._finish_colab_auth_cmd(chat_id, raw_text, message_id=message_id)
+                return
         cmd = parts[0].split("@", 1)[0].lower()
         args = parts[1:]
 
@@ -1852,6 +2175,70 @@ class SubaTelegramBot:
                 )
             else:
                 self._open_run_wizard(chat_id, default_run_draft(stage_preset="merge_vid", view="series"))
+            return
+
+        if cmd == "/auth":
+            if not args:
+                self.send(chat_id, build_auth_status_html(), reply_markup=kb_auth())
+                return
+            sub = args[0].lower()
+            if sub in ("help", "?"):
+                self.send(chat_id, build_auth_help_html(), reply_markup=kb_auth())
+                return
+            if sub == "colab":
+                self._start_colab_auth_cmd(chat_id)
+                return
+            if sub == "code":
+                code_val = " ".join(args[1:]).strip()
+                if not code_val:
+                    self.send(chat_id, "Format: <code>/auth code &lt;KODE&gt;</code>")
+                    return
+                self._finish_colab_auth_cmd(chat_id, code_val, message_id=message_id)
+                return
+            if sub == "set":
+                self.delete_message(chat_id, message_id)
+                if len(args) < 3:
+                    self.send(chat_id, "Format: <code>/auth set &lt;KEY&gt; &lt;VALUE&gt;</code>")
+                    return
+                key_name = args[1].strip().upper()
+                val_str = raw_text.split(None, 3)[3].strip() if len(raw_text.split(None, 3)) >= 4 else ""
+                if key_name not in CONFIGURABLE_ENV_KEYS:
+                    self.send(chat_id, f"Key tidak diizinkan: <code>{esc(key_name)}</code>\nLihat <code>/auth help</code>.")
+                    return
+                targets = [VAULT_ENV_FILE]
+                if key_name in ("GEMINI_API_KEYS", "CF_ACCOUNT_ID", "CF_API_TOKEN", "RCLONE_DRIVE_SUBPATH"):
+                    targets.append(SUBA_ENV_FILE)
+                updated = []
+                for tf in targets:
+                    if tf == VAULT_ENV_FILE or os.path.isdir(os.path.dirname(tf)):
+                        update_env_key_in_file(tf, key_name, val_str)
+                        updated.append(os.path.basename(tf))
+                self.send(
+                    chat_id,
+                    f"<b>Env diperbarui:</b> <code>{esc(key_name)}</code>\n"
+                    f"File: <code>{esc(', '.join(updated))}</code>\n"
+                    "<i>Pesan asli dihapus untuk keamanan. Restart Vault bila mengubah HGDL_AUTH_TOKEN.</i>",
+                    reply_markup=kb_auth(),
+                )
+                return
+            if sub == "rclone":
+                self.delete_message(chat_id, message_id)
+                json_part = raw_text.split(None, 2)[2].strip() if len(raw_text.split(None, 2)) >= 3 else ""
+                if not json_part:
+                    self.send(chat_id, "Format: <code>/auth rclone &lt;JSON&gt;</code>")
+                    return
+                try:
+                    ok, msg = update_rclone_token_json(json_part)
+                except Exception as exc:
+                    self.send(chat_id, f"<b>Gagal update rclone.conf</b>\n<code>{esc(mask_secrets(exc, self.token))}</code>")
+                    return
+                self.send(
+                    chat_id,
+                    f"<b>Token Drive diperbarui</b>\nStatus: {'OK' if ok else 'ERROR'} — {esc(msg)}",
+                    reply_markup=kb_auth(),
+                )
+                return
+            self.send(chat_id, build_auth_help_html(), reply_markup=kb_auth())
             return
 
         if cmd == "/health":
@@ -2061,6 +2448,7 @@ class SubaTelegramBot:
                 {"command": "merge", "description": "Merge MKV saja"},
                 {"command": "log", "description": "Lihat log terbaru"},
                 {"command": "stop", "description": "Stop batch & GPU"},
+                {"command": "auth", "description": "Kelola login Colab, Drive & API keys"},
                 {"command": "health", "description": "Cek kondisi server"},
                 {"command": "help", "description": "Panduan singkat"},
             ]}, timeout=15)
@@ -2104,7 +2492,7 @@ class SubaTelegramBot:
                         print(f"[bot] ignored unauthorized chat_id={cid}", flush=True)
                         continue
                     try:
-                        self.handle_command(cid, text)
+                        self.handle_command(cid, text, message_id=msg.get("message_id"))
                     except Exception as exc:
                         print(f"[bot] cmd err: {mask_secrets(exc, self.token)}", flush=True)
                         self.send(cid, f"Error memproses perintah: <code>{esc(type(exc).__name__)}: {esc(exc)}</code>")

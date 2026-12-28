@@ -471,6 +471,17 @@ class _CliStreamRenderer:
             self._log_fh = None
 
 
+_AUTH_EXPIRED_MSG = (
+    "Token OAuth colab-cli kedaluwarsa/belum login — kirim /auth colab di bot Telegram "
+    "atau jalankan /root/suba-0c3r/.venv/bin/colab sessions di Altare."
+)
+
+
+def _is_colab_auth_prompt(text):
+    low = str(text or "").lower()
+    return ("to authorize colab-cli" in low) or ("enter the authorization code" in low)
+
+
 class ColabCli:
     """Thin wrapper around the google-colab-cli executable."""
 
@@ -480,22 +491,35 @@ class ColabCli:
         self.use_rich = use_rich
         self.log_file = log_file
 
-    def _run(self, args, input_text=None, capture=False, check=True):
+    def _run(self, args, input_text=None, capture=False, check=True, timeout=None):
         cmd = [self.exe] + list(args)
         env = dict(os.environ)
         env["PYTHONUNBUFFERED"] = "1"
         env["PYTHONUTF8"] = "1"
         env["PYTHONIOENCODING"] = "utf-8:replace"
+        env.setdefault("PYTHON_KEYRING_BACKEND", "keyrings.alt.file.PlaintextKeyring")
         if capture:
-            res = subprocess.run(
-                cmd,
-                input=input_text,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                capture_output=True,
-                env=env,
-            )
+            try:
+                run_kw = dict(
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    capture_output=True,
+                    env=env,
+                    timeout=timeout,
+                )
+                if input_text is None:
+                    run_kw["stdin"] = subprocess.DEVNULL
+                else:
+                    run_kw["input"] = input_text
+                res = subprocess.run(cmd, **run_kw)
+            except subprocess.TimeoutExpired:
+                if check:
+                    raise RuntimeError(f"Perintah `{' '.join(cmd)}` timeout ({timeout}s)")
+                return subprocess.CompletedProcess(cmd, 124, stdout="", stderr=f"timeout ({timeout}s)")
+            combined = (res.stdout or "") + "\n" + (res.stderr or "")
+            if check and _is_colab_auth_prompt(combined):
+                raise RuntimeError(_AUTH_EXPIRED_MSG)
             if check and res.returncode != 0:
                 err = (res.stderr or res.stdout or "").strip()
                 raise RuntimeError(f"Perintah `{' '.join(cmd)}` gagal: {err}")
@@ -503,7 +527,7 @@ class ColabCli:
 
         proc = subprocess.Popen(
             cmd,
-            stdin=subprocess.PIPE if input_text is not None else None,
+            stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -533,16 +557,21 @@ class ColabCli:
         finally:
             renderer.finish()
         if check and rc != 0:
-            err = "\n".join(tail).strip() or f"exit code {rc}"
+            joined = "\n".join(tail)
+            if _is_colab_auth_prompt(joined):
+                raise RuntimeError(_AUTH_EXPIRED_MSG)
+            err = joined.strip() or f"exit code {rc}"
             raise RuntimeError(f"Perintah `{' '.join(cmd)}` gagal: {err}")
         return subprocess.CompletedProcess(cmd, rc)
 
     def sessions_output(self):
-        return self._run(["sessions"], capture=True, check=False)
+        return self._run(["sessions"], capture=True, check=False, timeout=30)
 
     def session_exists(self, session_name):
         res = self.sessions_output()
         txt = (res.stdout or "") + "\n" + (res.stderr or "")
+        if _is_colab_auth_prompt(txt):
+            raise RuntimeError(_AUTH_EXPIRED_MSG)
         return bool(re.search(rf"(?<![\w-]){re.escape(session_name)}(?![\w-])", txt))
 
     def ensure_session(self, session_name, gpu="T4", high_mem=False):
@@ -574,7 +603,7 @@ class ColabCli:
                 return self._run(["upload", "-s", session_name, local_path, remote_path])
             except RuntimeError as exc:
                 last_err = exc
-                if attempt >= retries:
+                if _is_colab_auth_prompt(exc) or "kedaluwarsa" in str(exc).lower() or attempt >= retries:
                     raise
                 time.sleep(2.0 * attempt)
         raise last_err
@@ -590,7 +619,12 @@ class ColabCli:
                 )
             except RuntimeError as exc:
                 last_err = exc
-                if attempt >= retries or (not capture and not self._is_transient_err(exc)):
+                if (
+                    _is_colab_auth_prompt(exc)
+                    or "kedaluwarsa" in str(exc).lower()
+                    or attempt >= retries
+                    or (not capture and not self._is_transient_err(exc))
+                ):
                     raise
                 time.sleep(2.0 * attempt)
         raise last_err
@@ -609,12 +643,12 @@ class ColabCli:
         self._run(["drivemount", "-s", session_name, path])
 
     def status(self, session_name):
-        self._run(["sessions"], check=False)
-        self._run(["status", "-s", session_name], check=False)
+        self._run(["sessions"], check=False, timeout=30)
+        self._run(["status", "-s", session_name], check=False, timeout=30)
 
     def stop(self, session_name):
         print(f"[colab-cli] Menghentikan sesi: {session_name}", flush=True)
-        self._run(["stop", "-s", session_name], check=False)
+        self._run(["stop", "-s", session_name], check=False, timeout=30)
 
 
 def _discover_local_series(duanju_root):
