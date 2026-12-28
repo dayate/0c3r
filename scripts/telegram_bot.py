@@ -1127,6 +1127,7 @@ def build_help_html():
     return (
         "<b>SUBA BOT</b>\n\n"
         "/status — Progres batch & GPU\n"
+        "/cari — Cari drama dari teks/poster komunitas (atau kirim foto langsung)\n"
         "/list — Daftar series Drive\n"
         "/run — Mulai batch baru\n"
         "/merge — Merge MKV saja\n"
@@ -1136,6 +1137,99 @@ def build_help_html():
         "/health — Cek kondisi server\n"
         "/help — Panduan singkat"
     )
+
+
+def _get_vault_urls():
+    hgdl_env = load_env("/root/hgdl-data/.env") if os.path.exists("/root/hgdl-data/.env") else {}
+    local_url = (os.environ.get("HGDL_LOCAL_URL") or hgdl_env.get("HGDL_LOCAL_URL") or "http://127.0.0.1:8765").rstrip("/")
+    public_url = (os.environ.get("HGDL_PUBLIC_URL") or hgdl_env.get("HGDL_PUBLIC_URL") or "https://vault.putraunyil.biz.id").rstrip("/")
+    auth_token = (os.environ.get("HGDL_AUTH_TOKEN") or hgdl_env.get("HGDL_AUTH_TOKEN") or "").strip()
+    return local_url, public_url, auth_token
+
+
+def build_community_search_html(data):
+    ex = data.get("extracted") or {}
+    cands = data.get("candidates") or []
+    hanzi = ex.get("hanziTitles") or []
+    actors = ex.get("actors") or []
+    meta_bits = []
+    if data.get("cached"):
+        meta_bits.append("cache")
+    if data.get("visualReranked"):
+        meta_bits.append("visual re-rank")
+    if isinstance(data.get("elapsedMs"), (int, float)):
+        meta_bits.append(f"{data['elapsedMs'] / 1000.0:.1f}s")
+    head_meta = f" <i>({', '.join(meta_bits)})</i>" if meta_bits else ""
+    lines = [f"<b>HASIL CARI POST KOMUNITAS</b>{head_meta}"]
+    if hanzi:
+        lines.append(f"<b>Hanzi:</b> {esc(' / '.join(str(x) for x in hanzi[:3]))}")
+    if actors:
+        lines.append(f"<b>Pemeran:</b> {esc(', '.join(str(x) for x in actors[:4]))}")
+    if not cands:
+        lines.append("\nBelum ditemukan kandidat cocok di Hongguo.")
+        tried = data.get("triedQueries") or ex.get("triedQueries") or []
+        if tried:
+            lines.append(f"<i>Query dicoba:</i> {esc(', '.join(str(q) for q in tried[:6]))}")
+        return "\n".join(lines)
+    lines.append("")
+    for i, c in enumerate(cands[:5]):
+        title = str(c.get("title") or c.get("titleOrig") or c.get("id") or "?")
+        orig = str(c.get("titleOrig") or "")
+        ep = c.get("episodeCount") or 0
+        sc = int(round(float(c.get("matchScore") or 0)))
+        lvl = str(c.get("matchLevel") or "")
+        status_label = str(c.get("vaultStatusLabel") or "")
+        reasons = c.get("reasons") or []
+        c_actors = c.get("actors") or []
+        lines.append(f"<b>#{i + 1} {esc(title)}</b> ({sc}% {esc(lvl)})")
+        if orig and orig != title:
+            lines.append(f"   {esc(orig)}")
+        sub_parts = []
+        if ep:
+            sub_parts.append(f"{ep} ep")
+        if c_actors:
+            sub_parts.append(", ".join(str(a) for a in c_actors[:3]))
+        if sub_parts:
+            lines.append(f"   <i>{esc(' | '.join(sub_parts))}</i>")
+        if reasons:
+            lines.append(f"   {esc(' · '.join(str(r) for r in reasons[:3]))}")
+        if status_label:
+            lines.append(f"   <b>[{esc(status_label)}]</b>")
+    return "\n".join(lines)
+
+
+def kb_community_results(token, candidates, public_url):
+    rows = []
+    pub = (public_url or "https://vault.putraunyil.biz.id").rstrip("/")
+    for i, c in enumerate((candidates or [])[:5]):
+        sid = str(c.get("id") or "").strip()
+        if not sid:
+            continue
+        url = f"{pub}/?detail={sid}"
+        status = str(c.get("vaultStatus") or "none")
+        dl_label = f"#{i + 1} Status" if status in ("drive_done", "drive_progress", "drive_waiting", "queued") else f"#{i + 1} Download"
+        rows.append([
+            {"text": f"#{i + 1} Buka di Vault", "url": url},
+            {"text": dl_label, "callback_data": f"cb:cs:ask:{token}:{i}"},
+        ])
+    return {"inline_keyboard": rows} if rows else None
+
+
+def extract_media_from_message(msg):
+    """Return (file_id_or_none, caption_str, media_group_id_or_none, is_image_doc)."""
+    if not isinstance(msg, dict):
+        return None, "", None, False
+    caption = str(msg.get("caption") or "").strip()
+    mgid = str(msg.get("media_group_id") or "").strip() or None
+    photos = msg.get("photo")
+    if isinstance(photos, list) and photos:
+        best = photos[-1]
+        if isinstance(best, dict) and best.get("file_id"):
+            return str(best["file_id"]), caption, mgid, False
+    doc = msg.get("document")
+    if isinstance(doc, dict) and str(doc.get("mime_type") or "").startswith("image/") and doc.get("file_id"):
+        return str(doc["file_id"]), caption, mgid, True
+    return None, caption, mgid, False
 
 
 def kb_help():
@@ -1418,9 +1512,128 @@ class SubaTelegramBot:
         self._pending_confirms = {}
         self._pending_auth = {}
         self._run_drafts = {}
+        self._media_groups = {}
+        self._community_results = {}
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._offset = None
+
+    def _tg_download_file_b64(self, file_id, max_bytes=6 * 1024 * 1024):
+        import base64
+        meta = self._tg("getFile", {"file_id": file_id}, timeout=20)
+        fpath = (meta or {}).get("file_path")
+        if not fpath:
+            raise RuntimeError("Telegram getFile tidak mengembalikan file_path")
+        url = f"https://api.telegram.org/file/bot{self.token}/{fpath}"
+        r = self.session.get(url, timeout=30)
+        if not r.ok:
+            raise RuntimeError(mask_secrets(f"Gagal unduh media HTTP {r.status_code}", self.token))
+        raw = r.content
+        if len(raw) > max_bytes:
+            raise RuntimeError("Ukuran gambar melebihi batas 6 MB")
+        return base64.b64encode(raw).decode("ascii")
+
+    def _vault_api(self, method, path, payload=None, timeout=90):
+        local_url, _pub_url, auth_token = _get_vault_urls()
+        url = f"{local_url}{path}"
+        headers = {"Accept": "application/json"}
+        if auth_token:
+            headers["Authorization"] = f"Bearer {auth_token}"
+        kwargs = {"headers": headers, "timeout": timeout}
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+            kwargs["json"] = payload
+        resp = self.session.request(method.upper(), url, **kwargs)
+        try:
+            body = resp.json()
+        except Exception:
+            body = {"error": (resp.text or f"HTTP {resp.status_code}")[:300]}
+        return resp.status_code, body if isinstance(body, dict) else {"data": body}
+
+    def _store_community_result(self, candidates):
+        import secrets as _sec
+        tok = _sec.token_hex(4)
+        now = time.time()
+        with self._lock:
+            expired = [k for k, v in self._community_results.items() if now - v["ts"] > 1800]
+            for k in expired:
+                self._community_results.pop(k, None)
+            if len(self._community_results) >= 50:
+                oldest = min(self._community_results.items(), key=lambda kv: kv[1]["ts"])[0]
+                self._community_results.pop(oldest, None)
+            self._community_results[tok] = {"ts": now, "candidates": list(candidates or [])}
+        return tok
+
+    def _get_community_candidate(self, tok, idx):
+        with self._lock:
+            slot = self._community_results.get(tok)
+            if not slot or time.time() - slot["ts"] > 1800:
+                return None
+            cands = slot.get("candidates") or []
+            if 0 <= idx < len(cands):
+                return cands[idx]
+        return None
+
+    def _handle_community_search(self, chat_id, file_ids, text=""):
+        label = "Membaca poster & mencari di Hongguo..." if file_ids else "Mencari drama di Hongguo..."
+        wait_mid = self.send(chat_id, f"<i>{esc(label)}</i>")
+        try:
+            images_b64 = [self._tg_download_file_b64(fid) for fid in (file_ids or [])[:2]]
+            status_code, data = self._vault_api(
+                "POST",
+                "/api/search/community",
+                {"images": images_b64, "text": (text or "").strip()},
+                timeout=95,
+            )
+            if status_code >= 400:
+                err_msg = data.get("error") or f"HTTP {status_code}"
+                out_html = f"<b>Gagal mencari drama:</b> {esc(err_msg)}"
+                if wait_mid is not None:
+                    self.edit(chat_id, wait_mid, out_html)
+                else:
+                    self.send(chat_id, out_html)
+                return
+            _local_url, public_url, _tok = _get_vault_urls()
+            cands = data.get("candidates") or []
+            tok = self._store_community_result(cands)
+            out_html = build_community_search_html(data)
+            markup = kb_community_results(tok, cands, public_url)
+            if wait_mid is not None:
+                self.edit(chat_id, wait_mid, out_html, reply_markup=markup)
+            else:
+                self.send(chat_id, out_html, reply_markup=markup)
+        except Exception as exc:
+            err_html = f"<b>Gagal mencari drama:</b> <code>{esc(mask_secrets(str(exc), self.token))}</code>"
+            if wait_mid is not None:
+                self.edit(chat_id, wait_mid, err_html)
+            else:
+                self.send(chat_id, err_html)
+
+    def _enqueue_media_group(self, chat_id, mgid, file_id, caption):
+        def _flush():
+            with self._lock:
+                grp = self._media_groups.pop(mgid, None)
+            if not grp:
+                return
+            t = threading.Thread(
+                target=self._handle_community_search,
+                args=(grp["chat_id"], grp["file_ids"][:2], grp["caption"]),
+                daemon=True,
+            )
+            t.start()
+
+        with self._lock:
+            grp = self._media_groups.get(mgid)
+            if grp is None:
+                timer = threading.Timer(1.6, _flush)
+                timer.daemon = True
+                grp = {"chat_id": chat_id, "file_ids": [], "caption": "", "timer": timer}
+                self._media_groups[mgid] = grp
+                timer.start()
+            if len(grp["file_ids"]) < 2 and file_id not in grp["file_ids"]:
+                grp["file_ids"].append(file_id)
+            if caption and not grp["caption"]:
+                grp["caption"] = caption
 
     def delete_message(self, chat_id, message_id):
         if message_id is None:
@@ -2021,6 +2234,76 @@ class SubaTelegramBot:
         elif data == "cb:auth:colab":
             self.answer_cb(cb_id, "Membuat link OAuth...")
             self._start_colab_auth_cmd(cid)
+        elif data.startswith("cb:cs:ask:"):
+            parts = data.split(":")
+            if len(parts) != 5 or not parts[4].isdigit():
+                self.answer_cb(cb_id, "Tombol tidak valid.")
+                return
+            tok, idx = parts[3], int(parts[4])
+            cand = self._get_community_candidate(tok, idx)
+            if not cand:
+                self.answer_cb(cb_id, "Hasil sudah kedaluwarsa. Cari ulang.")
+                return
+            self.answer_cb(cb_id)
+            _local_url, public_url, _auth = _get_vault_urls()
+            sid = str(cand.get("id") or "")
+            title = str(cand.get("title") or cand.get("titleOrig") or sid)
+            ep = cand.get("episodeCount") or 0
+            st = str(cand.get("vaultStatus") or "none")
+            st_lbl = str(cand.get("vaultStatusLabel") or "")
+            if st in ("drive_done", "drive_progress", "drive_waiting", "queued"):
+                self.send(
+                    cid,
+                    f"<b>{esc(title)}</b> sudah berstatus: <b>{esc(st_lbl or st)}</b>.\nTidak diantrekan ulang.",
+                    reply_markup={"inline_keyboard": [[{"text": "Buka di Vault", "url": f"{public_url}/?detail={sid}"}]]},
+                )
+                return
+            ep_txt = f" ({ep} ep, 1080p)" if ep else " (1080p)"
+            self.send(
+                cid,
+                f"<b>Konfirmasi Download</b>\nYakin download <b>{esc(title)}</b>{ep_txt} ke Google Drive?",
+                reply_markup={"inline_keyboard": [[
+                    {"text": "Ya, Download", "callback_data": f"cb:cs:go:{tok}:{idx}"},
+                    {"text": "Batal", "callback_data": f"cb:cs:no:{tok}:{idx}"},
+                ]]},
+            )
+        elif data.startswith("cb:cs:go:"):
+            parts = data.split(":")
+            if len(parts) != 5 or not parts[4].isdigit():
+                self.answer_cb(cb_id, "Tombol tidak valid.")
+                return
+            tok, idx = parts[3], int(parts[4])
+            cand = self._get_community_candidate(tok, idx)
+            if not cand:
+                self.answer_cb(cb_id, "Hasil sudah kedaluwarsa.")
+                return
+            self.answer_cb(cb_id, "Mengantrekan unduhan...")
+            sid = str(cand.get("id") or "")
+            title = str(cand.get("title") or cand.get("titleOrig") or sid)
+            auto_run = False
+            try:
+                sc_st, st_body = self._vault_api("GET", "/api/status", timeout=10)
+                if sc_st == 200:
+                    auto_run = bool(st_body.get("subaAutoRun", False))
+            except Exception:
+                auto_run = False
+            try:
+                sc_dl, dl_body = self._vault_api(
+                    "POST",
+                    "/api/download",
+                    {"seriesId": sid, "quality": "1080p", "sendToSuba": True, "autoRunSuba": auto_run},
+                    timeout=20,
+                )
+                if sc_dl in (200, 201, 202):
+                    run_note = " (auto-run Suba ON)" if auto_run else ""
+                    self.edit(cid, mid, f"<b>Berhasil masuk antrean!</b>\n{esc(title)} (1080p -> Drive WAITING{run_note})")
+                else:
+                    self.edit(cid, mid, f"<b>Gagal antre download:</b> {esc(dl_body.get('error') or f'HTTP {sc_dl}')}")
+            except Exception as exc:
+                self.edit(cid, mid, f"<b>Gagal antre download:</b> {esc(mask_secrets(str(exc), self.token))}")
+        elif data.startswith("cb:cs:no:"):
+            self.answer_cb(cb_id, "Dibatalkan.")
+            self.edit(cid, mid, "<i>Download dibatalkan.</i>")
         else:
             self.answer_cb(cb_id)
 
@@ -2262,6 +2545,20 @@ class SubaTelegramBot:
             self._launch_batch_cmd(chat_id, run_cmd_args)
             return
 
+        if cmd == "/cari":
+            query = raw_text[len("/cari"):].strip()
+            if not query:
+                self.send(
+                    chat_id,
+                    "<b>Cari Drama Komunitas</b>\n"
+                    "Kirim/forward foto poster (+ caption opsional) langsung ke bot, atau ketik:\n"
+                    "<code>/cari judul Indonesia atau sinopsis</code>",
+                )
+                return
+            t = threading.Thread(target=self._handle_community_search, args=(chat_id, [], query), daemon=True)
+            t.start()
+            return
+
         if cmd == "/stop":
             if args and args[0].lower() == "confirm":
                 if not self._consume_confirm(chat_id, "stop"):
@@ -2443,6 +2740,7 @@ class SubaTelegramBot:
         try:
             self._tg("setMyCommands", {"commands": [
                 {"command": "status", "description": "Progres batch & GPU"},
+                {"command": "cari", "description": "Cari drama dari post/poster komunitas"},
                 {"command": "list", "description": "Daftar series Drive"},
                 {"command": "run", "description": "Mulai batch baru"},
                 {"command": "merge", "description": "Merge MKV saja"},
@@ -2485,14 +2783,33 @@ class SubaTelegramBot:
                     msg = upd.get("message") or {}
                     chat = msg.get("chat") or {}
                     cid = chat.get("id")
+                    if cid is None:
+                        continue
+                    file_id, caption, mgid, _is_doc = extract_media_from_message(msg)
                     text = msg.get("text") or ""
-                    if cid is None or not text:
+                    if not text and not file_id:
                         continue
                     if cid not in self.allowed_chats:
                         print(f"[bot] ignored unauthorized chat_id={cid}", flush=True)
                         continue
                     try:
-                        self.handle_command(cid, text, message_id=msg.get("message_id"))
+                        if file_id:
+                            cap = caption
+                            if cap.startswith("/cari"):
+                                cap = cap[len("/cari"):].strip()
+                            elif cap.startswith("/"):
+                                continue
+                            if mgid:
+                                self._enqueue_media_group(cid, mgid, file_id, cap)
+                            else:
+                                t = threading.Thread(
+                                    target=self._handle_community_search,
+                                    args=(cid, [file_id], cap),
+                                    daemon=True,
+                                )
+                                t.start()
+                        else:
+                            self.handle_command(cid, text, message_id=msg.get("message_id"))
                     except Exception as exc:
                         print(f"[bot] cmd err: {mask_secrets(exc, self.token)}", flush=True)
                         self.send(cid, f"Error memproses perintah: <code>{esc(type(exc).__name__)}: {esc(exc)}</code>")
