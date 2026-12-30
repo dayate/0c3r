@@ -54,3 +54,66 @@ def test_presisi_float_grid_04s_dan_idempoten():
     assert out2 == out1
     assert stats2 == {"trimmed": 0, "dropped": 0, "wrapped": 0, "split": 0}
 
+
+def test_text_zh_tiga_klausa_ocr_fit_dua_baris():
+    zh_3_lines = (
+        "你以为离开这里就能改变一切吗？\n"
+        "其实海的那边才是我们真正的故乡，\n"
+        "我一直都在等你回头看我。"
+    )
+    data = [seg(10.0, 14.5, zh_3_lines, "Kau pikir pergi bisa mengubah segalanya?")]
+    out1, _ = normalize_segments(copy.deepcopy(data))
+    assert len(out1) == 1
+    assert len(out1[0]["text_zh"].split("\n")) <= 2
+    assert all(len(l) <= 42 for l in out1[0]["text_zh"].split("\n"))
+    assert "…" not in out1[0]["text_zh"]
+    assert validate_segments(out1) == [], validate_segments(out1)
+
+    out2, stats2 = normalize_segments(copy.deepcopy(out1))
+    assert out2 == out1
+    assert stats2 == {"trimmed": 0, "dropped": 0, "wrapped": 0, "split": 0}
+
+
+def test_text_zh_sangat_panjang_dikompak_dua_baris():
+    zh_long = (
+        "你以为离开这座城市就能忘记过去所有的痛苦吗？\n"
+        "其实无论走得多远，心里惦记的永远都是海那边的家，\n"
+        "我等了你整整十年，终于等到你重新回到这里来见我了。"
+    )
+    data = [seg(1.0, 5.5, zh_long, "Aku menunggumu pulang sepuluh tahun.")]
+    out1, _ = normalize_segments(copy.deepcopy(data))
+    assert len(out1) == 1
+    zh_lines = out1[0]["text_zh"].split("\n")
+    assert len(zh_lines) == 2
+    assert all(len(l) <= 42 for l in zh_lines)
+    assert out1[0]["text_id"] == "Aku menunggumu pulang sepuluh tahun."
+    assert validate_segments(out1) == [], validate_segments(out1)
+
+    out2, stats2 = normalize_segments(copy.deepcopy(out1))
+    assert out2 == out1
+    assert stats2 == {"trimmed": 0, "dropped": 0, "wrapped": 0, "split": 0}
+
+
+def test_split_segment_distribusi_text_zh():
+    zh_3_lines = (
+        "第一段很长的话一定要被正确分配到前面\n"
+        "第二段同样也很长需要保持完整不要丢失\n"
+        "第三段结尾的话也要被分配到后面的字幕"
+    )
+    id_long = (
+        "Baris pertama sangat panjang sekali untuk dipecah\n"
+        "Baris kedua juga cukup panjang untuk diuji sekarang\n"
+        "Baris ketiga lanjutan dialog penting di adegan ini\n"
+        "Baris keempat penutup yang harus tampil dengan rapi"
+    )
+    data = [seg(0.0, 6.5, zh_3_lines, id_long)]
+    out1, _ = normalize_segments(copy.deepcopy(data))
+    assert len(out1) >= 2
+    assert all(len(s["text_zh"].split("\n")) <= 2 for s in out1 if s["text_zh"])
+    assert validate_segments(out1) == [], validate_segments(out1)
+    assert any(s["text_zh"] for s in out1)
+
+    out2, stats2 = normalize_segments(copy.deepcopy(out1))
+    assert out2 == out1
+    assert stats2 == {"trimmed": 0, "dropped": 0, "wrapped": 0, "split": 0}
+
