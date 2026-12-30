@@ -137,34 +137,61 @@ def _is_mounted(mount_point):
     return False
 
 
+def _extract_drive_series_id(item):
+    if not isinstance(item, dict):
+        return ""
+    props = item.get("properties") if isinstance(item.get("properties"), dict) else {}
+    sid = str(props.get("hgdl_series_id") or "").strip()
+    if sid:
+        return sid
+    nm = str(item.get("name") or "").strip()
+    if "_" in nm:
+        pref = nm.split("_", 1)[0]
+        if pref.isdigit() and len(pref) >= 15:
+            return pref
+    return ""
+
+
 def _drive_discover_remote_series(client, base_folder_id):
     in_root = client.find_child(base_folder_id, "input", folders_only=True)
     out_root = client.find_child(base_folder_id, "output", folders_only=True)
 
     in_map = {}
+    in_by_sid = {}
     if in_root:
         for status in ("ON-PROGRESS", "WAITING", "DONE"):
             st_folder = client.find_child(in_root["id"], status, folders_only=True)
             if not st_folder:
                 continue
             for f in client.list_children(st_folder["id"], folders_only=True):
-                in_map.setdefault(f["name"], (status, f["id"], st_folder["id"]))
+                sid = _extract_drive_series_id(f)
+                # Deduplicate by canonical series_id (priority: ON-PROGRESS > WAITING > DONE)
+                if sid and sid in in_by_sid:
+                    continue
+                if sid:
+                    in_by_sid[sid] = f["name"]
+                in_map.setdefault(f["name"], (status, f["id"], st_folder["id"], sid))
 
     out_map = {}
+    out_by_sid = {}
     if out_root:
         for status in ("ON-PROGRESS", "DONE"):
             st_folder = client.find_child(out_root["id"], status, folders_only=True)
             if not st_folder:
                 continue
             for f in client.list_children(st_folder["id"], folders_only=True):
+                sid = _extract_drive_series_id(f)
+                if sid and sid not in out_by_sid:
+                    out_by_sid[sid] = (status, f["id"], st_folder["id"])
                 out_map.setdefault(f["name"], (status, f["id"], st_folder["id"]))
 
     order_rank = {"ON-PROGRESS": 0, "WAITING": 1, "DONE": 2}
     entries = []
-    for name, (in_st, in_id, in_pid) in in_map.items():
-        out_info = out_map.get(name)
+    for name, (in_st, in_id, in_pid, sid) in in_map.items():
+        out_info = out_map.get(name) or (out_by_sid.get(sid) if sid else None)
         entries.append({
             "name": name,
+            "series_id": sid,
             "in_status": in_st,
             "in_id": in_id,
             "in_parent_id": in_pid,
@@ -432,16 +459,36 @@ def _drive_push_series_state(client, base_folder_id, state_rec, local_root, chec
     ):
         return in_pair, out_pair
 
+    sid = str(state_rec.get("series_id") or "").strip()
+    if not sid and in_pair is not None:
+        in_dir_local = os.path.join(local_root, "input", in_pair[0], in_pair[1])
+        sj = os.path.join(in_dir_local, "series.json")
+        if os.path.isfile(sj):
+            try:
+                with open(sj, encoding="utf-8") as f:
+                    sdata = json.load(f)
+                cand = str((sdata or {}).get("id") or (sdata or {}).get("series_id") or "").strip()
+                if cand.isdigit() and len(cand) >= 10:
+                    sid = cand
+                    state_rec["series_id"] = sid
+            except Exception:
+                pass
+    in_props = {"hgdl_series_id": sid, "hgdl_kind": "input"} if sid else None
+    out_props = {"hgdl_series_id": sid, "hgdl_kind": "output"} if sid else None
+
     if need_in_move:
         _, cur_in_nm = in_pair
         in_root_id = client.ensure_folder(base_folder_id, "input")
         dst_parent_id = client.ensure_folder(in_root_id, target_in_st)
-        client.move_rename_folder(
+        moved_in = client.move_rename_folder(
             state_rec["in_id"],
             state_rec.get("in_parent_id"),
             dst_parent_id,
             cur_in_nm,
+            properties=in_props,
         )
+        if isinstance(moved_in, dict) and moved_in.get("id"):
+            state_rec["in_id"] = moved_in["id"]
         state_rec["remote_in"] = (target_in_st, cur_in_nm)
         state_rec["in_parent_id"] = dst_parent_id
 
@@ -453,9 +500,17 @@ def _drive_push_series_state(client, base_folder_id, state_rec, local_root, chec
         dst_parent_id = client.ensure_folder(out_root_id, target_out_st)
         out_id = state_rec.get("out_id")
         if need_out_move:
-            client.move_rename_folder(out_id, state_rec.get("out_parent_id"), dst_parent_id, cur_out_nm)
+            moved_out = client.move_rename_folder(
+                out_id,
+                state_rec.get("out_parent_id"),
+                dst_parent_id,
+                cur_out_nm,
+                properties=out_props,
+            )
+            if isinstance(moved_out, dict) and moved_out.get("id"):
+                out_id = moved_out["id"]
         elif not out_id:
-            out_id = client.ensure_folder(dst_parent_id, cur_out_nm)
+            out_id = client.ensure_folder(dst_parent_id, cur_out_nm, properties=out_props)
         state_rec["out_id"] = out_id
         state_rec["out_parent_id"] = dst_parent_id
         state_rec["remote_out"] = (target_out_st, cur_out_nm)
@@ -710,6 +765,7 @@ def _run_remote_batch_drive_api(cfg, repo_dir, src_dir):
                 out_snap = _snapshot_local_tree(pulled_out, ignore_logs=True)
         return {
             "orig_name": entry["name"],
+            "series_id": entry.get("series_id") or _extract_drive_series_id(entry),
             "remote_in": (entry["in_status"], entry["name"]),
             "in_id": entry["in_id"],
             "in_parent_id": entry["in_parent_id"],

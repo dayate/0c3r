@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -16,7 +17,13 @@ DRIVE_UPLOAD_URL = "https://www.googleapis.com/upload/drive/v3/files"
 OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
 FOLDER_MIME = "application/vnd.google-apps.folder"
 SHORTCUT_MIME = "application/vnd.google-apps.shortcut"
-_FILE_FIELDS = "id,name,mimeType,size,md5Checksum,shortcutDetails(targetId,targetMimeType)"
+_FILE_FIELDS = "id,name,mimeType,size,md5Checksum,properties,shortcutDetails(targetId,targetMimeType)"
+_SERIES_ID_PREFIX_RE = re.compile(r"^(\d{15,})_")
+
+
+def extract_series_id(name):
+    m = _SERIES_ID_PREFIX_RE.match(str(name or "").strip())
+    return m.group(1) if m else ""
 SIMPLE_UPLOAD_LIMIT = 5 * 1024 * 1024
 RESUMABLE_CHUNK_SIZE = 8 * 1024 * 1024
 PARALLEL_UPLOAD_LIMIT = 50 * 1024 * 1024
@@ -183,18 +190,130 @@ class GDriveClient:
                 return norm
         return None
 
-    def ensure_folder(self, parent_id, name):
+    def set_properties(self, file_id, properties):
+        clean = {str(k): str(v) for k, v in (properties or {}).items() if k and v is not None}
+        if not clean:
+            return {"id": file_id}
+        resp = self._req(
+            "PATCH",
+            f"{DRIVE_FILES_URL}/{file_id}",
+            params={"fields": _FILE_FIELDS, "supportsAllDrives": "true"},
+            json={"properties": clean},
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    def trash_file(self, file_id):
+        resp = self._req(
+            "PATCH",
+            f"{DRIVE_FILES_URL}/{file_id}",
+            params={"fields": "id,trashed", "supportsAllDrives": "true"},
+            json={"trashed": True},
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    def ensure_folder(self, parent_id, name, properties=None):
+        clean_props = (
+            {str(k): str(v) for k, v in properties.items() if k and v is not None}
+            if properties
+            else {}
+        )
+        sid = str(clean_props.get("hgdl_series_id") or "").strip()
         existing = self.find_child(parent_id, name, folders_only=True)
+        if not existing and sid:
+            for cand in self.list_children(parent_id, folders_only=True):
+                cprops = cand.get("properties") if isinstance(cand.get("properties"), dict) else {}
+                if str(cprops.get("hgdl_series_id") or "").strip() == sid or extract_series_id(cand.get("name")) == sid:
+                    existing = cand
+                    break
         if existing:
+            if clean_props:
+                ex_props = existing.get("properties") if isinstance(existing.get("properties"), dict) else {}
+                missing = {k: v for k, v in clean_props.items() if ex_props.get(k) != v}
+                if missing:
+                    try:
+                        self.set_properties(existing["id"], missing)
+                    except Exception:
+                        pass
             return existing["id"]
+        payload = {"name": name, "mimeType": FOLDER_MIME, "parents": [parent_id]}
+        if clean_props:
+            payload["properties"] = clean_props
         resp = self._req(
             "POST",
             DRIVE_FILES_URL,
-            params={"fields": "id,name", "supportsAllDrives": "true"},
-            json={"name": name, "mimeType": FOLDER_MIME, "parents": [parent_id]},
+            params={"fields": _FILE_FIELDS, "supportsAllDrives": "true"},
+            json=payload,
         )
         resp.raise_for_status()
         return resp.json()["id"]
+
+    def merge_folder_into(self, src_folder_id, dst_folder_id, trash_source=True):
+        """Recursively merge src_folder_id contents into dst_folder_id and trash source."""
+        stats = {"moved": 0, "merged_dirs": 0, "trashed": 0}
+        if not src_folder_id or not dst_folder_id or src_folder_id == dst_folder_id:
+            return stats
+        src_items = self.list_children(src_folder_id, folders_only=False)
+        dst_items = self.list_children(dst_folder_id, folders_only=False)
+        dst_by_name = {}
+        for d in dst_items:
+            dst_by_name.setdefault(str(d.get("name") or ""), d)
+        for s in src_items:
+            sname = str(s.get("name") or "")
+            sid = str(s.get("id") or "")
+            if not sid:
+                continue
+            s_is_dir = s.get("mimeType") == FOLDER_MIME
+            existing = dst_by_name.get(sname)
+            if existing is None:
+                resp = self._req(
+                    "PATCH",
+                    f"{DRIVE_FILES_URL}/{sid}",
+                    params={
+                        "addParents": dst_folder_id,
+                        "removeParents": src_folder_id,
+                        "fields": "id,name",
+                        "supportsAllDrives": "true",
+                    },
+                    json={},
+                )
+                resp.raise_for_status()
+                stats["moved"] += 1
+                continue
+            d_is_dir = existing.get("mimeType") == FOLDER_MIME
+            if s_is_dir and d_is_dir:
+                sub = self.merge_folder_into(sid, existing["id"], trash_source=True)
+                for k, v in sub.items():
+                    stats[k] = stats.get(k, 0) + v
+                stats["merged_dirs"] += 1
+            elif not s_is_dir and not d_is_dir:
+                s_md5 = str(s.get("md5Checksum") or "").lower()
+                d_md5 = str(existing.get("md5Checksum") or "").lower()
+                if s_md5 and s_md5 == d_md5:
+                    self.trash_file(sid)
+                    stats["trashed"] += 1
+                else:
+                    # Keep newer source file when replacing output artifact with same name
+                    self.trash_file(existing["id"])
+                    resp = self._req(
+                        "PATCH",
+                        f"{DRIVE_FILES_URL}/{sid}",
+                        params={
+                            "addParents": dst_folder_id,
+                            "removeParents": src_folder_id,
+                            "fields": "id,name",
+                            "supportsAllDrives": "true",
+                        },
+                        json={},
+                    )
+                    resp.raise_for_status()
+                    stats["trashed"] += 1
+                    stats["moved"] += 1
+        if trash_source:
+            self.trash_file(src_folder_id)
+            stats["trashed"] += 1
+        return stats
 
     def resolve_path(self, subpath, create=False):
         cur_id = "root"
@@ -209,16 +328,53 @@ class GDriveClient:
                 cur_id = child["id"]
         return cur_id
 
-    def move_rename_folder(self, folder_id, old_parent_id, new_parent_id, new_name):
-        params = {"fields": "id,name", "supportsAllDrives": "true"}
+    def move_rename_folder(self, folder_id, old_parent_id, new_parent_id, new_name, properties=None):
+        clean_props = (
+            {str(k): str(v) for k, v in properties.items() if k and v is not None}
+            if properties
+            else {}
+        )
+        sid = str(clean_props.get("hgdl_series_id") or "").strip()
+        # Anti-duplicate guard: if destination parent already has a folder with the same name or series_id, merge into it
+        if new_parent_id:
+            target = None
+            for cand in self.list_children(new_parent_id, folders_only=True):
+                if str(cand.get("id") or "") == str(folder_id):
+                    continue
+                cname = str(cand.get("name") or "")
+                cprops = cand.get("properties") if isinstance(cand.get("properties"), dict) else {}
+                csid = str(cprops.get("hgdl_series_id") or extract_series_id(cname)).strip()
+                if cname.strip().lower() == str(new_name or "").strip().lower() or (sid and csid == sid):
+                    target = cand
+                    break
+            if target is not None:
+                self.merge_folder_into(folder_id, target["id"], trash_source=True)
+                patch_body = {"name": new_name}
+                if clean_props:
+                    patch_body["properties"] = clean_props
+                resp = self._req(
+                    "PATCH",
+                    f"{DRIVE_FILES_URL}/{target['id']}",
+                    params={"fields": _FILE_FIELDS, "supportsAllDrives": "true"},
+                    json=patch_body,
+                )
+                resp.raise_for_status()
+                out = resp.json()
+                out["merged_from"] = folder_id
+                return out
+
+        params = {"fields": _FILE_FIELDS, "supportsAllDrives": "true"}
         if old_parent_id and new_parent_id and old_parent_id != new_parent_id:
             params["addParents"] = new_parent_id
             params["removeParents"] = old_parent_id
+        body = {"name": new_name}
+        if clean_props:
+            body["properties"] = clean_props
         resp = self._req(
             "PATCH",
             f"{DRIVE_FILES_URL}/{folder_id}",
             params=params,
-            json={"name": new_name},
+            json=body,
         )
         resp.raise_for_status()
         return resp.json()
