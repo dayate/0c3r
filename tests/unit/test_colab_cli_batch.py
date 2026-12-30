@@ -1075,3 +1075,48 @@ def test_write_temp_secrets_file_preserves_comma_for_multiline_gemini_keys():
     finally:
         os.remove(tmp_path)
     assert lines == ["GEMINI_API_KEYS=AIza1,AIza2,AIza3", "GEMINI_API_KEY=AIza1"]
+
+
+def test_is_transient_err_and_fatal_colab_hang_detection():
+    assert colab_batch.ColabCli._is_transient_err("RuntimeError: Connection was lost.")
+    assert colab_batch._is_fatal_colab_hang("RuntimeError: Connection was lost.")
+    assert colab_batch._is_fatal_colab_hang("RuntimeError: Kernel dead before the code finished.")
+    assert not colab_batch._is_fatal_colab_hang("[cli] normal output")
+
+
+def test_exec_code_kills_hung_child_and_retries_after_connection_lost(tmp_path):
+    counter_file = tmp_path / "attempt.txt"
+    fake_cli = tmp_path / "fake_colab.py"
+    fake_cli.write_text(
+        "import sys, time\n"
+        f"p = {str(counter_file)!r}\n"
+        "try:\n"
+        "    n = int(open(p).read())\n"
+        "except FileNotFoundError:\n"
+        "    n = 0\n"
+        "n += 1\n"
+        "open(p, 'w').write(str(n))\n"
+        "if n == 1:\n"
+        "    print('RuntimeError: Connection was lost.', flush=True)\n"
+        "    time.sleep(30)\n"
+        "print('OK attempt 2', flush=True)\n",
+        encoding="utf-8",
+    )
+    if os.name == "nt":
+        # Avoid cmd.exe wrapper keeping grand-child stdout pipe open after terminate()
+        cli = colab_batch.ColabCli(exe=sys.executable, use_rich=False, hang_grace_sec=0.3)
+        orig_run = cli._run
+
+        def _patched_run(args, **kw):
+            return orig_run([str(fake_cli)] + list(args), **kw)
+
+        cli._run = _patched_run
+    else:
+        wrapper = tmp_path / "fake_colab.sh"
+        wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{fake_cli}" "$@"\n', encoding="utf-8")
+        os.chmod(wrapper, 0o755)
+        cli = colab_batch.ColabCli(exe=str(wrapper), use_rich=False, hang_grace_sec=0.3)
+
+    res = cli.exec_code("suba-batch", "print('hi')", timeout=0, retries=3)
+    assert res.returncode == 0
+    assert int(counter_file.read_text(encoding="utf-8")) == 2
