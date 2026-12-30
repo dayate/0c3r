@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 REPO_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -482,14 +483,25 @@ def _is_colab_auth_prompt(text):
     return ("to authorize colab-cli" in low) or ("enter the authorization code" in low)
 
 
+def _is_fatal_colab_hang(text):
+    low = str(text or "").lower()
+    return any(tok in low for tok in (
+        "runtimeerror: connection was lost",
+        "runtimeerror: kernel dead before",
+        "runtimeerror: kernel restarting before",
+        "runtimeerror: kernel disconnected before",
+    ))
+
+
 class ColabCli:
     """Thin wrapper around the google-colab-cli executable."""
 
-    def __init__(self, exe=None, verbose=False, use_rich=None, log_file=None):
+    def __init__(self, exe=None, verbose=False, use_rich=None, log_file=None, hang_grace_sec=5.0):
         self.exe = exe or find_colab_executable()
         self.verbose = bool(verbose)
         self.use_rich = use_rich
         self.log_file = log_file
+        self.hang_grace_sec = max(0.05, float(hang_grace_sec))
 
     def _run(self, args, input_text=None, capture=False, check=True, timeout=None):
         cmd = [self.exe] + list(args)
@@ -548,15 +560,40 @@ class ColabCli:
             log_file=self.log_file,
         )
         tail = deque(maxlen=25)
+        killed_after_fatal = False
+        hang_timer = None
+
+        def _kill_if_hung():
+            nonlocal killed_after_fatal
+            if proc.poll() is not None:
+                return
+            killed_after_fatal = True
+            try:
+                proc.terminate()
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            except OSError:
+                pass
+
         try:
             if proc.stdout is not None:
                 for raw_line in proc.stdout:
                     tail.append(raw_line.rstrip("\r\n"))
                     renderer.feed_line(raw_line)
+                    if hang_timer is None and _is_fatal_colab_hang(raw_line):
+                        hang_timer = threading.Timer(self.hang_grace_sec, _kill_if_hung)
+                        hang_timer.daemon = True
+                        hang_timer.start()
             rc = proc.wait()
         finally:
+            if hang_timer is not None:
+                hang_timer.cancel()
             renderer.finish()
-        if check and rc != 0:
+        if check and (rc != 0 or killed_after_fatal):
             joined = "\n".join(tail)
             if _is_colab_auth_prompt(joined):
                 raise RuntimeError(_AUTH_EXPIRED_MSG)
@@ -592,7 +629,7 @@ class ColabCli:
         low = str(msg or "").lower()
         return any(tok in low for tok in (
             "read timed out", "readtimeout", "connectionerror",
-            "connection reset", "remote disconnected", "sslerror",
+            "connection reset", "connection was lost", "remote disconnected", "sslerror",
             "502", "503", "504",
         ))
 
@@ -608,7 +645,7 @@ class ColabCli:
                 time.sleep(2.0 * attempt)
         raise last_err
 
-    def exec_code(self, session_name, code, timeout=0, capture=False, retries=2):
+    def exec_code(self, session_name, code, timeout=0, capture=False, retries=3):
         last_err = None
         for attempt in range(1, max(1, int(retries)) + 1):
             try:
@@ -626,7 +663,13 @@ class ColabCli:
                     or (not capture and not self._is_transient_err(exc))
                 ):
                     raise
-                time.sleep(2.0 * attempt)
+                delay = 0.05 if self.hang_grace_sec < 1.0 else (3.0 * attempt)
+                print(
+                    f"[colab-cli] Koneksi kernel terputus (percobaan {attempt}/{retries}), "
+                    f"mencoba ulang dalam {delay:.0f}s...",
+                    flush=True,
+                )
+                time.sleep(delay)
         raise last_err
 
     def drivemount(self, session_name, path="/content/drive"):
