@@ -59,10 +59,11 @@ def _file_md5(path):
 class GDriveClient:
     """Thread-safe Google Drive API v3 client using OAuth2 refresh token."""
 
-    def __init__(self, client_id, client_secret, refresh_token, session=None, max_workers=6):
+    def __init__(self, client_id, client_secret, refresh_token, session=None, max_workers=6, drive_id=None):
         self.client_id = client_id
         self.client_secret = client_secret
         self.refresh_token = refresh_token
+        self.drive_id = str(drive_id or "").strip() or None
         self.max_workers = max(1, int(max_workers or 6))
         if session is not None:
             self._session = session
@@ -140,19 +141,30 @@ class GDriveClient:
             return resp
         return resp
 
-    def list_children(self, parent_id, folders_only=False):
+    def _scope_params(self, drive_id=None):
+        params = {
+            "supportsAllDrives": "true",
+            "includeItemsFromAllDrives": "true",
+        }
+        eff = (str(drive_id).strip() if drive_id is not None else "") or self.drive_id
+        if eff:
+            params["corpora"] = "drive"
+            params["driveId"] = eff
+        return params
+
+    def list_children(self, parent_id, folders_only=False, drive_id=None):
         q = f"'{_escape_q(parent_id)}' in parents and trashed = false"
         if folders_only:
             q += f" and (mimeType = '{FOLDER_MIME}' or mimeType = '{SHORTCUT_MIME}')"
         items = []
         page_token = None
+        scope = self._scope_params(drive_id)
         while True:
             params = {
                 "q": q,
                 "fields": f"nextPageToken,files({_FILE_FIELDS})",
                 "pageSize": 1000,
-                "supportsAllDrives": "true",
-                "includeItemsFromAllDrives": "true",
+                **scope,
             }
             if page_token:
                 params["pageToken"] = page_token
@@ -168,7 +180,7 @@ class GDriveClient:
                 break
         return items
 
-    def find_child(self, parent_id, name, folders_only=False):
+    def find_child(self, parent_id, name, folders_only=False, drive_id=None):
         q = f"'{_escape_q(parent_id)}' in parents and name = '{_escape_q(name)}' and trashed = false"
         if folders_only:
             q += f" and (mimeType = '{FOLDER_MIME}' or mimeType = '{SHORTCUT_MIME}')"
@@ -179,8 +191,7 @@ class GDriveClient:
                 "q": q,
                 "fields": f"files({_FILE_FIELDS})",
                 "pageSize": 10,
-                "supportsAllDrives": "true",
-                "includeItemsFromAllDrives": "true",
+                **self._scope_params(drive_id),
             },
         )
         resp.raise_for_status()
@@ -213,16 +224,16 @@ class GDriveClient:
         resp.raise_for_status()
         return resp.json()
 
-    def ensure_folder(self, parent_id, name, properties=None):
+    def ensure_folder(self, parent_id, name, properties=None, drive_id=None):
         clean_props = (
             {str(k): str(v) for k, v in properties.items() if k and v is not None}
             if properties
             else {}
         )
         sid = str(clean_props.get("hgdl_series_id") or "").strip()
-        existing = self.find_child(parent_id, name, folders_only=True)
+        existing = self.find_child(parent_id, name, folders_only=True, drive_id=drive_id)
         if not existing and sid:
-            for cand in self.list_children(parent_id, folders_only=True):
+            for cand in self.list_children(parent_id, folders_only=True, drive_id=drive_id):
                 cprops = cand.get("properties") if isinstance(cand.get("properties"), dict) else {}
                 if str(cprops.get("hgdl_series_id") or "").strip() == sid or extract_series_id(cand.get("name")) == sid:
                     existing = cand
@@ -315,14 +326,15 @@ class GDriveClient:
             stats["trashed"] += 1
         return stats
 
-    def resolve_path(self, subpath, create=False):
-        cur_id = "root"
+    def resolve_path(self, subpath, create=False, drive_id=None):
+        eff = (str(drive_id).strip() if drive_id is not None else "") or self.drive_id
+        cur_id = eff or "root"
         parts = [p for p in str(subpath or "").strip("/").split("/") if p]
         for part in parts:
             if create:
-                cur_id = self.ensure_folder(cur_id, part)
+                cur_id = self.ensure_folder(cur_id, part, drive_id=eff)
             else:
-                child = self.find_child(cur_id, part, folders_only=True)
+                child = self.find_child(cur_id, part, folders_only=True, drive_id=eff)
                 if not child:
                     return None
                 cur_id = child["id"]

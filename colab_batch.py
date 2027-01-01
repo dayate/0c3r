@@ -57,10 +57,13 @@ def load_env_file(path):
     return data
 
 
-def load_merged_env(env_file=".env.colab"):
+def load_merged_env(env_file=".env.colab", *, no_env_file=False):
     """Load .env.colab and overlay non-empty local shell environment overrides."""
-    path = env_file if os.path.isabs(env_file) else os.path.join(REPO_DIR, env_file)
-    merged = load_env_file(path)
+    skip_file = bool(no_env_file) or not env_file or os.environ.get("SUBA_NO_ENV_FILE") == "1"
+    merged = {}
+    if not skip_file:
+        path = env_file if os.path.isabs(env_file) else os.path.join(REPO_DIR, env_file)
+        merged = load_env_file(path)
     for k, v in os.environ.items():
         if str(v or "").strip():
             merged[k] = str(v).strip()
@@ -77,14 +80,22 @@ def extract_api_secrets(env_map):
     return out
 
 
-def find_rclone_config(env_map=None):
-    """Locate local rclone.conf from env override or OS standard config directories."""
+def find_rclone_config(env_map=None, *, isolated_home=None):
+    """Locate local rclone.conf from env override, isolated_home, or OS standard config directories."""
     env_map = env_map or {}
     cands = []
     for key in ("RCLONE_CONFIG_PATH", "RCLONE_CONFIG"):
         val = str(env_map.get(key) or os.environ.get(key) or "").strip()
         if val:
             cands.append(os.path.expanduser(val))
+    iso = str(isolated_home or env_map.get("SUBA_ISOLATED_HOME") or os.environ.get("SUBA_ISOLATED_HOME") or "").strip()
+    if iso:
+        cands.append(os.path.join(iso, "rclone.conf"))
+        cands.append(os.path.join(iso, ".config", "rclone", "rclone.conf"))
+        for p in cands:
+            if p and os.path.isfile(p):
+                return p
+        return ""
     appdata = os.environ.get("APPDATA")
     if appdata:
         cands.append(os.path.join(appdata, "rclone", "rclone.conf"))
@@ -496,12 +507,23 @@ def _is_fatal_colab_hang(text):
 class ColabCli:
     """Thin wrapper around the google-colab-cli executable."""
 
-    def __init__(self, exe=None, verbose=False, use_rich=None, log_file=None, hang_grace_sec=5.0):
+    def __init__(
+        self,
+        exe=None,
+        verbose=False,
+        use_rich=None,
+        log_file=None,
+        hang_grace_sec=5.0,
+        isolated_home=None,
+        extra_env=None,
+    ):
         self.exe = exe or find_colab_executable()
         self.verbose = bool(verbose)
         self.use_rich = use_rich
         self.log_file = log_file
         self.hang_grace_sec = max(0.05, float(hang_grace_sec))
+        self.isolated_home = str(isolated_home).strip() if isolated_home else None
+        self.extra_env = dict(extra_env or {})
 
     def _run(self, args, input_text=None, capture=False, check=True, timeout=None):
         cmd = [self.exe] + list(args)
@@ -509,7 +531,22 @@ class ColabCli:
         env["PYTHONUNBUFFERED"] = "1"
         env["PYTHONUTF8"] = "1"
         env["PYTHONIOENCODING"] = "utf-8:replace"
-        env.setdefault("PYTHON_KEYRING_BACKEND", "keyrings.alt.file.PlaintextKeyring")
+        if self.isolated_home:
+            cfg_home = os.path.join(self.isolated_home, ".config")
+            data_home = os.path.join(self.isolated_home, ".local", "share")
+            cache_home = os.path.join(self.isolated_home, ".cache")
+            for d in (self.isolated_home, cfg_home, data_home, cache_home):
+                os.makedirs(d, exist_ok=True)
+            env["HOME"] = self.isolated_home
+            env["XDG_CONFIG_HOME"] = cfg_home
+            env["XDG_DATA_HOME"] = data_home
+            env["XDG_CACHE_HOME"] = cache_home
+            env["PYTHON_KEYRING_BACKEND"] = "keyrings.alt.file.PlaintextKeyring"
+        else:
+            env.setdefault("PYTHON_KEYRING_BACKEND", "keyrings.alt.file.PlaintextKeyring")
+        for k, v in self.extra_env.items():
+            if v is not None:
+                env[str(k)] = str(v)
         if capture:
             try:
                 run_kw = dict(
@@ -868,8 +905,10 @@ def pick_series_interactive(duanju_root, env_map=None, rclone_remote=None, rclon
     return chosen
 
 
-def _write_temp_secrets_file(secrets_dict):
-    fd, tmp_path = tempfile.mkstemp(prefix="suba_sec_", suffix=".env")
+def _write_temp_secrets_file(secrets_dict, dir_path=None):
+    if dir_path:
+        os.makedirs(dir_path, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix="suba_sec_", suffix=".env", dir=dir_path or None)
     try:
         os.chmod(tmp_path, 0o600)
     except OSError:
@@ -929,7 +968,19 @@ def _build_remote_run_code(cfg):
 
 
 def cmd_run(args, cli=None):
-    env_map = load_merged_env(args.env_file)
+    no_env_file = bool(getattr(args, "no_env_file", False) or os.environ.get("SUBA_NO_ENV_FILE") == "1")
+    isolated_home = str(getattr(args, "isolated_home", None) or os.environ.get("SUBA_ISOLATED_HOME") or "").strip() or None
+    if getattr(args, "community_preset", False):
+        args.hardsub = False
+        args.softsub_codec = "srt"
+        args.no_asr = False
+        args.output_720p = False
+        args.blur_mode = "none"
+        args.provider = "auto"
+        args.per_episode_mkv = False
+        args.keep = False
+
+    env_map = load_merged_env(args.env_file, no_env_file=no_env_file)
     secrets = extract_api_secrets(env_map)
 
     session = args.session or env_map.get("COLAB_SESSION") or DEFAULT_SESSION
@@ -937,9 +988,12 @@ def cmd_run(args, cli=None):
     branch = args.branch or env_map.get("SUBA_BRANCH") or DEFAULT_BRANCH
     rclone_remote = args.rclone_remote or env_map.get("RCLONE_REMOTE") or DEFAULT_RCLONE_REMOTE
     rclone_subpath = args.rclone_subpath or env_map.get("RCLONE_DRIVE_SUBPATH") or DEFAULT_RCLONE_SUBPATH
+    drive_id = str(getattr(args, "drive_id", None) or env_map.get("GDRIVE_DRIVE_ID") or "").strip() or None
+    community_preset = bool(getattr(args, "community_preset", False))
+    structured_telemetry = bool(getattr(args, "structured_telemetry", False))
     duanju_local = args.duanju_root or env_map.get("LOCAL_DUANJU_ROOT") or r"G:\My Drive\duanju"
 
-    rclone_conf = find_rclone_config(env_map)
+    rclone_conf = find_rclone_config(env_map, isolated_home=isolated_home)
     drive_mode = resolve_drive_mode(args.drive_mode, rclone_conf, rclone_remote)
 
     if drive_mode == "rclone" and not args.dry_run:
@@ -975,6 +1029,7 @@ def cmd_run(args, cli=None):
         "high_mem": bool(args.high_mem),
         "keep": bool(args.keep),
         "drive_mode": drive_mode,
+        "drive_id": drive_id,
         "rclone_remote": f"{rclone_remote}:{rclone_subpath}" if drive_mode == "rclone" else None,
         "branch": branch,
         "selection": selection,
@@ -990,6 +1045,8 @@ def cmd_run(args, cli=None):
         "softsub_codec": args.softsub_codec,
         "hardsub_source": args.hardsub_source,
         "keep_per_episode_mkv": bool(args.per_episode_mkv),
+        "community_preset": community_preset,
+        "structured_telemetry": structured_telemetry,
         "verbose": bool(args.verbose),
         "secret_keys_loaded": sorted(secrets.keys()),
     }
@@ -1021,7 +1078,12 @@ def cmd_run(args, cli=None):
             )
         )
 
-    cli = cli or ColabCli(verbose=bool(args.verbose), use_rich=use_rich, log_file=log_file)
+    cli = cli or ColabCli(
+        verbose=bool(args.verbose),
+        use_rich=use_rich,
+        log_file=log_file,
+        isolated_home=isolated_home,
+    )
     cli.ensure_session(session, gpu=gpu, high_mem=bool(args.high_mem))
 
     live_progress = bool(sys.stdout.isatty() and not args.verbose)
@@ -1041,16 +1103,19 @@ def cmd_run(args, cli=None):
         "KEEP_PER_EPISODE_MKV": bool(args.per_episode_mkv),
         "MAX_EPISODES": int(args.max_episodes),
         "ENABLE_FUNASR_VERIFY": not args.no_asr,
+        "community_preset": community_preset,
+        "structured_telemetry": structured_telemetry,
         "verbose": bool(args.verbose),
         "live_progress": live_progress,
         "secrets_path": DEFAULT_REMOTE_SECRETS,
         "drive_mode": drive_mode,
+        "drive_id": drive_id,
         "rclone_remote": rclone_remote,
         "rclone_subpath": rclone_subpath,
     }
 
     try:
-        tmp_sec = _write_temp_secrets_file(secrets)
+        tmp_sec = _write_temp_secrets_file(secrets, dir_path=isolated_home)
         try:
             cli.upload(session, tmp_sec, DEFAULT_REMOTE_SECRETS)
         finally:
@@ -1147,7 +1212,9 @@ def build_parser():
 
     def _add_common_env(sp):
         sp.add_argument("--env-file", default=".env.colab", help="Path file env lokal (default: .env.colab)")
-        sp.add_argument("-s", "--session", default=None, help=f"Nama sesi Colab (default: {DEFAULT_SESSION})")
+        sp.add_argument("--no-env-file", action="store_true", help="Jangan membaca file .env.colab dari disk (mode terisolasi)")
+        sp.add_argument("--isolated-home", default=None, help="Direktori HOME/XDG/keyring terisolasi per job")
+        sp.add_argument("-s", "--session", "--session-name", dest="session", default=None, help=f"Nama sesi Colab (default: {DEFAULT_SESSION})")
 
     p_run = sub.add_parser("run", help="Jalankan Suba Batch Mode di GPU T4 Colab")
     _add_common_env(p_run)
@@ -1170,8 +1237,11 @@ def build_parser():
     p_run.add_argument("--high-mem", action="store_true", help="Minta shape high-RAM (Colab Pro/Pro+)")
     p_run.add_argument("--keep", action="store_true", help="Pertahankan sesi VM setelah selesai (tidak auto-stop)")
     p_run.add_argument("--drive-mode", choices=("auto", "rclone", "drivemount"), default="auto")
+    p_run.add_argument("--drive-id", default=None, help="ID Google Workspace Shared Drive opsional")
     p_run.add_argument("--rclone-remote", default=None, help=f"Nama remote rclone (default: {DEFAULT_RCLONE_REMOTE})")
     p_run.add_argument("--rclone-subpath", default=None, help=f"Subfolder Drive untuk di-mount (default: {DEFAULT_RCLONE_SUBPATH})")
+    p_run.add_argument("--community-preset", action="store_true", help="Kunci preset standar komunitas (softsub SRT, FunASR ON, 1080p, auto-stop)")
+    p_run.add_argument("--structured-telemetry", action="store_true", help="Emit baris JSON [suba-telemetry] untuk progress terpadu")
     p_run.add_argument("--duanju-root", default=None, help="Path duanju lokal untuk --pick")
     p_run.add_argument("--branch", default=None, help=f"Branch repo GitHub (default: {DEFAULT_BRANCH})")
     p_run.add_argument("-v", "--verbose", action="store_true", help="Tampilkan log penuh tanpa filter atau live progress bar")
@@ -1223,14 +1293,18 @@ def main(argv=None):
         )
         return 0
     if args.command == "status":
-        env_map = load_merged_env(args.env_file)
+        no_env_file = bool(getattr(args, "no_env_file", False) or os.environ.get("SUBA_NO_ENV_FILE") == "1")
+        isolated_home = str(getattr(args, "isolated_home", None) or os.environ.get("SUBA_ISOLATED_HOME") or "").strip() or None
+        env_map = load_merged_env(args.env_file, no_env_file=no_env_file)
         session = args.session or env_map.get("COLAB_SESSION") or DEFAULT_SESSION
-        ColabCli().status(session)
+        ColabCli(isolated_home=isolated_home).status(session)
         return 0
     if args.command == "stop":
-        env_map = load_merged_env(args.env_file)
+        no_env_file = bool(getattr(args, "no_env_file", False) or os.environ.get("SUBA_NO_ENV_FILE") == "1")
+        isolated_home = str(getattr(args, "isolated_home", None) or os.environ.get("SUBA_ISOLATED_HOME") or "").strip() or None
+        env_map = load_merged_env(args.env_file, no_env_file=no_env_file)
         session = args.session or env_map.get("COLAB_SESSION") or DEFAULT_SESSION
-        ColabCli().stop(session)
+        ColabCli(isolated_home=isolated_home).stop(session)
         return 0
     if args.command == "setup-rclone":
         return cmd_setup_rclone(args)
