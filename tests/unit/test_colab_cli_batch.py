@@ -1120,3 +1120,139 @@ def test_exec_code_kills_hung_child_and_retries_after_connection_lost(tmp_path):
     res = cli.exec_code("suba-batch", "print('hi')", timeout=0, retries=3)
     assert res.returncode == 0
     assert int(counter_file.read_text(encoding="utf-8")) == 2
+
+
+def test_gdrive_client_shared_drive_scope_and_resolve_path():
+    from shared import gdrive_api
+
+    captured = []
+
+    class _Resp:
+        status_code = 200
+
+        def __init__(self, data):
+            self._data = data
+
+        def json(self):
+            return self._data
+
+        def raise_for_status(self):
+            pass
+
+    class _Sess:
+        def post(self, url, data=None, timeout=30):
+            return _Resp({"access_token": "at", "expires_in": 3600})
+
+        def request(self, method, url, headers=None, params=None, **kw):
+            captured.append((method, params or {}))
+            if "name = 'Archive'" in (params or {}).get("q", ""):
+                return _Resp({"files": [{"id": "arch-1", "name": "Archive", "mimeType": gdrive_api.FOLDER_MIME}]})
+            return _Resp({"files": []})
+
+    client = gdrive_api.GDriveClient("cid", "csec", "rtok", session=_Sess(), drive_id="0A-shared")
+    resolved = client.resolve_path("Archive", create=False)
+    assert resolved == "arch-1"
+    assert captured, "expected Drive API calls"
+    first_params = captured[0][1]
+    assert first_params.get("corpora") == "drive"
+    assert first_params.get("driveId") == "0A-shared"
+    assert "'0A-shared' in parents" in first_params.get("q", "")
+
+    client.list_children("arch-1", folders_only=True)
+    second_params = captured[1][1]
+    assert second_params.get("corpora") == "drive"
+    assert second_params.get("driveId") == "0A-shared"
+
+
+def test_colab_batch_isolated_mode_and_community_preset(tmp_path, capsys, monkeypatch):
+    iso_dir = tmp_path / "iso_job"
+    iso_dir.mkdir()
+    fake_env = tmp_path / ".env.colab"
+    fake_env.write_text("GEMINI_API_KEY=host-secret-must-not-load\n", encoding="utf-8")
+    for k in colab_batch.API_SECRET_KEYS:
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.delenv("RCLONE_CONFIG_PATH", raising=False)
+    monkeypatch.delenv("RCLONE_CONFIG", raising=False)
+
+    # Without rclone.conf inside iso_dir, find_rclone_config MUST return "" (no host fallback)
+    assert colab_batch.find_rclone_config({}, isolated_home=str(iso_dir)) == ""
+
+    # load_merged_env with no_env_file=True ignores .env.colab completely
+    merged = colab_batch.load_merged_env(str(fake_env), no_env_file=True)
+    assert "GEMINI_API_KEY" not in merged
+
+    rc = colab_batch.main([
+        "run",
+        "--env-file", str(fake_env),
+        "--no-env-file",
+        "--isolated-home", str(iso_dir),
+        "--session-name", "suba-deadbeef",
+        "--drive-id", "0A-shared",
+        "--community-preset",
+        "--structured-telemetry",
+        "--hardsub",
+        "--no-asr",
+        "--720p",
+        "--keep",
+        "--drive-mode", "drivemount",
+        "--dry-run",
+    ])
+    assert rc == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["session"] == "suba-deadbeef"
+    assert plan["drive_id"] == "0A-shared"
+    assert plan["community_preset"] is True
+    assert plan["structured_telemetry"] is True
+    assert plan["output_format"] == "softsub"
+    assert plan["softsub_codec"] == "srt"
+    assert plan["enable_asr"] is True
+    assert plan["output_720p"] is False
+    assert plan["keep"] is False
+    assert plan["secret_keys_loaded"] == []
+
+    # _write_temp_secrets_file respects dir_path
+    sec_path = colab_batch._write_temp_secrets_file({"GEMINI_API_KEY": "k1"}, dir_path=str(iso_dir))
+    try:
+        assert os.path.dirname(os.path.abspath(sec_path)) == os.path.abspath(str(iso_dir))
+    finally:
+        os.remove(sec_path)
+
+
+def test_colab_cli_isolated_home_env_and_telemetry(tmp_path, capsys, monkeypatch):
+    iso_dir = tmp_path / "shm_job"
+    probe = tmp_path / "probe.py"
+    probe.write_text(
+        "import json, os\n"
+        "print(json.dumps({\n"
+        "  'HOME': os.environ.get('HOME'),\n"
+        "  'XDG_CONFIG_HOME': os.environ.get('XDG_CONFIG_HOME'),\n"
+        "  'XDG_DATA_HOME': os.environ.get('XDG_DATA_HOME'),\n"
+        "  'XDG_CACHE_HOME': os.environ.get('XDG_CACHE_HOME'),\n"
+        "  'PYTHON_KEYRING_BACKEND': os.environ.get('PYTHON_KEYRING_BACKEND'),\n"
+        "}))\n",
+        encoding="utf-8",
+    )
+    cli = colab_batch.ColabCli(exe=sys.executable, use_rich=False, isolated_home=str(iso_dir))
+    res = cli._run([str(probe)], capture=True)
+    env_seen = json.loads(res.stdout.strip())
+    assert env_seen["HOME"] == str(iso_dir)
+    assert env_seen["XDG_CONFIG_HOME"] == os.path.join(str(iso_dir), ".config")
+    assert env_seen["XDG_DATA_HOME"] == os.path.join(str(iso_dir), ".local", "share")
+    assert env_seen["XDG_CACHE_HOME"] == os.path.join(str(iso_dir), ".cache")
+    assert env_seen["PYTHON_KEYRING_BACKEND"] == "keyrings.alt.file.PlaintextKeyring"
+
+    monkeypatch.delenv("SUBA_STRUCTURED_TELEMETRY", raising=False)
+    prog_cb, stat_cb = colab_cli_runner.make_cli_progress_printer(interval_s=0.0)
+    stat_cb({"series_idx": 1, "series_total": 1, "series": "Drama", "stage": "ocr"})
+    prog_cb({"desc": "[ocr]", "n": 1, "total": 2, "postfix": "", "rate": 1.0, "eta": 1.0, "done": False})
+    assert "[suba-telemetry]" not in capsys.readouterr().out
+
+    monkeypatch.setenv("SUBA_STRUCTURED_TELEMETRY", "1")
+    prog_cb2, stat_cb2 = colab_cli_runner.make_cli_progress_printer(interval_s=0.0)
+    stat_cb2({"series_idx": 1, "series_total": 1, "series": "Drama", "stage": "translate"})
+    prog_cb2({"desc": "[tr]", "n": 2, "total": 2, "postfix": "", "rate": 1.0, "eta": 0.0, "done": True})
+    out = capsys.readouterr().out
+    assert "[suba-telemetry]" in out
+    t_lines = [json.loads(ln[len("[suba-telemetry] "):]) for ln in out.splitlines() if ln.startswith("[suba-telemetry] ")]
+    assert any(ev["event"] == "stage" and ev["stage"] == "translate" for ev in t_lines)
+    assert any(ev["event"] == "progress" and ev["pct"] == 100 for ev in t_lines)

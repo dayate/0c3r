@@ -598,6 +598,21 @@ def make_cli_progress_printer(interval_s=3.0, live_progress=False, milestone_int
 
     def _status_cb(info):
         stg = info.get("stage") or ""
+        if os.environ.get("SUBA_STRUCTURED_TELEMETRY") == "1":
+            import json as _json
+            print(
+                "[suba-telemetry] " + _json.dumps(
+                    {
+                        "event": "stage",
+                        "stage": stg,
+                        "series": info.get("series") or "",
+                        "series_idx": info.get("series_idx", 0),
+                        "series_total": info.get("series_total", 0),
+                    },
+                    ensure_ascii=True,
+                ),
+                flush=True,
+            )
         if stg == "done":
             print("[cli] Batch selesai.", flush=True)
             return
@@ -671,6 +686,21 @@ def make_cli_progress_printer(interval_s=3.0, live_progress=False, milestone_int
             parts.append(spd)
         if eta and not done:
             parts.append(eta)
+        if os.environ.get("SUBA_STRUCTURED_TELEMETRY") == "1":
+            import json as _json
+            print(
+                "[suba-telemetry] " + _json.dumps(
+                    {
+                        "event": "progress",
+                        "desc": desc,
+                        "cur": cur,
+                        "total": tot,
+                        "pct": pct,
+                    },
+                    ensure_ascii=True,
+                ),
+                flush=True,
+            )
         print(" | ".join(parts), flush=True)
 
     return _progress_cb, _status_cb
@@ -708,20 +738,21 @@ def _upload_batch_summary_if_present(client, base_folder_id, local_root):
             pass
 
 
-def _make_drive_client_from_env():
+def _make_drive_client_from_env(drive_id=None):
     from shared.gdrive_api import GDriveClient
     cid = os.environ.get("GDRIVE_CLIENT_ID", "").strip()
     csec = os.environ.get("GDRIVE_CLIENT_SECRET", "").strip()
     rtok = os.environ.get("GDRIVE_REFRESH_TOKEN", "").strip()
     if not (cid and csec and rtok):
         raise RuntimeError("GDRIVE_CLIENT_ID/GDRIVE_CLIENT_SECRET/GDRIVE_REFRESH_TOKEN tidak ditemukan di env.")
-    return GDriveClient(cid, csec, rtok)
+    return GDriveClient(cid, csec, rtok, drive_id=drive_id)
 
 
 def _run_remote_batch_drive_api(cfg, repo_dir, src_dir):
-    client = _make_drive_client_from_env()
+    drive_id = str(cfg.get("drive_id") or os.environ.get("GDRIVE_DRIVE_ID") or "").strip() or None
+    client = _make_drive_client_from_env(drive_id=drive_id)
     subpath = str(cfg.get("rclone_subpath", "duanju") or "duanju").strip("/")
-    base_folder_id = client.resolve_path(subpath, create=False)
+    base_folder_id = client.resolve_path(subpath, create=False, drive_id=drive_id)
     if not base_folder_id:
         raise FileNotFoundError(f"Folder Google Drive '{subpath}' tidak ditemukan.")
     local_root = cfg.get("DUANJU_ROOT") or DEFAULT_MOUNT_POINT
@@ -903,6 +934,16 @@ def _run_remote_batch_drive_api(cfg, repo_dir, src_dir):
 
 def run_remote_batch(cfg):
     """Execute Suba Batch Mode inside the remote Colab VM."""
+    cfg = dict(cfg or {})
+    if cfg.get("community_preset"):
+        cfg["OUTPUT_FORMAT"] = "softsub"
+        cfg["SOFTSUB_CODEC"] = "srt"
+        cfg["ENABLE_FUNASR_VERIFY"] = True
+        cfg["OUTPUT_720P"] = False
+        cfg["BLUR_MODE"] = "none"
+        cfg["KEEP_PER_EPISODE_MKV"] = False
+    if cfg.get("structured_telemetry"):
+        os.environ["SUBA_STRUCTURED_TELEMETRY"] = "1"
     os.environ["SUBA_CLI_MODE"] = "1"
     os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
     os.environ.setdefault("PYTHONWARNINGS", "ignore::SyntaxWarning")
