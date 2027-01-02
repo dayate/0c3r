@@ -1256,3 +1256,23 @@ def test_colab_cli_isolated_home_env_and_telemetry(tmp_path, capsys, monkeypatch
     t_lines = [json.loads(ln[len("[suba-telemetry] "):]) for ln in out.splitlines() if ln.startswith("[suba-telemetry] ")]
     assert any(ev["event"] == "stage" and ev["stage"] == "translate" for ev in t_lines)
     assert any(ev["event"] == "progress" and ev["pct"] == 100 for ev in t_lines)
+
+
+def test_drive_select_targets_and_cli_dry_run_all_waiting(capsys):
+    entries = [
+        {"name": "DramaOnProg", "in_status": "ON-PROGRESS", "out_status": "ON-PROGRESS"},
+        {"name": "DramaWait", "in_status": "WAITING", "out_status": None},
+        {"name": "DramaDone", "in_status": "DONE", "out_status": "DONE"},
+    ]
+    picked = colab_cli_runner._drive_select_targets(entries, "ALL_WAITING")
+    assert [e["name"] for e in picked] == ["DramaWait"]
+
+    picked_done_ignored = colab_cli_runner._drive_select_targets(entries, "ALL_WAITING", include_done=True)
+    assert [e["name"] for e in picked_done_ignored] == ["DramaWait"]
+
+    parser = colab_batch.build_parser()
+    args = parser.parse_args(["run", "--series", "ALL_WAITING", "--dry-run"])
+    rc = colab_batch.cmd_run(args)
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["selection"] == "ALL_WAITING"

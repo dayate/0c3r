@@ -84,6 +84,9 @@ def test_parse_run_args_all_v3_options(monkeypatch):
     cmd_ass = bot._parse_run_args(["all", "ass"])
     assert cmd_ass == [tb.SUBA_BIN, "run", "--series", "ALL_ACTIVE", "--softsub-codec", "ass"]
 
+    cmd_wait = bot._parse_run_args(["waiting", "720p"])
+    assert cmd_wait == [tb.SUBA_BIN, "run", "--series", "ALL_WAITING", "--720p"]
+
     with pytest.raises(ValueError):
         bot._parse_run_args(["source=bad"])
     with pytest.raises(ValueError):
@@ -362,6 +365,70 @@ def test_build_status_html_clean_idle_vs_active_and_error(tmp_path, monkeypatch)
     err_html = bot.build_status_html()
     assert "<b>Error:</b>" in err_html
     assert "ERROR: boom" in err_html
+
+
+def test_run_wizard_waiting_mode_and_command(monkeypatch):
+    smap = {"1": "Drama OnProg", "2": "Drama Wait", "3": "Drama Done"}
+    rows = [("1", "ON-PROGRESS", "Drama OnProg"), ("2", "WAITING", "Drama Wait"), ("3", "DONE", "Drama Done")]
+
+    d_wait = tb.default_run_draft(target_mode="waiting")
+    assert tb.build_cmd_from_draft(d_wait, smap) == [tb.SUBA_BIN, "run", "--series", "ALL_WAITING"]
+
+    html_wait = tb.build_run_wizard_html(d_wait, rows, smap)
+    assert "Semua Waiting (1)" in html_wait
+
+    kb_main = tb.kb_run_wizard(d_wait, rows)
+    main_btns = [b for row in kb_main["inline_keyboard"] for b in row]
+    assert any(b["callback_data"] == "cb:rw:waiting" and b["text"] == "• Semua Waiting" for b in main_btns)
+
+    d_series = tb.default_run_draft(target_mode="waiting", view="series")
+    kb_series = tb.kb_run_wizard(d_series, rows)
+    series_btns = [b for row in kb_series["inline_keyboard"] for b in row]
+    assert any(b["callback_data"] == "cb:rw:waiting" and b["text"] == "• Semua Waiting" for b in series_btns)
+
+    bot = tb.SubaTelegramBot("dummy", [42])
+    sent, edited, launched = [], [], []
+    monkeypatch.setattr(bot, "answer_cb", lambda *a, **kw: None)
+    monkeypatch.setattr(bot, "send", lambda cid, txt, **kw: sent.append((cid, txt, kw)) or 99)
+    monkeypatch.setattr(bot, "edit", lambda cid, mid, txt, **kw: edited.append((cid, mid, txt, kw)) or (True, 0))
+    monkeypatch.setattr(
+        bot, "_launch_batch_cmd",
+        lambda cid, cmd, edit_mid=None, summary_html=None: launched.append((cid, cmd, summary_html)) or True,
+    )
+    monkeypatch.setattr(
+        bot, "get_series_list",
+        lambda force=False: (
+            "1 | ON-PROGRESS | Drama OnProg |\n2 | WAITING | Drama Wait |\n3 | DONE | Drama Done |\n",
+            smap,
+        ),
+    )
+
+    def _cb(data):
+        bot.handle_callback({"id": "cbw", "data": data, "message": {"chat": {"id": 42}, "message_id": 12}})
+
+    _cb("cb:rw:open")
+    _cb("cb:rw:waiting")
+    assert bot._run_drafts[42]["target_mode"] == "waiting"
+    assert bot._run_drafts[42]["series_nums"] == []
+    assert bot._run_drafts[42]["include_done"] is False
+
+    _cb("cb:rw:opt:done")
+    assert bot._run_drafts[42]["include_done"] is True
+    assert bot._run_drafts[42]["target_mode"] == "active"
+
+    _cb("cb:rw:waiting")
+    assert bot._run_drafts[42]["target_mode"] == "waiting"
+    assert bot._run_drafts[42]["include_done"] is False
+
+    _cb("cb:rw:start")
+    assert len(launched) == 1
+    assert launched[0][1] == [tb.SUBA_BIN, "run", "--series", "ALL_WAITING"]
+    assert "Semua Waiting" in launched[0][2]
+
+    sent.clear()
+    bot.handle_command(42, "/runwaiting")
+    assert bot._run_drafts[42]["target_mode"] == "waiting"
+    assert sent and "Semua Waiting (1)" in sent[-1][1]
 
 
 
