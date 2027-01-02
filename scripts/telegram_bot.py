@@ -592,10 +592,11 @@ def _format_series_html(raw_table):
     return "\n".join(lines).strip()
 
 
-def default_run_draft(stage_preset="full", view="main", series_nums=None, include_done=False):
+def default_run_draft(stage_preset="full", view="main", series_nums=None, include_done=False, target_mode="active"):
     return {
         "series_nums": list(series_nums or []),
         "include_done": bool(include_done),
+        "target_mode": target_mode,
         "stage_preset": stage_preset,
         "custom_stages": list(ORDERED_STAGES),
         "output_fmt": "srt",
@@ -624,12 +625,17 @@ def _draft_stage_list(draft):
 def build_cmd_from_draft(draft, smap):
     cmd = [SUBA_BIN, "run"]
     s_nums = [str(n) for n in (draft.get("series_nums") or ())]
+    tmode = draft.get("target_mode", "active")
     if s_nums:
         names = [smap[n] for n in s_nums if n in smap]
         if names:
             cmd.extend(["--series", *names])
+        elif tmode == "waiting":
+            cmd.extend(["--series", "ALL_WAITING"])
         else:
             cmd.extend(["--series", "ALL" if draft.get("include_done") else "ALL_ACTIVE"])
+    elif tmode == "waiting":
+        cmd.extend(["--series", "ALL_WAITING"])
     else:
         cmd.extend(["--series", "ALL" if draft.get("include_done") else "ALL_ACTIVE"])
     stages = _draft_stage_list(draft)
@@ -674,13 +680,19 @@ _PRESET_LABELS = {
 
 def build_run_wizard_html(draft, rows, smap):
     s_nums = [str(n) for n in (draft.get("series_nums") or ())]
+    tmode = draft.get("target_mode", "active")
     if s_nums:
         picked = [f"#{n} {_short_series_name(smap.get(n, '?'), 22)}" for n in s_nums]
         target_txt = ", ".join(picked)
+        if draft.get("include_done"):
+            target_txt += " (+DONE)"
+    elif tmode == "waiting":
+        w_cnt = sum(1 for r in (rows or ()) if r[1] == "WAITING")
+        target_txt = f"Semua Waiting ({w_cnt})" if rows else "Semua Waiting"
     else:
         target_txt = "Semua Aktif"
-    if draft.get("include_done"):
-        target_txt += " (+DONE)"
+        if draft.get("include_done"):
+            target_txt += " (+DONE)"
 
     preset = draft.get("stage_preset", "full")
     stage_txt = _PRESET_LABELS.get(preset, preset)
@@ -714,8 +726,11 @@ def build_run_wizard_html(draft, rows, smap):
 
 def kb_run_wizard(draft, rows):
     view = draft.get("view", "main")
+    sel = {str(x) for x in (draft.get("series_nums") or ())}
+    tmode = draft.get("target_mode", "active")
+    is_all_active = (not sel) and tmode != "waiting"
+    is_all_waiting = (not sel) and tmode == "waiting"
     if view == "series":
-        sel = {str(x) for x in (draft.get("series_nums") or ())}
         kb = []
         row_btns = []
         for idx, status, name in (rows or [])[:12]:
@@ -729,10 +744,11 @@ def kb_run_wizard(draft, rows):
             kb.append(row_btns)
         done_lbl = "+DONE: ON" if draft.get("include_done") else "+DONE: OFF"
         kb.append([
-            {"text": "Semua Aktif", "callback_data": "cb:rw:all"},
-            {"text": done_lbl, "callback_data": "cb:rw:opt:done"},
+            {"text": "• Semua Aktif" if is_all_active else "Semua Aktif", "callback_data": "cb:rw:all"},
+            {"text": "• Semua Waiting" if is_all_waiting else "Semua Waiting", "callback_data": "cb:rw:waiting"},
         ])
         kb.append([
+            {"text": done_lbl, "callback_data": "cb:rw:opt:done"},
             {"text": "Kembali", "callback_data": "cb:rw:view:main"},
             {"text": "Mulai Batch", "callback_data": "cb:rw:start"},
         ])
@@ -772,6 +788,10 @@ def kb_run_wizard(draft, rows):
 
     return {"inline_keyboard": [
         [
+            {"text": "• Semua Aktif" if is_all_active else "Semua Aktif", "callback_data": "cb:rw:all"},
+            {"text": "• Semua Waiting" if is_all_waiting else "Semua Waiting", "callback_data": "cb:rw:waiting"},
+        ],
+        [
             {"text": "Pilih Series", "callback_data": "cb:rw:view:series"},
             {"text": "Mode & Format", "callback_data": "cb:rw:view:opts"},
         ],
@@ -789,10 +809,12 @@ def build_run_help_html():
         "/run — Buka Wizard interaktif (inline button)\n"
         "/merge [nomor] — Shortcut merge MKV saja (mis. <code>/merge 4</code>)\n"
         "/runall — Wizard semua series aktif (ALL_ACTIVE)\n"
+        "/runwaiting — Wizard semua series di folder WAITING (ALL_WAITING)\n"
         "/run &lt;opsi...&gt; — Jalankan langsung tanpa wizard\n\n"
         "<b>Daftar Opsi Langsung</b>\n"
         "<code>series=1,2</code> — Pilih nomor series dari /list\n"
         "<code>all</code> — Semua series aktif (ALL_ACTIVE)\n"
+        "<code>waiting</code> — Semua series di folder WAITING (ALL_WAITING)\n"
         "<code>done</code> — Izinkan proses ulang series DONE\n"
         "<code>stages=merge_vid</code> — Subset stage: calibrate, ocr, translate, render, merge_srt, merge_vid\n"
         "<code>hardsub</code> — Render MP4 hardsub (default: softsub MKV)\n"
@@ -807,6 +829,7 @@ def build_run_help_html():
         "<code>/run series=4 stages=merge_vid</code>\n"
         "<code>/run series=1,2 stages=merge_vid done</code>\n"
         "<code>/run all hardsub source=hybrid 720p</code>\n"
+        "<code>/run waiting</code>\n"
         "<code>/run series=3 max=5 noasr</code>"
     )
 
@@ -1899,6 +1922,8 @@ class SubaTelegramBot:
                 want_done = True
             elif low == "all":
                 cmd.extend(["--series", "ALL_ACTIVE"])
+            elif low == "waiting":
+                cmd.extend(["--series", "ALL_WAITING"])
             elif low.startswith("source="):
                 val = tok.split("=", 1)[1].strip().lower()
                 if val not in ALLOWED_HARDSUB_SOURCES:
@@ -1932,7 +1957,7 @@ class SubaTelegramBot:
             else:
                 raise ValueError(
                     f"Opsi tidak dikenal: {tok}\n"
-                    "Opsi valid: all, done, hardsub, ass, srt, source=<ocr|hybrid|asr>, "
+                    "Opsi valid: all, waiting, done, hardsub, ass, srt, source=<ocr|hybrid|asr>, "
                     "perep, noasr, 720p, keep, max=<N>, stages=<a,b>, series=<1,2>"
                 )
         if want_done and "ALL_ACTIVE" in cmd:
@@ -2059,11 +2084,17 @@ class SubaTelegramBot:
                 draft["view"] = val or "main"
             elif act == "all":
                 draft["series_nums"] = []
+                draft["target_mode"] = "active"
+            elif act == "waiting":
+                draft["series_nums"] = []
+                draft["target_mode"] = "waiting"
+                draft["include_done"] = False
             elif act == "tog" and val.isdigit():
                 if val in draft["series_nums"]:
                     draft["series_nums"].remove(val)
                 else:
                     draft["series_nums"].append(val)
+                    draft["target_mode"] = "active"
                 txt_r, _ = self.get_series_list(force=False)
                 if any(r[0] == val and r[1] == "DONE" for r in _parse_series_rows(txt_r)):
                     if val in draft["series_nums"]:
@@ -2094,14 +2125,18 @@ class SubaTelegramBot:
                     draft["keep_gpu"] = not draft.get("keep_gpu", False)
                 elif val == "done":
                     draft["include_done"] = not draft.get("include_done", False)
+                    if draft["include_done"] and not draft["series_nums"] and draft.get("target_mode") == "waiting":
+                        draft["target_mode"] = "active"
             elif act == "start":
                 txt_l, smap = self.get_series_list(force=False)
                 run_cmd_args = build_cmd_from_draft(draft, smap)
                 s_nums = [str(n) for n in (draft.get("series_nums") or ())]
-                tgt_txt = (
-                    ", ".join(_short_series_name(smap.get(n, n), 24) for n in s_nums)
-                    if s_nums else "Semua Aktif"
-                )
+                if s_nums:
+                    tgt_txt = ", ".join(_short_series_name(smap.get(n, n), 24) for n in s_nums)
+                elif draft.get("target_mode") == "waiting":
+                    tgt_txt = "Semua Waiting"
+                else:
+                    tgt_txt = "Semua Aktif (+DONE)" if draft.get("include_done") else "Semua Aktif"
                 mode_txt = _PRESET_LABELS.get(draft.get("stage_preset", "full"), "Full Pipeline")
                 fmt_txt = _FMT_LABELS.get(draft.get("output_fmt", "srt"), "Softsub MKV (SRT)")
                 summary_html = (
@@ -2439,6 +2474,10 @@ class SubaTelegramBot:
 
         if cmd == "/runall":
             self._open_run_wizard(chat_id, default_run_draft(stage_preset="full", view="main"))
+            return
+
+        if cmd == "/runwaiting":
+            self._open_run_wizard(chat_id, default_run_draft(stage_preset="full", view="main", target_mode="waiting"))
             return
 
         if cmd == "/merge":

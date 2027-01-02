@@ -124,6 +124,10 @@ def test_batch_queue_and_stage_normalization():
     assert [e["key"] for e in q_active] == ["Seri1", "Seri2"]
     assert any("SeriBad" in w for w in w1)
 
+    q_waiting, w_wait = resolve_batch_queue(entries, "ALL_WAITING")
+    assert [e["key"] for e in q_waiting] == ["Seri2"]
+    assert any("SeriBad" in w for w in w_wait)
+
     q_all, _ = resolve_batch_queue(entries, "ALL")
     assert [e["key"] for e in q_all] == ["Seri1", "Seri2", "Seri3"]
 

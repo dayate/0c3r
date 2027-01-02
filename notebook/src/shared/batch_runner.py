@@ -55,6 +55,13 @@ def resolve_batch_queue(entries, selection, include_done=False):
         ]
         return chosen, conflict_warnings
 
+    if isinstance(selection, str) and selection.strip().upper() == "ALL_WAITING":
+        chosen = [
+            e for e in valid_entries
+            if e.get("status") == "WAITING"
+        ]
+        return chosen, conflict_warnings
+
     if isinstance(selection, str) and selection.strip().upper() == "ALL":
         return list(valid_entries), conflict_warnings
 

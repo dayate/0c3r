@@ -888,9 +888,11 @@ def pick_series_interactive(duanju_root, env_map=None, rclone_remote=None, rclon
     valid = [e for e in entries if not e.get("conflict")]
     if not valid:
         raise RuntimeError("Tidak ada series valid yang bisa dipilih.")
-    raw = input("\nPilih nomor series (mis. 1,3 | 'active' | 'all') [active]: ").strip()
+    raw = input("\nPilih nomor series (mis. 1,3 | 'active' | 'waiting' | 'all') [active]: ").strip()
     if not raw or raw.lower() == "active":
         return "ALL_ACTIVE"
+    if raw.lower() == "waiting":
+        return "ALL_WAITING"
     if raw.lower() == "all":
         return "ALL"
     chosen = []
@@ -1007,7 +1009,7 @@ def cmd_run(args, cli=None):
             rclone_subpath=rclone_subpath,
         )
     elif args.series:
-        if len(args.series) == 1 and args.series[0].strip().upper() in ("ALL_ACTIVE", "ALL"):
+        if len(args.series) == 1 and args.series[0].strip().upper() in ("ALL_ACTIVE", "ALL_WAITING", "ALL"):
             selection = args.series[0].strip().upper()
         else:
             selection = list(args.series)
@@ -1218,7 +1220,7 @@ def build_parser():
 
     p_run = sub.add_parser("run", help="Jalankan Suba Batch Mode di GPU T4 Colab")
     _add_common_env(p_run)
-    p_run.add_argument("--series", nargs="+", default=None, help="Daftar series, 'ALL_ACTIVE', atau 'ALL'")
+    p_run.add_argument("--series", nargs="+", default=None, help="Daftar series, 'ALL_ACTIVE', 'ALL_WAITING', atau 'ALL'")
     p_run.add_argument("--pick", action="store_true", help="Pilih series secara interaktif di terminal sebelum sewa GPU")
     p_run.add_argument("--order", choices=("series_first", "stage_first"), default="series_first")
     p_run.add_argument("--stages", default=None, help="Subset stage dipisah koma (mis. ocr,translate,render)")

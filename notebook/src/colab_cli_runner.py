@@ -204,9 +204,12 @@ def _drive_discover_remote_series(client, base_folder_id):
 
 
 def _drive_select_targets(remote_entries, selection, include_done=False):
-    if selection == "ALL":
+    sel_upper = selection.strip().upper() if isinstance(selection, str) else None
+    if sel_upper == "ALL":
         return list(remote_entries)
-    if selection == "ALL_ACTIVE" or not selection:
+    if sel_upper == "ALL_WAITING":
+        return [e for e in remote_entries if e["in_status"] == "WAITING"]
+    if sel_upper == "ALL_ACTIVE" or not selection:
         return [
             e for e in remote_entries
             if e["in_status"] in ("ON-PROGRESS", "WAITING") or e.get("out_status") == "ON-PROGRESS"
